@@ -5,7 +5,7 @@
 //! where the name can be sniffed. The apps write the `adblock` section from
 //! their settings (see `overrides`).
 use crate::rule::DomainSetBuilder;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
@@ -50,25 +50,8 @@ pub const DNS_ANSWERS: [&str; 2] = ["nxdomain", "null"];
 /// DNS over TLS / QUIC. Port 53 stays open: plain DNS reaches the core anyway.
 pub const HTTPDNS_PORTS: [u16; 6] = [80, 443, 853, 4433, 8080, 8443];
 /// Addresses that answer lookups over HTTP(S) or TLS for apps that bypass the
-/// system resolver: Chinese HTTPDNS services and public DoH/DoT resolvers.
-pub const HTTPDNS_ADDRESSES: [&str; 28] = [
-    // Alibaba Cloud HTTPDNS.
-    "203.107.1.0/24",
-    // Tencent Cloud HTTPDNS and DNSPod (HTTP `/d`, DoH, DoT): Xiaohongshu
-    // asks 119.29.29.88 and .90 over HTTP; Enterprise Edition uses 43.132.x.
-    "119.29.29.0/24",
-    "119.28.28.28/32",
-    "43.132.43.43/32",
-    "43.132.55.55/32",
-    "1.12.12.12/32",
-    "120.53.53.53/32",
-    // Baidu HTTPDNS.
-    "180.76.76.112/32",
-    // AliDNS DoH / DoT.
-    "223.5.5.5/32",
-    "223.6.6.6/32",
-    // 360 DoH.
-    "101.198.198.198/32",
+/// system resolver: public DoH/DoT resolvers.
+pub const HTTPDNS_ADDRESSES: [&str; 12] = [
     // Public resolvers' DoH / DoT.
     "1.1.1.1/32",
     "1.0.0.1/32",
@@ -76,12 +59,7 @@ pub const HTTPDNS_ADDRESSES: [&str; 28] = [
     "8.8.4.4/32",
     "9.9.9.9/32",
     "149.112.112.112/32",
-    // IPv6 DoH / DoT / HTTPDNS endpoints.
-    "2400:3200::1/128",
-    "2400:3200:baba::1/128",
-    "2402:4e00::/128",
-    "2402:4e00:1::/128",
-    "2400:da00::6666/128",
+    // IPv6 DoH / DoT endpoints.
     "2606:4700:4700::1111/128",
     "2606:4700:4700::1001/128",
     "2001:4860:4860::8888/128",
@@ -91,30 +69,12 @@ pub const HTTPDNS_ADDRESSES: [&str; 28] = [
 ];
 /// Names of the same kind of endpoints, refused at DNS and on connection.
 /// Each covers its subdomains.
-pub const HTTPDNS_DOMAINS: [&str; 28] = [
-    "httpdns.aliyuncs.com",
-    "httpdns-api.aliyuncs.com",
-    "httpdns.alicdn.com",
-    "dns.alidns.com",
-    "doh.pub",
-    "dot.pub",
-    "doh.360.cn",
-    "httpdns.n.netease.com",
-    "hdns.ksyun.com",
-    "dig.bdurl.net",
-    "dns.jd.com",
-    "httpdns.bilivideo.com",
-    "httpdns.baidubce.com",
-    "httpsdns.baidu.com",
-    "httpdns.push.heytapmobi.com",
-    "dns.weixin.qq.com",
-    "dns.weixin.qq.com.cn",
+pub const HTTPDNS_DOMAINS: [&str; 10] = [
     "dns.google",
     "dns.google.com",
     "cloudflare-dns.com",
     "one.one.one.one",
     "dns.quad9.net",
-    "dns.adguard-dns.com",
     "doh.opendns.com",
     "dns.nextdns.io",
     // Firefox turns its own DoH off when this name does not resolve.
@@ -139,38 +99,6 @@ fn clash() -> String {
 }
 
 pub const FORMATS: [&str; 3] = ["clash", "hosts", "adguard"];
-
-/// Lists the apps offer by default.
-pub struct Preset {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub url: &'static str,
-    pub format: &'static str,
-    pub description: &'static str,
-}
-pub const PRESETS: [Preset; 3] = [
-    Preset {
-        id: "awavenue",
-        name: "AWAvenue-Ads",
-        url: "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash.yaml",
-        format: "clash",
-        description: "Ad endpoints of Chinese apps, about 1,000 entries, few false positives",
-    },
-    Preset {
-        id: "anti-ad",
-        name: "anti-AD",
-        url: "https://anti-ad.net/clash.yaml",
-        format: "clash",
-        description: "Broad, mostly Chinese, about 100,000 entries",
-    },
-    Preset {
-        id: "adguard-dns",
-        name: "AdGuard DNS filter",
-        url: "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt",
-        format: "adguard",
-        description: "Mostly international ads and tracking, about 180,000 entries; uses more memory",
-    },
-];
 
 impl Adblock {
     pub fn validate(&self) -> Result<()> {
@@ -678,12 +606,13 @@ fn parse_list_line(
     }
 }
 
-/// What the apps store: which presets are on, extra lists and the allowlist.
+/// What the apps store: custom lists and the allowlist.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     pub enabled: bool,
-    /// Preset ids (see [`PRESETS`]).
+    /// Legacy preset ids, ignored when building [`Adblock`].
+    #[serde(default, skip_serializing)]
     pub presets: Vec<String>,
     pub custom: Vec<List>,
     pub allow: Vec<String>,
@@ -708,18 +637,7 @@ impl Default for Settings {
 }
 impl Settings {
     pub fn to_config(&self) -> Result<Adblock> {
-        let mut lists = Vec::new();
-        for id in &self.presets {
-            let Some(preset) = PRESETS.iter().find(|p| p.id == id) else {
-                bail!("unknown adblock list {id}");
-            };
-            lists.push(List {
-                name: preset.name.into(),
-                url: preset.url.into(),
-                format: preset.format.into(),
-            });
-        }
-        lists.extend(self.custom.iter().cloned());
+        let lists = self.custom.clone();
         let adblock = Adblock {
             enable: self.enabled,
             lists,
@@ -845,28 +763,28 @@ mod tests {
     }
 
     #[test]
-    fn settings_expand_presets_and_validate() {
+    fn settings_use_custom_lists_and_ignore_legacy_presets() {
         let settings = Settings {
             enabled: true,
-            presets: vec!["awavenue".into()],
             custom: vec![List {
                 name: "Mine".into(),
                 url: "https://example.com/l.txt".into(),
                 format: "hosts".into(),
             }],
-            allow: vec!["wechat.com".into()],
+            allow: vec!["allowed.example.com".into()],
             dns_answer: "null".into(),
             ..Settings::default()
         };
         let config = settings.to_config().unwrap();
         assert_eq!(config.dns_answer, "null");
-        assert_eq!(config.lists.len(), 2);
-        assert_eq!(config.lists[1].file_name(), "adblock/mine.list");
-        let unknown = Settings {
-            presets: vec!["nope".into()],
-            ..Settings::default()
-        };
-        assert!(unknown.to_config().is_err());
+        assert_eq!(config.lists.len(), 1);
+        assert_eq!(config.lists[0].file_name(), "adblock/mine.list");
+        assert_eq!(config.allow, ["allowed.example.com"]);
+        let legacy: Settings =
+            serde_json::from_str(r#"{"enabled":true,"presets":["legacy"],"custom":[],"allow":[]}"#)
+                .unwrap();
+        assert_eq!(legacy.presets, ["legacy"]);
+        assert!(legacy.to_config().unwrap().lists.is_empty());
         let bad = Settings {
             custom: vec![List {
                 name: "x".into(),

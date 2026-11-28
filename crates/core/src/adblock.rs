@@ -394,10 +394,7 @@ mod tests {
             filter.refuses("[2606:4700:4700::1111]", 443, "tcp"),
             Some(Block::Endpoint)
         );
-        assert_eq!(
-            filter.refuses("203.107.1.42", 80, "tcp"),
-            Some(Block::Endpoint)
-        );
+        assert_eq!(filter.refuses("8.8.8.8", 80, "tcp"), Some(Block::Endpoint));
         assert_eq!(filter.refuses("1.1.1.1", 22, "tcp"), None);
         // QUIC fallback still fires on unblocked UDP 443.
         assert_eq!(

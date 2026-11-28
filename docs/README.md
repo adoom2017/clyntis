@@ -20,6 +20,7 @@ document below disagrees with those two or with the code, they win.
 | [hysteria2-protocol.md](hysteria2-protocol.md) | Hysteria2 status (details in CONFIGURATION.md) |
 | [release.md](release.md) | Local release packaging and license notices |
 | [offline-build.md](offline-build.md) | Offline source snapshots |
+| [domain-filtering.md](domain-filtering.md) | Domain/IP filtering formats, community list subscriptions, HTTPDNS rules |
 | [blackmatrix7-surge.md](blackmatrix7-surge.md) | Using blackmatrix7 Surge ad-blocking lists and modules |
 
 ## Manual acceptance

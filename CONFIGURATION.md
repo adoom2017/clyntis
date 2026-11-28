@@ -40,18 +40,20 @@ format. For building and running, see the [README](README.md).
   every rule; an allowlist (plain domains cover subdomains) wins and can change
   while running (`PATCH /configs` with `adblock-allow`). Counters cover DNS and
   connection blocks, the most blocked domains and the latest blocks
-  (`GET /adblock`; the FFI snapshot's `adblock`). Presets: AWAvenue-Ads,
-  anti-AD and AdGuard DNS filter. Clash lists may also carry `IP-CIDR` /
+  (`GET /adblock`; the FFI snapshot's `adblock`). Clash lists may also carry `IP-CIDR` /
   `IP-CIDR6` lines or bare networks, refused on connection. Against apps
   that bypass the system resolver: `block-httpdns` (default on) refuses
-  built-in HTTPDNS and DoH/DoT endpoints (names at DNS and on connection;
-  addresses on ports 80, 443 and 853), and `quic-fallback` (default on)
+  standard public DoH/DoT endpoints and RFC canary domains (names at DNS and
+  on connection; addresses on ports 80, 443, 853, 4433, 8080 and 8443), and
+  `quic-fallback` (default on)
   rejects UDP 443 whose destination has no name, so the app retries over
   TCP where TLS sniffing names it. In TUN mode every rejected UDP flow gets
   an ICMP port-unreachable at once (and for 10 s of retries), so clients fail
   over immediately instead of waiting out their handshake timeout. `dns-answer: null` answers listed names
   with 0.0.0.0 / :: instead of NXDOMAIN; endpoint names always get NXDOMAIN,
-  which Firefox's DoH canary and iCloud Private Relay require.
+  which Firefox's DoH canary and iCloud Private Relay require. See
+  [docs/domain-filtering.md](docs/domain-filtering.md) for supported list
+  formats, community subscription examples and optional HTTPDNS rules.
 - **Request log and HTTPS decryption** (for finding ads and trackers): the
   core keeps recent connections, refused ones included, with their rule,
   proxy, source, bytes, duration and why they ended (`GET /requests?after=<id>`,

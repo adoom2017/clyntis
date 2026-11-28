@@ -416,12 +416,6 @@ export const en: Record<string, string> = {
   有未保存的更改: "Unsaved changes",
   撤销: "Revert",
   设置已保存: "Settings saved",
-  "国内 App 广告接口，约 1,000 条，误杀少":
-    "Ad endpoints of Chinese apps, about 1,000 entries, few false positives",
-  "覆盖面广，以国内为主，约 10 万条":
-    "Broad, mostly Chinese, about 100,000 entries",
-  "偏海外的广告与追踪，约 18 万条":
-    "Mostly international ads and tracking, about 180,000 entries",
   连接中: "Connecting",
   已连接: "Connected",
   连接失败: "Connection failed",

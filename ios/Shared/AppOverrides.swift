@@ -53,7 +53,7 @@ struct AppOverrides: Codable, Equatable {
     }
 }
 
-/// Ad blocking settings; the core expands presets (clyntis_config::adblock).
+/// Ad blocking settings; `presets` is kept empty for decoding legacy saved settings.
 struct AdblockSettings: Codable, Equatable {
     struct List: Codable, Equatable, Hashable {
         var name: String
@@ -61,7 +61,7 @@ struct AdblockSettings: Codable, Equatable {
         var format: String
     }
     var enabled = true
-    var presets = ["awavenue"]
+    var presets: [String] = []
     var custom: [List] = []
     var allow: [String] = []
     /// `nil` takes the core's default (on, on, nxdomain); optional so settings
@@ -76,12 +76,6 @@ struct AdblockSettings: Codable, Equatable {
         copy.allow = []
         return copy
     }
-
-    static let presetsOffered: [(id: String, name: String, detail: String)] = [
-        ("awavenue", "AWAvenue-Ads", L("国内 App 广告接口，约 1,000 条，误杀少")),
-        ("anti-ad", "anti-AD", L("覆盖面广，以国内为主，约 10 万条")),
-        ("adguard-dns", "AdGuard DNS filter", L("偏海外的广告与追踪，约 18 万条，内存占用较大")),
-    ]
 }
 
 /// Rewrite modules for decrypted HTTP (clyntis_config::rewrite::Settings).

@@ -192,8 +192,11 @@ mod tests {
             sniffing: Some(true),
             adblock: Some(crate::adblock::Settings {
                 enabled: true,
-                presets: vec!["awavenue".into()],
-                custom: vec![],
+                custom: vec![crate::adblock::List {
+                    name: "Custom".into(),
+                    url: "https://example.com/list.txt".into(),
+                    format: "clash".into(),
+                }],
                 allow: vec!["ok.test".into()],
                 ..Default::default()
             }),
@@ -233,7 +236,7 @@ mod tests {
         assert!(config.ipv6 && config.dns.ipv6);
         assert!(config.sniffer.enable);
         assert!(config.adblock.enable);
-        assert_eq!(config.adblock.lists[0].name, "AWAvenue-Ads");
+        assert_eq!(config.adblock.lists[0].name, "Custom");
         assert_eq!(config.adblock.allow, ["ok.test"]);
         // The profile's own sniff rules are kept, and omitted override-destination defaults to true.
         assert_eq!(config.sniffer.sniff.keys().collect::<Vec<_>>(), ["TLS"]);

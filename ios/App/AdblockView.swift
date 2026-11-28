@@ -60,18 +60,6 @@ struct AdblockView: View {
             }
             if let settings, settings.enabled {
                 Section(L("列表")) {
-                    ForEach(AdblockSettings.presetsOffered, id: \.id) { preset in
-                        Toggle(isOn: Binding(get: { settings.presets.contains(preset.id) }, set: { on in
-                            var next = settings
-                            next.presets = on ? next.presets + [preset.id] : next.presets.filter { $0 != preset.id }
-                            save(next)
-                        })) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(preset.name)
-                                Text(listLine(preset.name) ?? preset.detail).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
                     ForEach(settings.custom, id: \.self) { list in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(list.name)

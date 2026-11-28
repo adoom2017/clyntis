@@ -1218,7 +1218,7 @@ async fn adblock_closes_resolver_bypasses_and_answers_null() {
     let rejected = |rule: &str| ("REJECT".to_string(), rule.to_string());
     // HTTPDNS addresses on their service ports, but not on plain DNS.
     assert_eq!(
-        route("203.107.1.1", 80, "tcp").await,
+        route("1.1.1.1", 80, "tcp").await,
         rejected("Adblock(HTTPDNS)")
     );
     assert_eq!(
@@ -1228,7 +1228,7 @@ async fn adblock_closes_resolver_bypasses_and_answers_null() {
     assert_eq!(route("8.8.8.8", 53, "udp").await.0, "DIRECT");
     // Encrypted-DNS names, unless the user allows them.
     assert_eq!(
-        route("doh.pub", 443, "tcp").await,
+        route("cloudflare-dns.com", 443, "tcp").await,
         rejected("Adblock(HTTPDNS)")
     );
     assert_eq!(route("dns.google", 443, "tcp").await.0, "DIRECT");

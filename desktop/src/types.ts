@@ -156,10 +156,10 @@ export interface AdList {
   url: string;
   format: AdListFormat;
 }
-/** Ad blocking settings; the core expands presets and merges them. */
+/** Ad blocking settings; legacy `presets` is kept optional for decoding saved settings. */
 export interface AdblockSettings {
   enabled: boolean;
-  presets: string[];
+  presets?: string[];
   custom: AdList[];
   allow: string[];
   /** Refuse HTTPDNS and encrypted-DNS endpoints that bypass DNS filtering. */
@@ -169,32 +169,9 @@ export interface AdblockSettings {
   /** How DNS refuses a blocked name. */
   dnsAnswer?: "nxdomain" | "null";
 }
-export const adblockPresets = [
-  {
-    id: "awavenue",
-    name: "AWAvenue-Ads",
-    get description() {
-      return t("国内 App 广告接口，约 1,000 条，误杀少");
-    },
-  },
-  {
-    id: "anti-ad",
-    name: "anti-AD",
-    get description() {
-      return t("覆盖面广，以国内为主，约 10 万条");
-    },
-  },
-  {
-    id: "adguard-dns",
-    name: "AdGuard DNS filter",
-    get description() {
-      return t("偏海外的广告与追踪，约 18 万条");
-    },
-  },
-] as const;
 export const defaultAdblock: AdblockSettings = {
   enabled: true,
-  presets: ["awavenue"],
+  presets: [],
   custom: [],
   allow: [],
   blockHttpdns: true,

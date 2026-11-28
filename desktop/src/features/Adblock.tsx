@@ -7,7 +7,6 @@ import {
   type AdblockSettings,
   type AdblockStatus,
   type AdListFormat,
-  adblockPresets,
   defaultAdblock,
 } from "../types";
 import { usePageVisible } from "../visibility";
@@ -225,25 +224,6 @@ export function AdblockSettingsSection({
       </Setting>
       {adblock.enabled && (
         <>
-          {adblockPresets.map((preset) => (
-            <Setting
-              key={preset.id}
-              label={preset.name}
-              text={preset.description}
-            >
-              <Toggle
-                checked={adblock.presets.includes(preset.id)}
-                onChange={(on) =>
-                  update({
-                    presets: on
-                      ? [...adblock.presets, preset.id]
-                      : adblock.presets.filter((id) => id !== preset.id),
-                  })
-                }
-                label={preset.name}
-              />
-            </Setting>
-          ))}
           {adblock.custom.map((list) => (
             <Setting
               key={list.name}
