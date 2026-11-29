@@ -1007,8 +1007,12 @@ mod tests {
         assert!(config.ipv6 && config.dns.ipv6);
         settings.overrides.adblock = Some(clyntis_config::adblock::Settings {
             enabled: true,
-            presets: vec!["awavenue".into()],
-            custom: vec![],
+            presets: vec![],
+            custom: vec![clyntis_config::adblock::List {
+                name: "TestAds".into(),
+                url: "https://example.com/ads.yaml".into(),
+                format: "clash".into(),
+            }],
             allow: vec!["ok.test".into()],
             ..Default::default()
         });
