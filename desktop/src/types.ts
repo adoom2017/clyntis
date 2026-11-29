@@ -162,7 +162,7 @@ export interface AdblockSettings {
   presets?: string[];
   custom: AdList[];
   allow: string[];
-  /** Refuse HTTPDNS and encrypted-DNS endpoints that bypass DNS filtering. */
+  /** Legacy no-op field retained for backwards compatibility. */
   blockHttpdns?: boolean;
   /** Reject QUIC to an address without a name, so apps retry over TCP. */
   quicFallback?: boolean;
@@ -174,7 +174,6 @@ export const defaultAdblock: AdblockSettings = {
   presets: [],
   custom: [],
   allow: [],
-  blockHttpdns: true,
   quicFallback: true,
   dnsAnswer: "nxdomain",
 };

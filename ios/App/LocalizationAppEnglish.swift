@@ -6,8 +6,6 @@ let appEnglishText: [String: String] = [
     "列表": "Lists",
     "移除": "Remove",
     "添加列表": "Add list",
-    "拦截 HTTPDNS 和加密 DNS": "Block HTTPDNS and encrypted DNS",
-    "App 自带的 HTTPDNS、DoH 会绕过 DNS 过滤，拦截后退回系统 DNS": "Apps' own HTTPDNS and DoH bypass DNS filtering; blocked, they fall back to the system DNS",
     "QUIC 回退到 TCP": "Fall back from QUIC to TCP",
     "拒绝不知道域名的 QUIC，App 改用 TCP 后即可按域名拦截": "Refuses QUIC without a known domain; once the app switches to TCP, blocking by domain works",
     "拦截应答": "Block answer",

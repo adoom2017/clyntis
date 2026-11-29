@@ -193,9 +193,6 @@ export const en: Record<string, string> = {
   "广告域名在 DNS 层直接拒绝，并优先于所有规则":
     "Ad domains are refused at DNS, ahead of every rule",
   移除: "Remove",
-  "拦截 HTTPDNS 和加密 DNS": "Block HTTPDNS and encrypted DNS",
-  "不少 App 自带 HTTPDNS 或 DoH，绕过了 DNS 过滤；拦截后它们会退回系统 DNS":
-    "Many apps bring their own HTTPDNS or DoH and bypass DNS filtering; blocked, they fall back to the system DNS",
   "QUIC 回退到 TCP": "Fall back from QUIC to TCP",
   "拒绝不知道域名的 QUIC 连接，App 改用 TCP 后即可按域名拦截":
     "Refuses QUIC connections without a known domain; once the app switches to TCP, blocking by domain works",

@@ -64,8 +64,7 @@ struct AdblockSettings: Codable, Equatable {
     var presets: [String] = []
     var custom: [List] = []
     var allow: [String] = []
-    /// `nil` takes the core's default (on, on, nxdomain); optional so settings
-    /// saved before these options still decode.
+    /// Legacy no-op option retained for decoding previously saved settings JSON.
     var blockHttpdns: Bool?
     var quicFallback: Bool?
     var dnsAnswer: String?

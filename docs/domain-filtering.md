@@ -61,7 +61,6 @@ Clyntis 支持以下三种列表格式（`format`）：
 adblock:
   enable: true
   interval: 86400          # 自动更新间隔（秒），最小 3600
-  block-httpdns: true      # 拦截标准公共 DoH/DoT 入口（见第四节）
   quic-fallback: true      # 拒绝无域名的 QUIC (UDP 443) 使其回退到 TCP
   dns-answer: nxdomain     # nxdomain 或 null（0.0.0.0 / ::）
   allow:                   # 用户白名单（始终优先，支持运行期热更新）
@@ -97,26 +96,28 @@ adblock:
 
 ## 四、HTTPDNS 与加密 DNS 的处理
 
-部分应用会绕过系统 DNS，直接向内置的 DoH / DoT 或第三方 HTTPDNS 服务器发起请求，导致域名过滤规则失效。
-
-### `block-httpdns` 的默认覆盖范围
-
-`block-httpdns`（默认开启 `true`）仅拦截**标准全球公共 DoH / DoT 解析器**以及 **RFC / 浏览器金丝雀域名**（端口 `80, 443, 853, 4433, 8080, 8443`）：
-
-- **公共加密 DNS 解析器**（如 `1.1.1.1` / `1.0.0.1`、`8.8.8.8` / `8.8.4.4`、`9.9.9.9` / `149.112.112.112` 及对应的 IPv6 地址，以及 `dns.google`、`cloudflare-dns.com`、`one.one.one.one`、`dns.quad9.net`、`dns.adguard-dns.com`、`doh.opendns.com`、`dns.nextdns.io` 等）。
-- **金丝雀域名**（始终返回 `NXDOMAIN`）：`use-application-dns.net`（指示 Firefox 关闭自带 DoH）、`mask.icloud.com` / `mask-h2.icloud.com`（指示 iCloud Private Relay 回退）。
-
-### 按需补充第三方 / 云厂商 HTTPDNS 规则
-
-Clyntis 不再在代码中硬编码特定云厂商或商业 App 的 HTTPDNS 域名和 IP 段。如果你希望连同国内常见云服务或 App 自建 HTTPDNS 一并拦截，可以通过以下两种方式自行添加：
+部分浏览器和 App 会绕过系统 DNS，直接向公共 DoH / DoT 服务器或第三方 HTTPDNS 发起请求，导致域名过滤规则失效。Clyntis **不内置、不硬编码任何加密 DNS 或 HTTPDNS 拦截列表**；如果你需要阻止此类绕过行为，可以通过以下两种方式自行添加：
 
 #### 方式 1：作为本地或远程 `clash` 自定义列表加载
 
-新建一个 `.yaml` 或 `.txt` 规则列表（或托管到私有/Gist 链接后加入 `adblock.lists`）：
+新建一个 `.yaml` 或 `.txt` 规则列表（或托管到私有/Gist 链接后加入 `adblock.lists`），即可在 DNS 查询与连接层同时生效：
 
 ```yaml
 payload:
-  # 常见云厂商 / 公共 HTTPDNS 与 DoH/DoT 域名
+  # 浏览器 / 系统加密 DNS 探测域名（Firefox DoH / iCloud 私密转送）
+  - '+.use-application-dns.net'
+  - '+.mask.icloud.com'
+  - '+.mask-h2.icloud.com'
+  # 常见公共 DoH / DoT 域名
+  - '+.dns.google'
+  - '+.dns.google.com'
+  - '+.cloudflare-dns.com'
+  - '+.one.one.one.one'
+  - '+.dns.quad9.net'
+  - '+.doh.opendns.com'
+  - '+.dns.nextdns.io'
+  - '+.dns.adguard-dns.com'
+  # 常见云厂商 / 第三方 HTTPDNS 域名
   - '+.httpdns.aliyuncs.com'
   - '+.httpdns-api.aliyuncs.com'
   - '+.httpdns.alicdn.com'
@@ -134,11 +135,20 @@ payload:
   - '+.httpdns.push.heytapmobi.com'
   - '+.dns.weixin.qq.com'
   - '+.dns.weixin.qq.com.cn'
-  # 常见 HTTPDNS IP / CIDR 段（连接层拦截）
+  # 常见公共 DoH / HTTPDNS IP 段（连接层拦截）
+  - 'IP-CIDR,1.1.1.1/32'
+  - 'IP-CIDR,1.0.0.1/32'
+  - 'IP-CIDR,8.8.8.8/32'
+  - 'IP-CIDR,8.8.4.4/32'
+  - 'IP-CIDR,9.9.9.9/32'
+  - 'IP-CIDR,149.112.112.112/32'
   - 'IP-CIDR,203.107.1.0/24'
   - 'IP-CIDR,119.29.29.0/24'
   - 'IP-CIDR,119.28.28.28/32'
+  - 'IP-CIDR,43.132.43.43/32'
+  - 'IP-CIDR,43.132.55.55/32'
   - 'IP-CIDR,180.76.76.112/32'
+  - 'IP-CIDR,101.198.198.198/32'
   - 'IP-CIDR,223.5.5.5/32'
   - 'IP-CIDR,223.6.6.6/32'
 ```
@@ -178,5 +188,5 @@ rules:
 
 控制被过滤域名在 DNS 层面如何响应：
 
-- `nxdomain`（默认）：返回 `NXDOMAIN`（域名不存在）。绝大多数系统与浏览器能够立即放弃重试，且符合 Firefox DoH 金丝雀域名与 iCloud Private Relay 的标准探测协议（这两类入口域名始终强制返回 `NXDOMAIN`）。
+- `nxdomain`（默认）：返回 `NXDOMAIN`（域名不存在）。绝大多数系统与浏览器能够立即放弃重试，且符合 Firefox DoH 金丝雀域名与 iCloud Private Relay 的标准探测协议。
 - `null`：返回空地址（IPv4 返回 `0.0.0.0`，IPv6 返回 `::`）。部分应用在收到 `NXDOMAIN` 时会认为网络故障并不断切回内置兜底解析器重试，此时可改为 `null` 让其快速失败。

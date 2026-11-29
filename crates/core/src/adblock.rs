@@ -1,7 +1,7 @@
-//! Ad blocking at run time: the compiled lists, the allowlist, the endpoints
-//! of resolvers that bypass DNS filtering, and counters.
+//! Ad blocking at run time: the compiled lists, the allowlist, QUIC fallback,
+//! and counters.
 use clyntis_config::{
-    adblock::{Adblock, HTTPDNS_ADDRESSES, HTTPDNS_DOMAINS, HTTPDNS_PORTS},
+    adblock::Adblock,
     rule::{DomainSet, DomainSetBuilder, IpSet},
 };
 use ipnet::IpNet;
@@ -30,8 +30,6 @@ pub struct ListInfo {
 pub enum Block {
     /// A listed domain.
     List,
-    /// An HTTPDNS or encrypted-DNS endpoint.
-    Endpoint,
     /// A listed address.
     Address,
     /// QUIC to an address without a name, so the app retries over TCP.
@@ -41,7 +39,6 @@ impl Block {
     pub fn matched(self) -> &'static str {
         match self {
             Block::List => "Adblock",
-            Block::Endpoint => "Adblock(HTTPDNS)",
             Block::Address => "Adblock(IP)",
             Block::Quic => "Adblock(QUIC)",
         }
@@ -56,33 +53,10 @@ pub struct Filter {
     user_allow: RwLock<DomainSet>,
     /// Addresses from the lists.
     addresses: Arc<IpSet>,
-    endpoints: Arc<Endpoints>,
-    block_httpdns: bool,
     quic_fallback: bool,
     /// Answer blocked names with 0.0.0.0 / :: instead of NXDOMAIN.
     pub null_answer: bool,
     pub lists: Vec<ListInfo>,
-}
-/// The built-in HTTPDNS and encrypted-DNS endpoints.
-struct Endpoints {
-    domains: DomainSet,
-    addresses: IpSet,
-}
-impl Endpoints {
-    fn new() -> Self {
-        let mut domains = DomainSetBuilder::default();
-        for domain in HTTPDNS_DOMAINS {
-            domains.suffix(domain);
-        }
-        Self {
-            domains: domains.build(),
-            // Checked by clyntis-config's tests.
-            addresses: IpSet::new(
-                HTTPDNS_ADDRESSES.iter().filter_map(|net| net.parse().ok()),
-                false,
-            ),
-        }
-    }
 }
 impl Filter {
     pub fn new(
@@ -97,8 +71,6 @@ impl Filter {
             list_allow: Arc::new(list_allow),
             user_allow: RwLock::new(allow_set(&settings.allow)),
             addresses: Arc::new(IpSet::new(addresses, false)),
-            endpoints: Arc::new(Endpoints::new()),
-            block_httpdns: settings.block_httpdns,
             quic_fallback: settings.quic_fallback,
             null_answer: settings.dns_answer == "null",
             lists,
@@ -111,8 +83,6 @@ impl Filter {
             list_allow: self.list_allow.clone(),
             user_allow: RwLock::new(allow_set(&settings.allow)),
             addresses: self.addresses.clone(),
-            endpoints: self.endpoints.clone(),
-            block_httpdns: settings.block_httpdns,
             quic_fallback: settings.quic_fallback,
             null_answer: settings.dns_answer == "null",
             lists,
@@ -126,18 +96,9 @@ impl Filter {
         }
         !(self.list_allow.matches(host) || self.user_allow.read().unwrap().matches(host))
     }
-    /// Whether DNS refuses `host`: a listed domain or an encrypted-DNS name.
+    /// Whether DNS refuses `host`: a listed domain.
     pub fn refuses_name(&self, host: &str) -> Option<Block> {
-        if self.blocks(host) {
-            return Some(Block::List);
-        }
-        self.endpoint_name(host).then_some(Block::Endpoint)
-    }
-    fn endpoint_name(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.');
-        self.block_httpdns
-            && self.endpoints.domains.matches(host)
-            && !self.user_allow.read().unwrap().matches(host)
+        self.blocks(host).then_some(Block::List)
     }
     /// Whether a connection to `host` (a name, or an address the core could
     /// not name) is refused, and why. Names are never resolved here.
@@ -150,12 +111,6 @@ impl Filter {
             return self.refuses_name(host);
         };
         let ip = ip.to_canonical();
-        if self.block_httpdns
-            && HTTPDNS_PORTS.contains(&port)
-            && self.endpoints.addresses.matches(ip)
-        {
-            return Some(Block::Endpoint);
-        }
         if self.addresses.matches(ip) {
             return Some(Block::Address);
         }
@@ -352,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_addresses_and_httpdns_endpoints_via_ip_set() {
+    fn refuses_addresses_and_quic_via_ip_set() {
         let filter = Filter::new(
             DomainSetBuilder::default().build(),
             DomainSetBuilder::default().build(),
@@ -362,7 +317,6 @@ mod tests {
                 "2001:db8:ad::/48".parse().unwrap(),
             ],
             &Adblock {
-                block_httpdns: true,
                 quic_fallback: true,
                 ..Adblock::default()
             },
@@ -384,18 +338,8 @@ mod tests {
             Some(Block::Address)
         );
         assert_eq!(filter.refuses("[2001:db8:ff::1]", 443, "tcp"), None);
-        // HTTPDNS endpoint blocked on HTTPDNS ports, not on unrelated ports.
-        assert_eq!(filter.refuses("1.1.1.1", 443, "tcp"), Some(Block::Endpoint));
-        assert_eq!(
-            filter.refuses("1.1.1.1", 8443, "tcp"),
-            Some(Block::Endpoint)
-        );
-        assert_eq!(
-            filter.refuses("[2606:4700:4700::1111]", 443, "tcp"),
-            Some(Block::Endpoint)
-        );
-        assert_eq!(filter.refuses("8.8.8.8", 80, "tcp"), Some(Block::Endpoint));
-        assert_eq!(filter.refuses("1.1.1.1", 22, "tcp"), None);
+        // Public DNS endpoints are not blocked unless listed.
+        assert_eq!(filter.refuses("1.1.1.1", 443, "tcp"), None);
         // QUIC fallback still fires on unblocked UDP 443.
         assert_eq!(
             filter.refuses("198.51.100.1", 443, "udp"),

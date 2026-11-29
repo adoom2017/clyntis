@@ -1,9 +1,8 @@
 //! Ad blocking: lists of ad, tracking and analytics domains (and addresses)
-//! that DNS refuses and connections reject, ahead of every rule. Apps that
-//! skip the system resolver are pushed back to it: HTTPDNS and DNS-over-HTTPS
-//! endpoints are refused, and QUIC to a bare address falls back to TCP,
-//! where the name can be sniffed. The apps write the `adblock` section from
-//! their settings (see `overrides`).
+//! that DNS refuses and connections reject, ahead of every rule. QUIC to a
+//! bare address falls back to TCP when `quic-fallback` is enabled, where the
+//! name can be sniffed. The apps write the `adblock` section from their
+//! settings (see `overrides`).
 use crate::rule::DomainSetBuilder;
 use anyhow::{Result, ensure};
 use ipnet::IpNet;
@@ -20,8 +19,9 @@ pub struct Adblock {
     pub allow: Vec<String>,
     /// Seconds between list updates.
     pub interval: u64,
-    /// Refuse the built-in HTTPDNS and encrypted-DNS endpoints, so apps fall
-    /// back to the system resolver, which the lists filter.
+    /// Legacy no-op option retained for deserializing existing `config.yaml`
+    /// files under `deny_unknown_fields`.
+    #[serde(default, skip_serializing)]
     pub block_httpdns: bool,
     /// Reject QUIC (UDP 443) whose destination has no known name: the app
     /// retries over TCP, where TLS sniffing finds the name.
@@ -45,44 +45,6 @@ impl Default for Adblock {
 }
 
 pub const DNS_ANSWERS: [&str; 2] = ["nxdomain", "null"];
-
-/// Ports on which the HTTPDNS addresses below serve lookups: HTTP, HTTPS and
-/// DNS over TLS / QUIC. Port 53 stays open: plain DNS reaches the core anyway.
-pub const HTTPDNS_PORTS: [u16; 6] = [80, 443, 853, 4433, 8080, 8443];
-/// Addresses that answer lookups over HTTP(S) or TLS for apps that bypass the
-/// system resolver: public DoH/DoT resolvers.
-pub const HTTPDNS_ADDRESSES: [&str; 12] = [
-    // Public resolvers' DoH / DoT.
-    "1.1.1.1/32",
-    "1.0.0.1/32",
-    "8.8.8.8/32",
-    "8.8.4.4/32",
-    "9.9.9.9/32",
-    "149.112.112.112/32",
-    // IPv6 DoH / DoT endpoints.
-    "2606:4700:4700::1111/128",
-    "2606:4700:4700::1001/128",
-    "2001:4860:4860::8888/128",
-    "2001:4860:4860::8844/128",
-    "2620:fe::fe/128",
-    "2620:fe::9/128",
-];
-/// Names of the same kind of endpoints, refused at DNS and on connection.
-/// Each covers its subdomains.
-pub const HTTPDNS_DOMAINS: [&str; 10] = [
-    "dns.google",
-    "dns.google.com",
-    "cloudflare-dns.com",
-    "one.one.one.one",
-    "dns.quad9.net",
-    "doh.opendns.com",
-    "dns.nextdns.io",
-    // Firefox turns its own DoH off when this name does not resolve.
-    "use-application-dns.net",
-    // iCloud Private Relay, which Apple disables on NXDOMAIN for these.
-    "mask.icloud.com",
-    "mask-h2.icloud.com",
-];
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -616,6 +578,8 @@ pub struct Settings {
     pub presets: Vec<String>,
     pub custom: Vec<List>,
     pub allow: Vec<String>,
+    /// Legacy no-op option retained for deserializing existing settings JSON.
+    #[serde(default, skip_serializing)]
     pub block_httpdns: bool,
     pub quic_fallback: bool,
     pub dns_answer: String,
@@ -711,20 +675,14 @@ mod tests {
     }
 
     #[test]
-    fn built_in_endpoints_parse_and_settings_default_on() {
-        for net in HTTPDNS_ADDRESSES {
-            net.parse::<IpNet>().unwrap();
-        }
-        let mut builder = DomainSetBuilder::default();
-        for domain in HTTPDNS_DOMAINS {
-            allow_pattern(&mut builder, domain).unwrap();
-        }
-        // Stored settings from before these options keep them on.
-        let old: Settings =
-            serde_json::from_str(r#"{"enabled":true,"presets":[],"custom":[],"allow":[]}"#)
-                .unwrap();
+    fn legacy_settings_deserialize_and_defaults_apply() {
+        // Stored settings with or without legacy fields deserialize cleanly.
+        let old: Settings = serde_json::from_str(
+            r#"{"enabled":true,"presets":[],"custom":[],"allow":[],"blockHttpdns":true}"#,
+        )
+        .unwrap();
         let config = old.to_config().unwrap();
-        assert!(config.block_httpdns && config.quic_fallback && config.dns_answer == "nxdomain");
+        assert!(config.quic_fallback && config.dns_answer == "nxdomain");
         assert!(
             Adblock {
                 dns_answer: "zero".into(),

@@ -76,17 +76,6 @@ struct AdblockView: View {
                     Button(L("添加列表"), systemImage: "plus") { addingList = true }
                 }
                 Section {
-                    Toggle(isOn: Binding(get: { settings.blockHttpdns ?? true }, set: { on in
-                        var next = settings
-                        next.blockHttpdns = on
-                        save(next)
-                    })) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L("拦截 HTTPDNS 和加密 DNS"))
-                            Text(L("App 自带的 HTTPDNS、DoH 会绕过 DNS 过滤，拦截后退回系统 DNS"))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
                     Toggle(isOn: Binding(get: { settings.quicFallback ?? true }, set: { on in
                         var next = settings
                         next.quicFallback = on

@@ -1754,9 +1754,7 @@ impl Resolver {
                 .add_query(query.clone());
             // `null` answers an unroutable address (other types get no data):
             // some apps retry an NXDOMAIN at once, but give up on 0.0.0.0.
-            // Endpoint names stay NXDOMAIN: Firefox's canary and iCloud
-            // Private Relay only stand down on a negative answer.
-            if !filter.null_answer || block != crate::adblock::Block::List {
+            if !filter.null_answer {
                 response.set_response_code(ResponseCode::NXDomain);
             } else if let Some(data) = match query.query_type() {
                 RecordType::A => Some(RData::A(A(std::net::Ipv4Addr::UNSPECIFIED))),

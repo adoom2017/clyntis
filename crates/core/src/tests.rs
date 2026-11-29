@@ -1205,7 +1205,7 @@ async fn adblock_closes_resolver_bypasses_and_answers_null() {
         config.directory = dir.clone();
         Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap()
     };
-    let core = parse("  dns-answer: null\n  allow: [dns.google]\n");
+    let core = parse("  dns-answer: null\n  allow: [ok.ads.test]\n");
     core.prepare_resources(false).await.unwrap();
     let route = |host: &str, port: u16, network: &'static str| {
         let core = core.clone();
@@ -1216,22 +1216,9 @@ async fn adblock_closes_resolver_bypasses_and_answers_null() {
         }
     };
     let rejected = |rule: &str| ("REJECT".to_string(), rule.to_string());
-    // HTTPDNS addresses on their service ports, but not on plain DNS.
-    assert_eq!(
-        route("1.1.1.1", 80, "tcp").await,
-        rejected("Adblock(HTTPDNS)")
-    );
-    assert_eq!(
-        route("8.8.8.8", 853, "tcp").await,
-        rejected("Adblock(HTTPDNS)")
-    );
-    assert_eq!(route("8.8.8.8", 53, "udp").await.0, "DIRECT");
-    // Encrypted-DNS names, unless the user allows them.
-    assert_eq!(
-        route("cloudflare-dns.com", 443, "tcp").await,
-        rejected("Adblock(HTTPDNS)")
-    );
-    assert_eq!(route("dns.google", 443, "tcp").await.0, "DIRECT");
+    // Listed domain is refused, unless the user allows it.
+    assert_eq!(route("x.ads.test", 443, "tcp").await, rejected("Adblock"));
+    assert_eq!(route("ok.ads.test", 443, "tcp").await.0, "DIRECT");
     // Listed addresses, and QUIC only when the destination has no name.
     assert_eq!(
         route("198.51.100.7", 443, "tcp").await,
@@ -1261,7 +1248,7 @@ async fn adblock_closes_resolver_bypasses_and_answers_null() {
             hickory_proto::op::Message::from_vec(&bytes).unwrap()
         }
     };
-    // `null` answers listed names with 0.0.0.0 …
+    // `null` answers listed names with 0.0.0.0.
     let listed = answer(&core, "x.ads.test.").await;
     assert_eq!(
         listed.response_code(),
@@ -1271,22 +1258,11 @@ async fn adblock_closes_resolver_bypasses_and_answers_null() {
         listed.answers()[0].data().ip_addr(),
         Some(std::net::Ipv4Addr::UNSPECIFIED.into())
     );
-    // … but endpoint names stay negative, as Firefox and Private Relay need.
-    assert_eq!(
-        answer(&core, "use-application-dns.net.")
-            .await
-            .response_code(),
-        hickory_proto::op::ResponseCode::NXDomain
-    );
 
-    // Both bypass defences can be turned off.
+    // QUIC fallback can be turned off, and legacy `block-httpdns` still parses.
     let core = parse("  block-httpdns: false\n  quic-fallback: false\n");
     core.prepare_resources(false).await.unwrap();
-    for (host, port, network) in [
-        ("203.107.1.1", 80, "tcp"),
-        ("doh.pub", 443, "tcp"),
-        ("203.0.113.9", 443, "udp"),
-    ] {
+    for (host, port, network) in [("1.1.1.1", 443, "tcp"), ("203.0.113.9", 443, "udp")] {
         let decision = core
             .route_decision(&Target::new(host, port).unwrap(), network)
             .await

@@ -243,18 +243,6 @@ export function AdblockSettingsSection({
             </Setting>
           ))}
           <Setting
-            label={t("拦截 HTTPDNS 和加密 DNS")}
-            text={t(
-              "不少 App 自带 HTTPDNS 或 DoH，绕过了 DNS 过滤；拦截后它们会退回系统 DNS",
-            )}
-          >
-            <Toggle
-              checked={adblock.blockHttpdns ?? true}
-              onChange={(blockHttpdns) => update({ blockHttpdns })}
-              label={t("拦截 HTTPDNS 和加密 DNS")}
-            />
-          </Setting>
-          <Setting
             label={t("QUIC 回退到 TCP")}
             text={t(
               "拒绝不知道域名的 QUIC 连接，App 改用 TCP 后即可按域名拦截",
