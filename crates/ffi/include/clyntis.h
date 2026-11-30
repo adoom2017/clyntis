@@ -108,6 +108,17 @@ int32_t meta_profile_add_links_v1(const uint8_t *config, size_t length,
     const uint8_t *text, size_t text_len,
     const uint8_t *password, size_t password_len,
     uint8_t *buffer, size_t capacity, size_t *output_length);
+/* Import a Tailscale node from JSON TailscaleNodeInput into a minimal YAML profile.
+ * mode is "whitelist" (default when empty) or "blacklist". Writes JSON
+ * {"yaml","nodes":[...],"skipped":[],"autoRouting"}. */
+int32_t meta_import_tailscale_node_v1(const uint8_t *request, size_t request_len,
+    const uint8_t *mode, size_t mode_len,
+    uint8_t *buffer, size_t capacity, size_t *output_length);
+/* Append a Tailscale node from JSON TailscaleNodeInput to an existing YAML profile.
+ * Writes JSON {"yaml","nodes":[...],"skipped":[],"autoRouting"}. */
+int32_t meta_profile_add_tailscale_v1(const uint8_t *config, size_t length,
+    const uint8_t *request, size_t request_len,
+    uint8_t *buffer, size_t capacity, size_t *output_length);
 /* Export a profile's VLESS/Hysteria2 nodes as share links, optionally encrypted
  * with password (when non-NULL/non-empty). Writes JSON {"text","count","encrypted"}. */
 int32_t meta_export_node_links_v1(const uint8_t *config, size_t length,

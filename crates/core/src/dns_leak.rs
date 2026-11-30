@@ -446,6 +446,25 @@ mod tests {
         assert_eq!(codes(&audit), ["dns-disabled"]);
     }
 
+    #[test]
+    fn auto_routed_profiles_do_not_report_resolving_rule_leaks() {
+        let single = core(
+            "proxies:\n  - {name: Tokyo, type: vless, server: 1.2.3.4, port: 443, uuid: 11111111-1111-4111-8111-111111111111}\n",
+        );
+        let audit = single.dns_leak_audit();
+        assert!(!audit.leaking, "{:?}", audit.findings);
+        assert!(!codes(&audit).contains(&"resolving-rules"));
+
+        let mixed = clyntis_config::custom::apply(
+            "proxies:\n  - {name: Tokyo, type: vless, server: 1.2.3.4, port: 443, uuid: 11111111-1111-4111-8111-111111111111}\n  - {name: ts, type: tailscale}\n",
+            &["DOMAIN-SUFFIX,example.com,Proxy".into()],
+        )
+        .unwrap();
+        let mixed_audit = core(&mixed.yaml).dns_leak_audit();
+        assert!(!mixed_audit.leaking, "{:?}", mixed_audit.findings);
+        assert!(!codes(&mixed_audit).contains(&"resolving-rules"));
+    }
+
     /// Live: `cargo test -p clyntis-core live_dns_leak_test -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "needs the network and bash.ws"]

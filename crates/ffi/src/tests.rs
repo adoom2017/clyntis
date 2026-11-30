@@ -1377,6 +1377,46 @@ fn node_links_import_inspect_append_and_update_via_ffi() {
     assert_eq!(info2["autoRouting"], "blacklist");
     assert_eq!(info2["nodes"].as_array().unwrap().len(), 1);
     assert_eq!(info2["nodes"][0]["name"], "Node2");
+
+    let ts_req =
+        br#"{"name":"Work","authKey":"tskey-auth-ffi","exitNode":"us-exit","acceptRoutes":true}"#;
+    let ts_imported = read_json(|buf, cap, out_len| unsafe {
+        meta_import_tailscale_node_v1(
+            ts_req.as_ptr(),
+            ts_req.len(),
+            mode.as_ptr(),
+            mode.len(),
+            buf,
+            cap,
+            out_len,
+        )
+    });
+    assert_eq!(ts_imported["nodes"][0]["name"], "Work");
+    assert_eq!(ts_imported["nodes"][0]["kind"], "tailscale");
+    assert_eq!(ts_imported["nodes"][0]["server"], "exit-node: us-exit");
+
+    let ts_add_req = br#"{"name":"Home","authKey":"tskey-auth-ffi-2","dialerProxy":"Node2"}"#;
+    let ts_appended = read_json(|buf, cap, out_len| unsafe {
+        meta_profile_add_tailscale_v1(
+            out.as_ptr(),
+            len,
+            ts_add_req.as_ptr(),
+            ts_add_req.len(),
+            buf,
+            cap,
+            out_len,
+        )
+    });
+    assert_eq!(ts_appended["nodes"][0]["name"], "Home");
+    let yaml_ts = ts_appended["yaml"].as_str().unwrap().as_bytes();
+    let info3 = read_json(|buf, cap, out_len| unsafe {
+        meta_profile_nodes_v1(yaml_ts.as_ptr(), yaml_ts.len(), buf, cap, out_len)
+    });
+    assert_eq!(info3["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        info3["dialerTargets"],
+        serde_json::json!(["Proxy", "Node2"])
+    );
 }
 
 fn make_icmp_echo(seq_no: u16, payload: &[u8]) -> Vec<u8> {

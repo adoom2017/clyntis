@@ -3,7 +3,7 @@
 //! Parses single links, multi-line lists, or Base64-encoded subscriptions into
 //! minimal `proxies:` YAML profiles that rely on `auto` GeoIP/GeoSite routing.
 
-use crate::auto::{AutoRouting, is_routable, should_auto_route};
+use crate::auto::{AutoRouting, should_auto_route};
 use crate::{Config, Proxy, ProxyKind};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
@@ -37,12 +37,27 @@ pub struct NodesImport {
     pub auto_routing: AutoRouting,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TailscaleNodeInput {
+    pub name: String,
+    pub auth_key: String,
+    pub control_url: Option<String>,
+    pub hostname: Option<String>,
+    pub exit_node: Option<String>,
+    pub accept_routes: bool,
+    pub ephemeral: bool,
+    pub dialer_proxy: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileNodes {
     pub is_auto: bool,
     pub auto_routing: Option<AutoRouting>,
     pub nodes: Vec<NodeSummary>,
+    #[serde(default)]
+    pub dialer_targets: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,18 +583,45 @@ fn parse_links_into(
     Ok((proxy_values, nodes, skipped))
 }
 
+fn tailscale_display_server(exit_node: Option<&str>, control_url: Option<&str>) -> String {
+    if let Some(exit) = exit_node.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("exit-node: {exit}")
+    } else if let Some(ctrl) = control_url.map(str::trim).filter(|s| !s.is_empty()) {
+        ctrl.to_owned()
+    } else {
+        "tailnet".into()
+    }
+}
+
 fn summarize_proxy(p: &Proxy) -> NodeSummary {
-    let kind = match p.kind {
-        ProxyKind::Vless => "vless",
-        ProxyKind::Hysteria2 => "hysteria2",
-        ProxyKind::Trojan => "trojan",
-        ProxyKind::Tailscale => "tailscale",
-    };
-    NodeSummary {
-        name: p.name.clone(),
-        kind: kind.into(),
-        server: p.server.clone(),
-        port: p.port,
+    match p.kind {
+        ProxyKind::Vless => NodeSummary {
+            name: p.name.clone(),
+            kind: "vless".into(),
+            server: p.server.clone(),
+            port: p.port,
+        },
+        ProxyKind::Hysteria2 => NodeSummary {
+            name: p.name.clone(),
+            kind: "hysteria2".into(),
+            server: p.server.clone(),
+            port: p.port,
+        },
+        ProxyKind::Trojan => NodeSummary {
+            name: p.name.clone(),
+            kind: "trojan".into(),
+            server: p.server.clone(),
+            port: p.port,
+        },
+        ProxyKind::Tailscale => NodeSummary {
+            name: p.name.clone(),
+            kind: "tailscale".into(),
+            server: tailscale_display_server(
+                p.tailscale.exit_node.as_deref(),
+                p.tailscale.control_url.as_deref(),
+            ),
+            port: 0,
+        },
     }
 }
 
@@ -862,10 +904,143 @@ pub fn inspect_profile(yaml: &str) -> Result<ProfileNodes> {
         .as_mapping()
         .context("configuration must be a YAML mapping")?;
     let is_auto = should_auto_route(map, &cfg.proxies);
+    let mut seen = HashSet::new();
+    let mut dialer_targets = Vec::new();
+    for g in &cfg.proxy_groups {
+        if g.name != "GLOBAL" && seen.insert(g.name.clone()) {
+            dialer_targets.push(g.name.clone());
+        }
+    }
+    for p in &cfg.proxies {
+        if matches!(p.kind, ProxyKind::Vless | ProxyKind::Hysteria2) && seen.insert(p.name.clone())
+        {
+            dialer_targets.push(p.name.clone());
+        }
+    }
     Ok(ProfileNodes {
         is_auto,
         auto_routing: is_auto.then_some(cfg.auto_routing),
         nodes: cfg.proxies.iter().map(summarize_proxy).collect(),
+        dialer_targets,
+    })
+}
+
+fn build_tailscale_mapping(
+    input: &TailscaleNodeInput,
+    used: &mut HashSet<String>,
+) -> Result<(Value, NodeSummary)> {
+    let auth_key = input.auth_key.trim();
+    ensure!(!auth_key.is_empty(), "Tailscale auth key is required");
+    let preferred = input.name.trim();
+    let preferred = if preferred.is_empty() {
+        "Tailscale"
+    } else {
+        preferred
+    };
+    let name = dedup_name(preferred.to_owned(), used);
+
+    let mut map = Mapping::new();
+    map.insert(Value::from("name"), Value::from(name.clone()));
+    map.insert(Value::from("type"), Value::from("tailscale"));
+    map.insert(Value::from("auth-key"), Value::from(auth_key));
+
+    let control_url = input
+        .control_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(ctrl) = control_url {
+        map.insert(Value::from("control-url"), Value::from(ctrl));
+    }
+    if let Some(hostname) = input
+        .hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert(Value::from("hostname"), Value::from(hostname));
+    }
+    let exit_node = input
+        .exit_node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(exit) = exit_node {
+        map.insert(Value::from("exit-node"), Value::from(exit));
+    }
+    if input.accept_routes {
+        map.insert(Value::from("accept-routes"), Value::from(true));
+    }
+    if input.ephemeral {
+        map.insert(Value::from("ephemeral"), Value::from(true));
+    }
+    if let Some(via) = input
+        .dialer_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert(Value::from("dialer-proxy"), Value::from(via));
+    }
+
+    let summary = NodeSummary {
+        name,
+        kind: "tailscale".into(),
+        server: tailscale_display_server(exit_node, control_url),
+        port: 0,
+    };
+    Ok((Value::Mapping(map), summary))
+}
+
+/// Builds a minimal YAML configuration containing a single Tailscale node.
+pub fn import_tailscale_node(input: &TailscaleNodeInput, mode: AutoRouting) -> Result<NodesImport> {
+    let mut used = HashSet::new();
+    seed_reserved_names(&mut used);
+    let (proxy_val, summary) = build_tailscale_mapping(input, &mut used)?;
+    let mut root = Mapping::new();
+    root.insert(Value::from("auto-routing"), Value::from(mode.as_str()));
+    root.insert(Value::from("proxies"), Value::Sequence(vec![proxy_val]));
+    let yaml = serde_yaml::to_string(&Value::Mapping(root))?;
+    Config::parse(yaml.as_bytes())?;
+    Ok(NodesImport {
+        yaml,
+        nodes: vec![summary],
+        skipped: Vec::new(),
+        auto_routing: mode,
+    })
+}
+
+/// Appends a Tailscale node to an existing YAML configuration's `proxies:`.
+pub fn append_tailscale_node(
+    existing_yaml: &str,
+    input: &TailscaleNodeInput,
+) -> Result<NodesImport> {
+    let cfg = Config::parse(existing_yaml.as_bytes())?;
+    let mut doc: Value = serde_yaml::from_str(existing_yaml)?;
+    let map = doc
+        .as_mapping_mut()
+        .context("configuration must be a YAML mapping")?;
+    let mut used: HashSet<String> = cfg.proxies.iter().map(|p| p.name.clone()).collect();
+    for g in &cfg.proxy_groups {
+        used.insert(g.name.clone());
+    }
+    seed_reserved_names(&mut used);
+    let (proxy_val, summary) = build_tailscale_mapping(input, &mut used)?;
+
+    let existing_seq = map
+        .entry(Value::from("proxies"))
+        .or_insert_with(|| Value::Sequence(Vec::new()))
+        .as_sequence_mut()
+        .context("proxies must be a YAML sequence")?;
+    existing_seq.push(proxy_val);
+
+    let yaml = serde_yaml::to_string(&doc)?;
+    let updated = Config::parse(yaml.as_bytes())?;
+    Ok(NodesImport {
+        yaml,
+        nodes: vec![summary],
+        skipped: Vec::new(),
+        auto_routing: updated.auto_routing,
     })
 }
 
@@ -919,9 +1094,10 @@ pub fn update_nodes(
     let map = doc
         .as_mapping_mut()
         .context("configuration must be a YAML mapping")?;
-    let is_auto = should_auto_route(map, &cfg.proxies);
 
     if !remove_names.is_empty() {
+        let has_rules = map.contains_key(Value::from("rules"));
+        let has_proxy_groups = map.contains_key(Value::from("proxy-groups"));
         let remove: HashSet<&str> = remove_names.iter().map(String::as_str).collect();
         let seq = map
             .get_mut(Value::from("proxies"))
@@ -932,12 +1108,31 @@ pub fn update_nodes(
                 .and_then(Value::as_str)
                 .is_none_or(|name| !remove.contains(name))
         });
-        if is_auto {
-            let remaining: Vec<Proxy> = serde_yaml::from_value(Value::Sequence(seq.clone()))?;
+        let remaining: Vec<Proxy> = serde_yaml::from_value(Value::Sequence(seq.clone()))?;
+        if !has_rules {
             ensure!(
-                remaining.iter().any(is_routable),
+                !remaining.is_empty(),
                 "at least one node must remain in an auto-routed profile"
             );
+        }
+        let mut valid_targets: HashSet<String> = remaining.iter().map(|p| p.name.clone()).collect();
+        if has_proxy_groups {
+            for g in &cfg.proxy_groups {
+                valid_targets.insert(g.name.clone());
+            }
+        } else if !has_rules {
+            for g in crate::auto::build_auto_groups(&remaining).0 {
+                valid_targets.insert(g.name);
+            }
+        }
+        let dialer_key = Value::from("dialer-proxy");
+        for item in seq.iter_mut() {
+            if let Some(m) = item.as_mapping_mut()
+                && let Some(target) = m.get(&dialer_key).and_then(Value::as_str)
+                && !valid_targets.contains(target)
+            {
+                m.remove(&dialer_key);
+            }
         }
     }
 
@@ -1099,5 +1294,66 @@ mod tests {
         let appended =
             append_links_with_password(&single.yaml, &wrapped, Some("node-secret-pw")).unwrap();
         assert_eq!(appended.nodes.len(), 3);
+    }
+
+    #[test]
+    fn tailscale_import_append_inspect_and_dangling_dialer_cleanup() {
+        let empty_key = TailscaleNodeInput {
+            name: "ts".into(),
+            auth_key: "   ".into(),
+            ..Default::default()
+        };
+        assert!(import_tailscale_node(&empty_key, AutoRouting::Whitelist).is_err());
+
+        let ts_only = import_tailscale_node(
+            &TailscaleNodeInput {
+                name: "".into(),
+                auth_key: " tskey-auth-1 ".into(),
+                control_url: Some(" https://headscale.example ".into()),
+                hostname: Some(" mac-mini ".into()),
+                accept_routes: true,
+                ephemeral: true,
+                ..Default::default()
+            },
+            AutoRouting::Whitelist,
+        )
+        .unwrap();
+        assert_eq!(ts_only.nodes.len(), 1);
+        assert_eq!(ts_only.nodes[0].name, "Tailscale");
+        assert_eq!(ts_only.nodes[0].kind, "tailscale");
+        assert_eq!(ts_only.nodes[0].server, "https://headscale.example");
+        assert_eq!(ts_only.nodes[0].port, 0);
+
+        let vless = import_links(VLESS_REALITY, AutoRouting::Whitelist).unwrap();
+        let info = inspect_profile(&vless.yaml).unwrap();
+        assert_eq!(info.dialer_targets, ["Proxy", "US Node"]);
+
+        let appended = append_tailscale_node(
+            &vless.yaml,
+            &TailscaleNodeInput {
+                name: "Proxy".into(),
+                auth_key: "tskey-auth-2".into(),
+                exit_node: Some("us-exit".into()),
+                dialer_proxy: Some("US Node".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(appended.nodes[0].name, "Proxy (2)");
+        assert_eq!(appended.nodes[0].server, "exit-node: us-exit");
+
+        let info2 = inspect_profile(&appended.yaml).unwrap();
+        assert_eq!(info2.nodes.len(), 2);
+        assert_eq!(info2.nodes[1].server, "exit-node: us-exit");
+        assert_eq!(info2.dialer_targets, ["Proxy", "US Node"]);
+
+        // Removing the VLESS node strips the dangling dialer-proxy from the Tailscale node.
+        let cleaned = update_nodes(&appended.yaml, &["US Node".into()], None).unwrap();
+        let cfg = Config::parse(cleaned.as_bytes()).unwrap();
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].dialer_proxy, None);
+
+        // Removing the last remaining node is refused.
+        assert!(update_nodes(&cleaned, &["Proxy (2)".into()], None).is_err());
     }
 }

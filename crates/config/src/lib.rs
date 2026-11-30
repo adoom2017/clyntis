@@ -10,6 +10,7 @@ pub mod rewrite;
 pub mod uri;
 pub use auto::AutoRouting;
 pub use compat::*;
+pub use uri::TailscaleNodeInput;
 pub mod rule;
 pub mod syntax;
 

@@ -102,10 +102,34 @@ final class CoreSession {
         let autoRouting: String
     }
 
+    struct TailscaleNodeInput: Encodable {
+        let name: String
+        let authKey: String
+        let controlUrl: String?
+        let hostname: String?
+        let exitNode: String?
+        let acceptRoutes: Bool
+        let ephemeral: Bool
+        let dialerProxy: String?
+    }
+
     struct ProfileNodes: Decodable {
         let isAuto: Bool
         let autoRouting: String?
         let nodes: [NodeSummary]
+        let dialerTargets: [String]
+
+        enum CodingKeys: String, CodingKey {
+            case isAuto, autoRouting, nodes, dialerTargets
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            isAuto = try c.decode(Bool.self, forKey: .isAuto)
+            autoRouting = try c.decodeIfPresent(String.self, forKey: .autoRouting)
+            nodes = try c.decode([NodeSummary].self, forKey: .nodes)
+            dialerTargets = try c.decodeIfPresent([String].self, forKey: .dialerTargets) ?? []
+        }
     }
 
     struct NodesExportResult: Decodable {
@@ -128,6 +152,22 @@ final class CoreSession {
                             pwData.isEmpty ? nil : pwPtr.bindMemory(to: UInt8.self).baseAddress, pwData.count,
                             $0, $1, $2)
                     }
+                }
+            }
+        }
+        return try JSONDecoder().decode(NodesImportResult.self, from: data)
+    }
+
+    static func importTailscaleNode(_ node: TailscaleNodeInput, mode: String) throws -> NodesImportResult {
+        let reqData = try JSONEncoder().encode(node)
+        let modeData = Data(mode.utf8)
+        let data = try reqData.withUnsafeBytes { reqPtr in
+            try modeData.withUnsafeBytes { modePtr in
+                try read(limit: 24 * 1024 * 1024) {
+                    meta_import_tailscale_node_v1(
+                        reqPtr.bindMemory(to: UInt8.self).baseAddress, reqPtr.count,
+                        modePtr.bindMemory(to: UInt8.self).baseAddress, modePtr.count,
+                        $0, $1, $2)
                 }
             }
         }
@@ -158,6 +198,21 @@ final class CoreSession {
                             pwData.isEmpty ? nil : pwPtr.bindMemory(to: UInt8.self).baseAddress, pwData.count,
                             $0, $1, $2)
                     }
+                }
+            }
+        }
+        return try JSONDecoder().decode(NodesImportResult.self, from: data)
+    }
+
+    static func addTailscaleNode(_ node: TailscaleNodeInput, to configuration: Data) throws -> NodesImportResult {
+        let reqData = try JSONEncoder().encode(node)
+        let data = try configuration.withUnsafeBytes { configPtr in
+            try reqData.withUnsafeBytes { reqPtr in
+                try read(limit: 24 * 1024 * 1024) {
+                    meta_profile_add_tailscale_v1(
+                        configPtr.bindMemory(to: UInt8.self).baseAddress, configPtr.count,
+                        reqPtr.bindMemory(to: UInt8.self).baseAddress, reqPtr.count,
+                        $0, $1, $2)
                 }
             }
         }

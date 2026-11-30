@@ -218,14 +218,14 @@ mod tests {
         let minimal = "proxies:\n  - {name: Tokyo, type: vless, server: 1.2.3.4, port: 443, uuid: 11111111-1111-4111-8111-111111111111}\n  - {name: SG, type: hysteria2, server: 5.6.7.8, port: 443, password: pass}\n";
         assert_eq!(
             targets(minimal).unwrap(),
-            ["DIRECT", "REJECT", "Proxy", "Auto", "Tokyo", "SG"]
+            ["DIRECT", "REJECT", "Proxy", "Tokyo", "SG"]
         );
         let applied = apply(minimal, &["DOMAIN-SUFFIX,example.com,Proxy".into()]).unwrap();
         assert!(applied.skipped.is_empty());
         let cfg = crate::Config::parse(applied.yaml.as_bytes()).unwrap();
         assert_eq!(cfg.rules[0], "DOMAIN-SUFFIX,example.com,Proxy");
         assert_eq!(cfg.rules.last().map(String::as_str), Some("MATCH,Proxy"));
-        assert_eq!(cfg.proxy_groups.len(), 2);
+        assert_eq!(cfg.proxy_groups.len(), 1);
         assert!(cfg.geodata_mode);
         assert!(cfg.geo_auto_update);
         assert!(cfg.dns.enable);
@@ -244,5 +244,21 @@ mod tests {
             cfg_empty.rules.last().map(String::as_str),
             Some("MATCH,Tokyo")
         );
+
+        let ts_only = "proxies:\n  - {name: ts, type: tailscale}\n";
+        assert_eq!(targets(ts_only).unwrap(), ["DIRECT", "REJECT", "ts"]);
+        let applied_ts = apply(ts_only, &["DOMAIN-SUFFIX,corp.test,ts".into()]).unwrap();
+        assert!(applied_ts.skipped.is_empty());
+        let cfg_ts = crate::Config::parse(applied_ts.yaml.as_bytes()).unwrap();
+        assert_eq!(cfg_ts.rules[0], "DOMAIN-SUFFIX,corp.test,ts");
+        assert_eq!(cfg_ts.rules[1], "DOMAIN-SUFFIX,ts.net,ts");
+        assert_eq!(
+            cfg_ts.rules.last().map(String::as_str),
+            Some("MATCH,DIRECT")
+        );
+        assert!(!cfg_ts.geodata_mode);
+        assert!(cfg_ts.dns.enable);
+        assert!(cfg_ts.sniffer.enable);
+        assert!(cfg_ts.tun.auto_dns);
     }
 }

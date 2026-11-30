@@ -243,10 +243,21 @@ export interface NodeImportResult {
   nodes: NodeSummary[];
   skipped: SkippedLink[];
 }
+export interface TailscaleNodeInput {
+  name: string;
+  authKey: string;
+  controlUrl?: string | null;
+  hostname?: string | null;
+  exitNode?: string | null;
+  acceptRoutes: boolean;
+  ephemeral: boolean;
+  dialerProxy?: string | null;
+}
 export interface ProfileNodes {
   isAuto: boolean;
   autoRouting: AutoRouting | null;
   nodes: NodeSummary[];
+  dialerTargets?: string[];
 }
 export interface NodesExport {
   text: string;

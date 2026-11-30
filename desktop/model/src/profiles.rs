@@ -502,6 +502,46 @@ impl Store {
         })
     }
 
+    pub fn import_tailscale_node(
+        &self,
+        name: String,
+        node: &clyntis_config::TailscaleNodeInput,
+        mode: clyntis_config::AutoRouting,
+    ) -> Result<NodeImportResult> {
+        let imported = clyntis_config::uri::import_tailscale_node(node, mode)?;
+        let trimmed = name.trim();
+        let chosen_name = if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else if let Some(first) = imported.nodes.first() {
+            truncate_utf8(&first.name, 256)
+        } else {
+            "Tailscale".into()
+        };
+        let profile = self.create(chosen_name, imported.yaml, None, None)?;
+        Ok(NodeImportResult {
+            profile: profile.summary(),
+            nodes: imported.nodes,
+            skipped: imported.skipped,
+        })
+    }
+
+    pub fn add_profile_tailscale(
+        &self,
+        id: Uuid,
+        node: &clyntis_config::TailscaleNodeInput,
+    ) -> Result<NodeImportResult> {
+        let mut profile = self.get(id)?;
+        let base_yaml = profile.pending.as_deref().unwrap_or(&profile.yaml);
+        let appended = clyntis_config::uri::append_tailscale_node(base_yaml, node)?;
+        profile.pending = Some(appended.yaml);
+        self.save(&profile)?;
+        Ok(NodeImportResult {
+            profile: profile.summary(),
+            nodes: appended.nodes,
+            skipped: appended.skipped,
+        })
+    }
+
     pub fn export_profile_links(
         &self,
         id: Uuid,
@@ -1101,5 +1141,42 @@ mod tests {
         let after_delete = cloned.list().unwrap();
         assert_eq!(after_delete.len(), 1);
         assert_eq!(after_delete[0].id, p1.id);
+    }
+
+    #[test]
+    fn import_and_add_tailscale_node_persists_pending_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let imported = store
+            .import_tailscale_node(
+                "".into(),
+                &clyntis_config::TailscaleNodeInput {
+                    name: "Office".into(),
+                    auth_key: "tskey-auth-desktop".into(),
+                    exit_node: Some("us-exit".into()),
+                    accept_routes: true,
+                    ..Default::default()
+                },
+                clyntis_config::AutoRouting::Whitelist,
+            )
+            .unwrap();
+        assert_eq!(imported.profile.name, "Office");
+        assert_eq!(imported.nodes[0].kind, "tailscale");
+
+        let added = store
+            .add_profile_tailscale(
+                imported.profile.id,
+                &clyntis_config::TailscaleNodeInput {
+                    name: "Home".into(),
+                    auth_key: "tskey-auth-desktop-2".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(added.nodes[0].name, "Home");
+        let saved = store.get(imported.profile.id).unwrap();
+        let inspected =
+            clyntis_config::uri::inspect_profile(saved.pending.as_deref().unwrap()).unwrap();
+        assert_eq!(inspected.nodes.len(), 2);
     }
 }

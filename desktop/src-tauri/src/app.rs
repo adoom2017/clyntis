@@ -988,6 +988,50 @@ pub async fn add_profile_links(
     Ok(result)
 }
 #[tauri::command]
+pub async fn import_tailscale_node(
+    state: State<'_, Desktop>,
+    name: String,
+    node: clyntis_config::TailscaleNodeInput,
+    auto_routing: String,
+) -> Reply<profiles::NodeImportResult> {
+    let mode = clyntis_config::AutoRouting::parse(&auto_routing).map_err(error)?;
+    let _guard = state.operation.lock().await;
+    let store = state.store.clone();
+    let result =
+        tokio::task::spawn_blocking(move || store.import_tailscale_node(name, &node, mode))
+            .await
+            .map_err(|e| error(anyhow::anyhow!(e)))?
+            .map_err(error)?;
+    if let Ok(profile) = state.store.get(result.profile.id) {
+        engine::spawn_prefetch(
+            state.app.clone(),
+            state.logs.clone(),
+            state.store.clone(),
+            profile,
+        );
+    }
+    if state.store.selected().map_err(error)?.is_none() {
+        state.store.select(Some(result.profile.id)).map_err(error)?;
+    }
+    state.notify();
+    Ok(result)
+}
+#[tauri::command]
+pub async fn add_profile_tailscale(
+    state: State<'_, Desktop>,
+    id: Uuid,
+    node: clyntis_config::TailscaleNodeInput,
+) -> Reply<profiles::NodeImportResult> {
+    let _guard = state.operation.lock().await;
+    let store = state.store.clone();
+    let result = tokio::task::spawn_blocking(move || store.add_profile_tailscale(id, &node))
+        .await
+        .map_err(|e| error(anyhow::anyhow!(e)))?
+        .map_err(error)?;
+    state.notify();
+    Ok(result)
+}
+#[tauri::command]
 pub async fn export_profile_links(
     state: State<'_, Desktop>,
     id: Uuid,

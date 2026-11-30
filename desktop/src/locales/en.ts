@@ -663,4 +663,22 @@ export const en: Record<string, string> = {
   复制节点链接: "Copy node links",
   已生成并复制加密节点链接: "Encrypted node links generated and copied",
   "已复制 {count} 个节点链接": "Copied {count} node link(s)",
+  添加方式: "Add method",
+  留空则使用节点名称: "Leave blank to use the node name",
+  "节点名称（可选）": "Node name (optional)",
+  "出口节点（可选）": "Exit node (optional)",
+  "节点名称或 100.x 地址，留空则仅访问 Tailnet":
+    "Node name or 100.x address; leave blank for Tailnet access only",
+  "控制服务器 URL（可选）": "Control server URL (optional)",
+  "设备主机名（可选）": "Device hostname (optional)",
+  "默认 clyntis-{os}，支持 {device}":
+    "Defaults to clyntis-{os}, supports {device}",
+  接收子网路由: "Accept subnet routes",
+  临时节点: "Ephemeral node",
+  "未填写出口节点时，仅 100.64.0.0/10 与 *.ts.net 流量走 Tailscale，其余流量直连。":
+    "Without an exit node, only 100.64.0.0/10 and *.ts.net traffic uses Tailscale; everything else goes direct.",
+  "添加 Tailscale": "Add Tailscale",
+  "前置代理（可选）": "Dialer proxy (optional)",
+  "直连（不使用代理）": "Direct (no proxy)",
+  "已添加 Tailscale 节点，待应用": "Added Tailscale node, pending apply",
 };

@@ -467,6 +467,21 @@ let appEnglishText: [String: String] = [
     "已复制加密节点链接": "Encrypted node links copied",
     "完成": "Done",
     "加密后的链接可直接粘贴到「快速添加节点」或「添加节点链接」中，输入密码即可解密导入。": "Encrypted links can be pasted directly into Quick Add Nodes or Add Node Links and decrypted with the password.",
+    "节点类型": "Source type",
+    "节点名称（可选）": "Node name (optional)",
+    "Auth Key（tskey-auth-...）": "Auth Key (tskey-auth-...)",
+    "出口节点（可选，留空仅访问 Tailnet）": "Exit node (optional; leave blank for Tailnet only)",
+    "高级选项": "Advanced options",
+    "接收子网路由": "Accept subnet routes",
+    "临时节点": "Ephemeral node",
+    "设备主机名（可选）": "Device hostname (optional)",
+    "控制服务器 URL（可选）": "Control server URL (optional)",
+    "未填写出口节点时，仅 100.64.0.0/10 与 *.ts.net 流量走 Tailscale，其余流量直连。": "Without an exit node, only 100.64.0.0/10 and *.ts.net traffic routes through Tailscale; all other traffic goes direct.",
+    "添加 Tailscale 节点": "Add Tailscale node",
+    "前置代理": "Dialer proxy",
+    "直连（不使用代理）": "Direct (no proxy)",
+    "可选：通过已有节点连接 Tailscale 控制面与中继服务器。": "Optional: reach Tailscale control plane and relay servers through an existing node.",
+    "已添加 Tailscale 节点": "Tailscale node added",
 ]
 
 let englishText: [String: String] = sharedEnglishText.merging(appEnglishText) { _, new in new }

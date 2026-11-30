@@ -31,6 +31,7 @@ import {
   type ProfileSummary,
   type PublishTarget,
   type Snapshot,
+  type TailscaleNodeInput,
 } from "../types";
 
 function isV2EncryptedLinks(raw: string): boolean {
@@ -352,9 +353,149 @@ export function SubscriptionForm({
   );
 }
 
+interface TailscaleFormState {
+  name: string;
+  authKey: string;
+  controlUrl: string;
+  hostname: string;
+  exitNode: string;
+  acceptRoutes: boolean;
+  ephemeral: boolean;
+  dialerProxy: string;
+}
+
+const emptyTailscaleForm: TailscaleFormState = {
+  name: "",
+  authKey: "",
+  controlUrl: "",
+  hostname: "",
+  exitNode: "",
+  acceptRoutes: false,
+  ephemeral: false,
+  dialerProxy: "",
+};
+
+function toTailscaleInput(
+  form: TailscaleFormState,
+  includeDialer: boolean,
+): TailscaleNodeInput {
+  return {
+    name: form.name.trim() || "Tailscale",
+    authKey: form.authKey.trim(),
+    controlUrl: form.controlUrl.trim() || null,
+    hostname: form.hostname.trim() || null,
+    exitNode: form.exitNode.trim() || null,
+    acceptRoutes: form.acceptRoutes,
+    ephemeral: form.ephemeral,
+    ...(includeDialer ? { dialerProxy: form.dialerProxy || null } : {}),
+  };
+}
+
+function TailscaleFields({
+  form,
+  onChange,
+  dialerTargets,
+  autoFocusAuthKey,
+}: {
+  form: TailscaleFormState;
+  onChange: (next: TailscaleFormState) => void;
+  dialerTargets?: string[];
+  autoFocusAuthKey?: boolean;
+}) {
+  return (
+    <>
+      <label className="field">
+        {t("节点名称（可选）")}
+        <input
+          value={form.name}
+          maxLength={100}
+          onChange={(e) => onChange({ ...form, name: e.target.value })}
+          placeholder="Tailscale"
+        />
+      </label>
+      <label className="field">
+        Auth Key
+        <input
+          type="password"
+          required
+          autoFocus={autoFocusAuthKey}
+          value={form.authKey}
+          onChange={(e) => onChange({ ...form, authKey: e.target.value })}
+          placeholder="tskey-auth-..."
+          autoComplete="off"
+        />
+      </label>
+      {(dialerTargets?.length ?? 0) > 0 && (
+        <label className="field">
+          {t("前置代理（可选）")}
+          <select
+            value={form.dialerProxy}
+            onChange={(e) => onChange({ ...form, dialerProxy: e.target.value })}
+          >
+            <option value="">{t("直连（不使用代理）")}</option>
+            {dialerTargets!.map((target) => (
+              <option key={target} value={target}>
+                {target}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <label className="field">
+        {t("出口节点（可选）")}
+        <input
+          value={form.exitNode}
+          onChange={(e) => onChange({ ...form, exitNode: e.target.value })}
+          placeholder={t("节点名称或 100.x 地址，留空则仅访问 Tailnet")}
+          spellCheck={false}
+        />
+      </label>
+      <label className="field">
+        {t("控制服务器 URL（可选）")}
+        <input
+          value={form.controlUrl}
+          onChange={(e) => onChange({ ...form, controlUrl: e.target.value })}
+          placeholder="https://controlplane.tailscale.com"
+          spellCheck={false}
+        />
+      </label>
+      <label className="field">
+        {t("设备主机名（可选）")}
+        <input
+          value={form.hostname}
+          onChange={(e) => onChange({ ...form, hostname: e.target.value })}
+          placeholder={t("默认 clyntis-{os}，支持 {device}")}
+          spellCheck={false}
+        />
+      </label>
+      <div className="field" style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+        <label className="rule-check">
+          <input
+            type="checkbox"
+            checked={form.acceptRoutes}
+            onChange={(e) =>
+              onChange({ ...form, acceptRoutes: e.target.checked })
+            }
+          />
+          {t("接收子网路由")}
+        </label>
+        <label className="rule-check">
+          <input
+            type="checkbox"
+            checked={form.ephemeral}
+            onChange={(e) => onChange({ ...form, ephemeral: e.target.checked })}
+          />
+          {t("临时节点")}
+        </label>
+      </div>
+    </>
+  );
+}
+
 export function NodeLinksModal({
   onClose,
   onSubmit,
+  onSubmitTailscale,
 }: {
   onClose: () => void;
   onSubmit: (
@@ -363,15 +504,28 @@ export function NodeLinksModal({
     autoRouting: AutoRouting,
     password: string | null,
   ) => Promise<string | null>;
+  onSubmitTailscale: (
+    name: string,
+    node: TailscaleNodeInput,
+    autoRouting: AutoRouting,
+  ) => Promise<string | null>;
 }) {
+  const [tab, setTab] = useState<"links" | "tailscale">("links");
   const [name, setName] = useState("");
   const [links, setLinks] = useState("");
   const [password, setPassword] = useState("");
+  const [tsForm, setTsForm] = useState<TailscaleFormState>(emptyTailscaleForm);
   const [autoRouting, setAutoRouting] = useState<AutoRouting>("whitelist");
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const encryptedDetected = isV2EncryptedLinks(links);
   const showPassword = needsPasswordInput(links);
+  const showAutoRouting = tab === "links" || tsForm.exitNode.trim() !== "";
+  const submitDisabled =
+    saving ||
+    (tab === "links"
+      ? !links.trim() || (encryptedDetected && !password)
+      : !tsForm.authKey.trim());
   return (
     <Modal title={t("添加节点")} onClose={onClose}>
       <form
@@ -379,73 +533,125 @@ export function NodeLinksModal({
           event.preventDefault();
           setSaving(true);
           setErrorMsg(null);
-          void onSubmit(name, links, autoRouting, password || null)
+          const task =
+            tab === "links"
+              ? onSubmit(name, links, autoRouting, password || null)
+              : onSubmitTailscale(
+                  name,
+                  toTailscaleInput(tsForm, false),
+                  autoRouting,
+                );
+          void task
             .then((err) => setErrorMsg(err))
             .finally(() => setSaving(false));
         }}
       >
+        <div className="field">
+          <div className="segmented" role="group" aria-label={t("添加方式")}>
+            <button
+              type="button"
+              className={tab === "links" ? "selected" : ""}
+              onClick={() => {
+                setTab("links");
+                setErrorMsg(null);
+              }}
+            >
+              {t("节点链接")}
+            </button>
+            <button
+              type="button"
+              className={tab === "tailscale" ? "selected" : ""}
+              onClick={() => {
+                setTab("tailscale");
+                setErrorMsg(null);
+              }}
+            >
+              Tailscale
+            </button>
+          </div>
+        </div>
         <label className="field">
           {t("配置名称（可选）")}
           <input
             value={name}
             maxLength={100}
             onChange={(e) => setName(e.target.value)}
-            placeholder={t("留空则使用首个节点名称")}
+            placeholder={
+              tab === "links"
+                ? t("留空则使用首个节点名称")
+                : t("留空则使用节点名称")
+            }
           />
         </label>
-        <label className="field">
-          {t("节点链接")}
-          <textarea
-            autoFocus
-            required
-            rows={5}
-            value={links}
-            onChange={(e) => setLinks(e.target.value)}
-            placeholder={t("粘贴 vless:// 或 hysteria2:// / hy2:// 链接，支持多行或 Base64")}
-            spellCheck={false}
-          />
-        </label>
-        {showPassword && (
-          <label className="field">
-            {encryptedDetected ? t("解密密码") : t("解密密码（可选）")}
-            <input
-              type="password"
-              required={encryptedDetected}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              autoComplete="off"
-            />
-            <span className="small muted">
-              {encryptedDetected
-                ? t("检测到加密节点链接，请输入密码解密。")
-                : t("未加密的 Base64 订阅可留空。")}
-            </span>
-          </label>
+        {tab === "links" ? (
+          <>
+            <label className="field">
+              {t("节点链接")}
+              <textarea
+                autoFocus
+                required
+                rows={5}
+                value={links}
+                onChange={(e) => setLinks(e.target.value)}
+                placeholder={t(
+                  "粘贴 vless:// 或 hysteria2:// / hy2:// 链接，支持多行或 Base64",
+                )}
+                spellCheck={false}
+              />
+            </label>
+            {showPassword && (
+              <label className="field">
+                {encryptedDetected ? t("解密密码") : t("解密密码（可选）")}
+                <input
+                  type="password"
+                  required={encryptedDetected}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="off"
+                />
+                <span className="small muted">
+                  {encryptedDetected
+                    ? t("检测到加密节点链接，请输入密码解密。")
+                    : t("未加密的 Base64 订阅可留空。")}
+                </span>
+              </label>
+            )}
+          </>
+        ) : (
+          <TailscaleFields form={tsForm} onChange={setTsForm} />
         )}
-        <div className="field">
-          <span>{t("自动分流模式")}</span>
-          <div className="segmented" role="group" aria-label={t("自动分流模式")}>
-            <button
-              type="button"
-              className={autoRouting === "whitelist" ? "selected" : ""}
-              onClick={() => setAutoRouting("whitelist")}
-            >
-              {t("白名单（推荐）")}
-            </button>
-            <button
-              type="button"
-              className={autoRouting === "blacklist" ? "selected" : ""}
-              onClick={() => setAutoRouting("blacklist")}
-            >
-              {t("黑名单")}
-            </button>
+        {showAutoRouting ? (
+          <div className="field">
+            <span>{t("自动分流模式")}</span>
+            <div className="segmented" role="group" aria-label={t("自动分流模式")}>
+              <button
+                type="button"
+                className={autoRouting === "whitelist" ? "selected" : ""}
+                onClick={() => setAutoRouting("whitelist")}
+              >
+                {t("白名单（推荐）")}
+              </button>
+              <button
+                type="button"
+                className={autoRouting === "blacklist" ? "selected" : ""}
+                onClick={() => setAutoRouting("blacklist")}
+              >
+                {t("黑名单")}
+              </button>
+            </div>
+            <p className="small muted">
+              {autoRouting === "whitelist"
+                ? t("国内与局域网直连，其余流量全部走代理，无需手写规则。")
+                : t("仅海外站点列表走代理，其余流量默认直连，更省代理流量。")}
+            </p>
           </div>
+        ) : (
           <p className="small muted">
-            {autoRouting === "whitelist"
-              ? t("国内与局域网直连，其余流量全部走代理，无需手写规则。")
-              : t("仅海外站点列表走代理，其余流量默认直连，更省代理流量。")}
+            {t(
+              "未填写出口节点时，仅 100.64.0.0/10 与 *.ts.net 流量走 Tailscale，其余流量直连。",
+            )}
           </p>
-        </div>
+        )}
         {errorMsg && (
           <p role="alert" className="inline-error">
             {errorMsg}
@@ -455,12 +661,7 @@ export function NodeLinksModal({
           <button type="button" className="button secondary" onClick={onClose}>
             {t("取消")}
           </button>
-          <button
-            className="button primary"
-            disabled={
-              saving || !links.trim() || (encryptedDetected && !password)
-            }
-          >
+          <button className="button primary" disabled={submitDisabled}>
             {saving ? (
               <LoaderCircle className="spin" size={16} />
             ) : (
@@ -493,6 +694,8 @@ export function ManageNodesModal({
   );
   const [links, setLinks] = useState("");
   const [addPassword, setAddPassword] = useState("");
+  const [addTab, setAddTab] = useState<"links" | "tailscale">("links");
+  const [tsForm, setTsForm] = useState<TailscaleFormState>(emptyTailscaleForm);
   const [exportEncrypted, setExportEncrypted] = useState(false);
   const [exportPassword, setExportPassword] = useState("");
   const [exportRepeat, setExportRepeat] = useState("");
@@ -599,6 +802,31 @@ export function ManageNodesModal({
     }
   };
 
+  const addTailscale = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!tsForm.authKey.trim()) return;
+    setModalError(null);
+    setWorking(true);
+    try {
+      const ok = await perform(async () => {
+        try {
+          await invoke<NodeImportResult>("add_profile_tailscale", {
+            id: profile.id,
+            node: toTailscaleInput(tsForm, true),
+          });
+          setTsForm(emptyTailscaleForm);
+          onNotice(t("已添加 Tailscale 节点，待应用"));
+        } catch (e) {
+          setModalError(String(e));
+          throw e;
+        }
+      });
+      if (ok) await reload();
+    } finally {
+      setWorking(false);
+    }
+  };
+
   const exportLinks = async () => {
     setModalError(null);
     setWorking(true);
@@ -659,13 +887,22 @@ export function ManageNodesModal({
               <div>
                 <strong>{node.name}</strong>
                 <div className="small muted">
-                  {node.kind} · {node.server}:{node.port}
+                  {node.port > 0
+                    ? `${node.kind} · ${node.server}:${node.port}`
+                    : node.server
+                      ? `${node.kind} · ${node.server}`
+                      : node.kind}
                 </div>
               </div>
               <button
                 type="button"
                 className="icon-button danger"
-                disabled={working || (info.isAuto && info.nodes.length <= 1)}
+                disabled={
+                  working ||
+                  ((info.isAuto ||
+                    info.nodes.every((n) => n.kind === "tailscale")) &&
+                    info.nodes.length <= 1)
+                }
                 title={t("移除节点")}
                 aria-label={t("移除节点 {name}", { name: node.name })}
                 onClick={() => void removeNode(node.name)}
@@ -748,33 +985,75 @@ export function ManageNodesModal({
           )}
         </div>
       )}
-      <form onSubmit={(e) => void addLinks(e)}>
-        <label className="field">
-          {t("追加节点链接")}
-          <textarea
-            rows={3}
-            value={links}
-            onChange={(e) => setLinks(e.target.value)}
-            placeholder={t("粘贴 vless:// 或 hysteria2:// / hy2:// 链接，支持多行或 Base64")}
-            spellCheck={false}
+      <div className="field">
+        <div className="segmented" role="group" aria-label={t("添加节点")}>
+          <button
+            type="button"
+            disabled={working}
+            className={addTab === "links" ? "selected" : ""}
+            onClick={() => {
+              setAddTab("links");
+              setModalError(null);
+            }}
+          >
+            {t("追加节点链接")}
+          </button>
+          <button
+            type="button"
+            disabled={working}
+            className={addTab === "tailscale" ? "selected" : ""}
+            onClick={() => {
+              setAddTab("tailscale");
+              setModalError(null);
+            }}
+          >
+            {t("添加 Tailscale")}
+          </button>
+        </div>
+      </div>
+      <form
+        onSubmit={(e) =>
+          void (addTab === "links" ? addLinks(e) : addTailscale(e))
+        }
+      >
+        {addTab === "links" ? (
+          <>
+            <label className="field">
+              {t("追加节点链接")}
+              <textarea
+                rows={3}
+                value={links}
+                onChange={(e) => setLinks(e.target.value)}
+                placeholder={t(
+                  "粘贴 vless:// 或 hysteria2:// / hy2:// 链接，支持多行或 Base64",
+                )}
+                spellCheck={false}
+              />
+            </label>
+            {showAddPassword && (
+              <label className="field">
+                {addEncryptedDetected ? t("解密密码") : t("解密密码（可选）")}
+                <input
+                  type="password"
+                  required={addEncryptedDetected}
+                  value={addPassword}
+                  onChange={(e) => setAddPassword(e.target.value)}
+                  autoComplete="off"
+                />
+                <span className="small muted">
+                  {addEncryptedDetected
+                    ? t("检测到加密节点链接，请输入密码解密。")
+                    : t("未加密的 Base64 订阅可留空。")}
+                </span>
+              </label>
+            )}
+          </>
+        ) : (
+          <TailscaleFields
+            form={tsForm}
+            onChange={setTsForm}
+            dialerTargets={info.dialerTargets}
           />
-        </label>
-        {showAddPassword && (
-          <label className="field">
-            {addEncryptedDetected ? t("解密密码") : t("解密密码（可选）")}
-            <input
-              type="password"
-              required={addEncryptedDetected}
-              value={addPassword}
-              onChange={(e) => setAddPassword(e.target.value)}
-              autoComplete="off"
-            />
-            <span className="small muted">
-              {addEncryptedDetected
-                ? t("检测到加密节点链接，请输入密码解密。")
-                : t("未加密的 Base64 订阅可留空。")}
-            </span>
-          </label>
         )}
         {modalError && (
           <p role="alert" className="inline-error">
@@ -789,8 +1068,9 @@ export function ManageNodesModal({
             className="button primary"
             disabled={
               working ||
-              !links.trim() ||
-              (addEncryptedDetected && !addPassword)
+              (addTab === "links"
+                ? !links.trim() || (addEncryptedDetected && !addPassword)
+                : !tsForm.authKey.trim())
             }
           >
             {working ? (
@@ -970,6 +1250,31 @@ export function ProfilesPage({
                   : t("已导入 {count} 个节点并启用自动分流", {
                       count: res.nodes.length,
                     }),
+              );
+            } catch (e) {
+              errMsg = String(e);
+              throw e;
+            }
+          });
+          return errMsg;
+        }}
+        onSubmitTailscale={async (name, node, autoRouting) => {
+          let errMsg: string | null = null;
+          await perform(async () => {
+            try {
+              const res = await invoke<NodeImportResult>(
+                "import_tailscale_node",
+                {
+                  name,
+                  node,
+                  autoRouting,
+                },
+              );
+              setModal(null);
+              setNotice(
+                t("已导入 {count} 个节点并启用自动分流", {
+                  count: res.nodes.length,
+                }),
               );
             } catch (e) {
               errMsg = String(e);

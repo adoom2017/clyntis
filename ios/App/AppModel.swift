@@ -379,6 +379,20 @@ final class AppModel {
         return result
     }
 
+    func importTailscaleNode(name: String, node: CoreSession.TailscaleNodeInput, mode: String) async throws -> CoreSession.NodesImportResult {
+        guard !busy, let store else { throw ClientError.message(L("正在处理其他操作，请稍后再试。")) }
+        busy = true
+        defer { busy = false }
+        let result = try await Task.detached {
+            try CoreSession.importTailscaleNode(node, mode: mode)
+        }.value
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawChosen = trimmed.isEmpty ? (result.nodes.first?.name ?? L("我的节点")) : trimmed
+        let chosenName = String(rawChosen.prefix(100))
+        try await add(name: chosenName, configuration: Data(result.yaml.utf8), in: store)
+        return result
+    }
+
     func profileNodes(for profile: Profile) throws -> CoreSession.ProfileNodes {
         guard let store else { throw ClientError.message(L("配置存储不可用。")) }
         return try CoreSession.profileNodes(configuration: store.configuration(for: profile.id))
@@ -391,6 +405,18 @@ final class AppModel {
         let current = try store.configuration(for: profile.id)
         let result = try await Task.detached {
             try CoreSession.addNodeLinks(text, to: current, password: password)
+        }.value
+        try await saveConfiguration(result.yaml, for: profile)
+        return result
+    }
+
+    func addTailscaleNode(_ node: CoreSession.TailscaleNodeInput, to profile: Profile) async throws -> CoreSession.NodesImportResult {
+        guard !busy, let store else { throw ClientError.message(L("正在处理其他操作，请稍后再试。")) }
+        busy = true
+        defer { busy = false }
+        let current = try store.configuration(for: profile.id)
+        let result = try await Task.detached {
+            try CoreSession.addTailscaleNode(node, to: current)
         }.value
         try await saveConfiguration(result.yaml, for: profile)
         return result

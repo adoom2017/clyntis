@@ -11,6 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../src/App";
 import { Editor } from "../src/components/Editor";
 import { Modal } from "../src/components/common";
+import { ManageNodesModal, NodeLinksModal } from "../src/pages/Profiles";
+import type { Perform } from "../src/components/common";
 import { useState } from "react";
 import { bytes, initial } from "../src/types";
 
@@ -1549,5 +1551,178 @@ describe("Editor", () => {
       handlers.traffic({ payload: { up: 1024, down: 2048 } });
     });
     expect(screen.getByText("first entry").closest(".log-row")).toBe(firstRow);
+  });
+});
+
+describe("Tailscale node modals", () => {
+  it("submits Tailscale node from NodeLinksModal and toggles auto-routing by exitNode", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(null);
+    const onSubmitTailscale = vi.fn().mockResolvedValue(null);
+    render(
+      <NodeLinksModal
+        onClose={vi.fn()}
+        onSubmit={onSubmit}
+        onSubmitTailscale={onSubmitTailscale}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "添加节点" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Tailscale" }));
+
+    expect(
+      within(dialog).getByText(
+        "未填写出口节点时，仅 100.64.0.0/10 与 *.ts.net 流量走 Tailscale，其余流量直连。",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("group", { name: "自动分流模式" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(
+      within(dialog).getByPlaceholderText("留空则使用节点名称"),
+      { target: { value: "办公网" } },
+    );
+    fireEvent.change(within(dialog).getByPlaceholderText("Tailscale"), {
+      target: { value: "ts-office" },
+    });
+    fireEvent.change(within(dialog).getByPlaceholderText("tskey-auth-..."), {
+      target: { value: "tskey-auth-secret" },
+    });
+    fireEvent.change(
+      within(dialog).getByPlaceholderText(
+        "节点名称或 100.x 地址，留空则仅访问 Tailnet",
+      ),
+      { target: { value: "exit-hk" } },
+    );
+
+    expect(
+      within(dialog).getByRole("group", { name: "自动分流模式" }),
+    ).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "黑名单" }));
+    fireEvent.click(within(dialog).getByLabelText("接收子网路由"));
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "导入并启用" }),
+    );
+
+    await waitFor(() =>
+      expect(onSubmitTailscale).toHaveBeenCalledWith(
+        "办公网",
+        {
+          name: "ts-office",
+          authKey: "tskey-auth-secret",
+          controlUrl: null,
+          hostname: null,
+          exitNode: "exit-hk",
+          acceptRoutes: true,
+          ephemeral: false,
+        },
+        "blacklist",
+      ),
+    );
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("adds Tailscale node with dialerProxy in ManageNodesModal and formats portless nodes", async () => {
+    const profile = {
+      id: "p1",
+      name: "我的配置",
+      source: "节点导入",
+      pending: false,
+      lastChecked: 0,
+      lastError: null,
+      subscription: false,
+      encrypted: false,
+    };
+    const initialNodes = {
+      isAuto: false,
+      autoRouting: null,
+      nodes: [{ name: "ts-main", kind: "tailscale", server: "", port: 0 }],
+      dialerTargets: ["HK-1", "JP-1"],
+    };
+    const updatedNodes = {
+      ...initialNodes,
+      nodes: [
+        ...initialNodes.nodes,
+        {
+          name: "ts-chained",
+          kind: "tailscale",
+          server: "https://headscale.example.com",
+          port: 0,
+        },
+      ],
+    };
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "add_profile_tailscale") {
+        return { profile, nodes: updatedNodes.nodes, skipped: [] };
+      }
+      if (command === "profile_nodes") {
+        return updatedNodes;
+      }
+      return null;
+    });
+    const perform = vi.fn<Perform>(async (fn) => {
+      await fn();
+      return true;
+    });
+    const onNotice = vi.fn();
+
+    render(
+      <ManageNodesModal
+        profile={profile}
+        initial={initialNodes}
+        perform={perform}
+        onClose={vi.fn()}
+        onNotice={onNotice}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText("tailscale")).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "移除节点 ts-main" }),
+    ).toBeDisabled();
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "添加 Tailscale" }),
+    );
+    fireEvent.change(within(dialog).getByPlaceholderText("Tailscale"), {
+      target: { value: "ts-chained" },
+    });
+    fireEvent.change(within(dialog).getByPlaceholderText("tskey-auth-..."), {
+      target: { value: "tskey-auth-123" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("前置代理（可选）"), {
+      target: { value: "HK-1" },
+    });
+    fireEvent.change(
+      within(dialog).getByPlaceholderText("https://controlplane.tailscale.com"),
+      { target: { value: "https://headscale.example.com" } },
+    );
+    fireEvent.click(within(dialog).getByLabelText("临时节点"));
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "添加节点" }));
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("add_profile_tailscale", {
+        id: "p1",
+        node: {
+          name: "ts-chained",
+          authKey: "tskey-auth-123",
+          controlUrl: "https://headscale.example.com",
+          hostname: null,
+          exitNode: null,
+          acceptRoutes: false,
+          ephemeral: true,
+          dialerProxy: "HK-1",
+        },
+      }),
+    );
+    expect(onNotice).toHaveBeenCalledWith("已添加 Tailscale 节点，待应用");
+    expect(
+      await within(dialog).findByText(
+        "tailscale · https://headscale.example.com",
+      ),
+    ).toBeInTheDocument();
   });
 });

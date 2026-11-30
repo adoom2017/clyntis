@@ -494,6 +494,55 @@ pub unsafe extern "C" fn meta_profile_add_links_v1(
     })
 }
 
+/// Parse a JSON `TailscaleNodeInput` into a minimal YAML profile.
+/// Writes JSON `{"yaml","nodes":[...],"skipped":[],"autoRouting"}`.
+///
+/// # Safety
+/// Inputs must be readable; buffer and length output writable and nonoverlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn meta_import_tailscale_node_v1(
+    request: *const u8,
+    request_len: usize,
+    mode: *const u8,
+    mode_len: usize,
+    buffer: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
+    boundary(|| {
+        let req_bytes = unsafe { input(request, request_len)? };
+        let node: clyntis_config::TailscaleNodeInput = serde_json::from_slice(req_bytes)?;
+        let mode_str = std::str::from_utf8(unsafe { input(mode, mode_len)? })?;
+        let routing = clyntis_config::AutoRouting::parse(mode_str)?;
+        let result = clyntis_config::uri::import_tailscale_node(&node, routing)?;
+        unsafe { output(&serde_json::to_vec(&result)?, buffer, capacity, length) }
+    })
+}
+
+/// Append a JSON `TailscaleNodeInput` to an existing YAML profile's `proxies:`.
+/// Writes JSON `{"yaml","nodes":[...],"skipped":[],"autoRouting"}`.
+///
+/// # Safety
+/// Inputs must be readable; buffer and length output writable and nonoverlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn meta_profile_add_tailscale_v1(
+    config: *const u8,
+    len: usize,
+    request: *const u8,
+    request_len: usize,
+    buffer: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
+    boundary(|| {
+        let yaml = std::str::from_utf8(unsafe { input(config, len)? })?;
+        let req_bytes = unsafe { input(request, request_len)? };
+        let node: clyntis_config::TailscaleNodeInput = serde_json::from_slice(req_bytes)?;
+        let result = clyntis_config::uri::append_tailscale_node(yaml, &node)?;
+        unsafe { output(&serde_json::to_vec(&result)?, buffer, capacity, length) }
+    })
+}
+
 /// Export a YAML profile's VLESS/Hysteria2 nodes as share links, optionally
 /// encrypted with `password`. Writes JSON `{"text","count","encrypted"}`.
 ///

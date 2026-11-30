@@ -78,7 +78,19 @@ impl AutoRouting {
 }
 
 pub fn is_routable(proxy: &Proxy) -> bool {
-    matches!(proxy.kind, ProxyKind::Vless | ProxyKind::Hysteria2)
+    match proxy.kind {
+        ProxyKind::Vless | ProxyKind::Hysteria2 => true,
+        ProxyKind::Tailscale => proxy
+            .tailscale
+            .exit_node
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
+        ProxyKind::Trojan => false,
+    }
+}
+
+pub fn is_tailscale(proxy: &Proxy) -> bool {
+    proxy.kind == ProxyKind::Tailscale
 }
 
 pub fn should_auto_route(map: &Mapping, proxies: &[Proxy]) -> bool {
@@ -101,80 +113,109 @@ fn pick_group_name(preferred: &str, fallback: &str, taken: &HashSet<String>) -> 
     unreachable!()
 }
 
-/// Builds minimalist proxy groups (`Proxy`, plus `Auto` url-test when >=2
-/// routable nodes exist), excluding Tailscale proxies from general internet groups.
-pub fn build_groups(proxies: &[Proxy]) -> (Vec<Group>, String) {
-    let nodes: Vec<String> = proxies
-        .iter()
-        .filter(|p| is_routable(p))
-        .map(|p| p.name.clone())
-        .collect();
+/// Builds manual-only `Select` proxy groups (`Proxy` for routable nodes, plus
+/// `Tailscale` when >=2 Tailscale nodes exist) and returns `(groups, internet_target, tailscale_target)`.
+pub fn build_auto_groups(proxies: &[Proxy]) -> (Vec<Group>, Option<String>, Option<String>) {
     let mut taken: HashSet<String> = proxies.iter().map(|p| p.name.clone()).collect();
     taken.insert("DIRECT".into());
     taken.insert("REJECT".into());
     taken.insert("GLOBAL".into());
 
-    let proxy_name = pick_group_name("Proxy", "AutoProxy", &taken);
-    if nodes.len() <= 1 {
-        let mut list = nodes;
+    let routable: Vec<String> = proxies
+        .iter()
+        .filter(|p| is_routable(p))
+        .map(|p| p.name.clone())
+        .collect();
+
+    let mut groups = Vec::new();
+    let internet_target = if !routable.is_empty() {
+        let proxy_name = pick_group_name("Proxy", "AutoProxy", &taken);
+        taken.insert(proxy_name.clone());
+        let mut list = routable;
         list.push("DIRECT".into());
-        let group = Group {
+        groups.push(Group {
             name: proxy_name.clone(),
             kind: GroupKind::Select,
             proxies: list,
             url: "https://www.gstatic.com/generate_204".into(),
             interval: 300,
             tolerance: 50,
-        };
-        return (vec![group], proxy_name);
+        });
+        Some(proxy_name)
+    } else {
+        None
+    };
+
+    let ts_nodes: Vec<String> = proxies
+        .iter()
+        .filter(|p| is_tailscale(p))
+        .map(|p| p.name.clone())
+        .collect();
+
+    let tailscale_target = match ts_nodes.len() {
+        0 => None,
+        1 => Some(ts_nodes[0].clone()),
+        _ => {
+            let ts_group = pick_group_name("Tailscale", "Tailnet", &taken);
+            let mut list = ts_nodes;
+            list.push("DIRECT".into());
+            groups.push(Group {
+                name: ts_group.clone(),
+                kind: GroupKind::Select,
+                proxies: list,
+                url: "https://www.gstatic.com/generate_204".into(),
+                interval: 300,
+                tolerance: 50,
+            });
+            Some(ts_group)
+        }
+    };
+
+    (groups, internet_target, tailscale_target)
+}
+
+/// Builds minimalist manual `Select` proxy groups (`Proxy` and optional `Tailscale`).
+pub fn build_groups(proxies: &[Proxy]) -> (Vec<Group>, String) {
+    let (groups, internet_target, _) = build_auto_groups(proxies);
+    (groups, internet_target.unwrap_or_else(|| "DIRECT".into()))
+}
+
+pub fn build_rules_with_tailscale(
+    mode: AutoRouting,
+    internet_target: Option<&str>,
+    tailscale_target: Option<&str>,
+) -> Vec<String> {
+    let mut rules = Vec::new();
+    if let Some(ts) = tailscale_target {
+        rules.push(format!("DOMAIN-SUFFIX,ts.net,{ts}"));
+        rules.push(format!("IP-CIDR,100.64.0.0/10,{ts},no-resolve"));
+        rules.push(format!("IP-CIDR6,fd7a:115c:a1e0::/48,{ts},no-resolve"));
     }
-
-    taken.insert(proxy_name.clone());
-    let auto_name = pick_group_name("Auto", "AutoTest", &taken);
-    let mut select_list = Vec::with_capacity(nodes.len() + 2);
-    select_list.push(auto_name.clone());
-    select_list.extend(nodes.iter().cloned());
-    select_list.push("DIRECT".into());
-
-    let select_group = Group {
-        name: proxy_name.clone(),
-        kind: GroupKind::Select,
-        proxies: select_list,
-        url: "https://www.gstatic.com/generate_204".into(),
-        interval: 300,
-        tolerance: 50,
-    };
-    let auto_group = Group {
-        name: auto_name,
-        kind: GroupKind::UrlTest,
-        proxies: nodes,
-        url: "https://www.gstatic.com/generate_204".into(),
-        interval: 300,
-        tolerance: 50,
-    };
-    (vec![select_group, auto_group], proxy_name)
+    if let Some(target) = internet_target {
+        rules.push("GEOSITE,private,DIRECT".into());
+        rules.push("GEOIP,private,DIRECT,no-resolve".into());
+        rules.push("DOMAIN,connectivitycheck.gstatic.com,DIRECT".into());
+        rules.push("AND,((DST-PORT,443),(NETWORK,UDP),(NOT,((GEOSITE,cn)))),REJECT".into());
+        match mode {
+            AutoRouting::Whitelist => {
+                rules.push("GEOSITE,apple-cn,DIRECT".into());
+                rules.push("GEOSITE,cn,DIRECT".into());
+                rules.push("GEOIP,cn,DIRECT,no-resolve".into());
+                rules.push(format!("MATCH,{target}"));
+            }
+            AutoRouting::Blacklist => {
+                rules.push(format!("GEOSITE,geolocation-!cn,{target}"));
+                rules.push("MATCH,DIRECT".into());
+            }
+        }
+    } else {
+        rules.push("MATCH,DIRECT".into());
+    }
+    rules
 }
 
 pub fn build_rules(mode: AutoRouting, target: &str) -> Vec<String> {
-    let mut rules = vec![
-        "GEOSITE,private,DIRECT".into(),
-        "GEOIP,private,DIRECT,no-resolve".into(),
-        "DOMAIN,connectivitycheck.gstatic.com,DIRECT".into(),
-        "AND,((DST-PORT,443),(NETWORK,UDP),(NOT,((GEOSITE,cn)))),REJECT".into(),
-    ];
-    match mode {
-        AutoRouting::Whitelist => {
-            rules.push("GEOSITE,apple-cn,DIRECT".into());
-            rules.push("GEOSITE,cn,DIRECT".into());
-            rules.push("GEOIP,cn,DIRECT".into());
-            rules.push(format!("MATCH,{target}"));
-        }
-        AutoRouting::Blacklist => {
-            rules.push(format!("GEOSITE,geolocation-!cn,{target}"));
-            rules.push("MATCH,DIRECT".into());
-        }
-    }
-    rules
+    build_rules_with_tailscale(mode, Some(target), None)
 }
 
 pub fn default_dns_nameservers() -> Vec<String> {
@@ -258,9 +299,11 @@ fn pick_existing_target(cfg: &Config) -> String {
 }
 
 /// Fills automatic GeoIP/GeoSite groups, rules, DNS, sniffer, and TUN defaults
-/// when a profile omits `rules:` and defines at least one routable node.
+/// when a profile omits `rules:` and defines at least one routable or Tailscale node.
 pub fn apply_defaults(cfg: &mut Config, map: &Mapping) {
-    if !should_auto_route(map, &cfg.proxies) {
+    let has_routable = cfg.proxies.iter().any(is_routable);
+    let has_tailscale = cfg.proxies.iter().any(is_tailscale);
+    if map.contains_key(Value::from("rules")) || (!has_routable && !has_tailscale) {
         return;
     }
     let key = |k: &str| map.contains_key(Value::from(k)).then_some(IgnoredAny);
@@ -296,29 +339,50 @@ pub fn apply_defaults(cfg: &mut Config, map: &Mapping) {
 /// Fills automatic GeoIP/GeoSite groups, rules, DNS, sniffer, and TUN defaults
 /// from a lightweight key-presence pass without building a full YAML DOM.
 pub fn apply_defaults_from_presence(cfg: &mut Config, presence: &Presence) {
-    if presence.rules.is_some() || !cfg.proxies.iter().any(is_routable) {
+    let has_routable = cfg.proxies.iter().any(is_routable);
+    let has_tailscale = cfg.proxies.iter().any(is_tailscale);
+    if presence.rules.is_some() || (!has_routable && !has_tailscale) {
         return;
     }
     apply_defaults_inner(cfg, presence);
 }
 
 fn apply_defaults_inner(cfg: &mut Config, presence: &Presence) {
-    if presence.geodata_mode.is_none() {
-        cfg.geodata_mode = true;
-    }
-    if presence.geo_auto_update.is_none() {
-        cfg.geo_auto_update = true;
+    let has_routable = cfg.proxies.iter().any(is_routable);
+    if has_routable {
+        if presence.geodata_mode.is_none() {
+            cfg.geodata_mode = true;
+        }
+        if presence.geo_auto_update.is_none() {
+            cfg.geo_auto_update = true;
+        }
     }
 
-    let target = if presence.proxy_groups.is_none() {
-        let (groups, target) = build_groups(&cfg.proxies);
+    let (internet_target, tailscale_target) = if presence.proxy_groups.is_none() {
+        let (groups, internet, tailscale) = build_auto_groups(&cfg.proxies);
         cfg.proxy_groups = groups;
-        target
+        (internet, tailscale)
     } else {
-        pick_existing_target(cfg)
+        let internet = has_routable.then(|| pick_existing_target(cfg));
+        let tailscale = cfg
+            .proxy_groups
+            .iter()
+            .find(|g| g.name == "Tailscale")
+            .map(|g| g.name.clone())
+            .or_else(|| {
+                cfg.proxies
+                    .iter()
+                    .find(|p| is_tailscale(p))
+                    .map(|p| p.name.clone())
+            });
+        (internet, tailscale)
     };
 
-    cfg.rules = build_rules(cfg.auto_routing, &target);
+    cfg.rules = build_rules_with_tailscale(
+        cfg.auto_routing,
+        internet_target.as_deref(),
+        tailscale_target.as_deref(),
+    );
 
     let dns = presence.dns.as_ref();
     if dns.is_none_or(|d| d.enable.is_none()) {
@@ -358,7 +422,7 @@ fn apply_defaults_inner(cfg: &mut Config, presence: &Presence) {
 }
 
 /// Returns auto-generated group names for a raw YAML mapping when `rules:` and
-/// `proxy-groups:` are omitted, so custom rules can target `Proxy` / `Auto`.
+/// `proxy-groups:` are omitted, so custom rules can target `Proxy` / `Tailscale`.
 pub fn auto_targets(map: &Mapping) -> Vec<String> {
     if map.contains_key(Value::from("rules")) || map.contains_key(Value::from("proxy-groups")) {
         return Vec::new();
@@ -369,10 +433,10 @@ pub fn auto_targets(map: &Mapping) -> Vec<String> {
     let Ok(proxies) = serde_yaml::from_value::<Vec<Proxy>>(proxies_val.clone()) else {
         return Vec::new();
     };
-    if !proxies.iter().any(is_routable) {
+    if !proxies.iter().any(is_routable) && !proxies.iter().any(is_tailscale) {
         return Vec::new();
     }
-    let (groups, _) = build_groups(&proxies);
+    let (groups, _, _) = build_auto_groups(&proxies);
     groups.into_iter().map(|g| g.name).collect()
 }
 
@@ -389,7 +453,9 @@ pub fn materialize_for_custom_rules(map: &mut Mapping) -> Result<()> {
     let Ok(proxies) = serde_yaml::from_value::<Vec<Proxy>>(proxies_val.clone()) else {
         return Ok(());
     };
-    if !proxies.iter().any(is_routable) {
+    let has_routable = proxies.iter().any(is_routable);
+    let has_tailscale = proxies.iter().any(is_tailscale);
+    if !has_routable && !has_tailscale {
         return Ok(());
     }
 
@@ -405,29 +471,45 @@ pub fn materialize_for_custom_rules(map: &mut Mapping) -> Result<()> {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "DIRECT".into())
     };
-    let target = if !map.contains_key(Value::from("proxy-groups")) {
-        let (groups, target) = build_groups(&proxies);
+    let first_tailscale = || {
+        proxies
+            .iter()
+            .find(|p| is_tailscale(p))
+            .map(|p| p.name.clone())
+    };
+    let (internet_target, tailscale_target) = if !map.contains_key(Value::from("proxy-groups")) {
+        let (groups, internet, tailscale) = build_auto_groups(&proxies);
         map.insert(Value::from("proxy-groups"), serde_yaml::to_value(&groups)?);
-        target
+        (internet, tailscale)
     } else if let Some(groups) = map
         .get(Value::from("proxy-groups"))
         .and_then(|v| serde_yaml::from_value::<Vec<Group>>(v.clone()).ok())
     {
-        groups
+        let internet = has_routable.then(|| {
+            groups
+                .iter()
+                .find(|g| g.name == "Proxy")
+                .or_else(|| groups.first())
+                .map(|g| g.name.clone())
+                .unwrap_or_else(first_routable)
+        });
+        let tailscale = groups
             .iter()
-            .find(|g| g.name == "Proxy")
-            .or_else(|| groups.first())
+            .find(|g| g.name == "Tailscale")
             .map(|g| g.name.clone())
-            .unwrap_or_else(first_routable)
+            .or_else(first_tailscale);
+        (internet, tailscale)
     } else {
-        first_routable()
+        (has_routable.then(first_routable), first_tailscale())
     };
 
-    if !map.contains_key(Value::from("geodata-mode")) {
-        map.insert(Value::from("geodata-mode"), Value::from(true));
-    }
-    if !map.contains_key(Value::from("geo-auto-update")) {
-        map.insert(Value::from("geo-auto-update"), Value::from(true));
+    if has_routable {
+        if !map.contains_key(Value::from("geodata-mode")) {
+            map.insert(Value::from("geodata-mode"), Value::from(true));
+        }
+        if !map.contains_key(Value::from("geo-auto-update")) {
+            map.insert(Value::from("geo-auto-update"), Value::from(true));
+        }
     }
 
     let ipv6 = map
@@ -472,7 +554,11 @@ pub fn materialize_for_custom_rules(map: &mut Mapping) -> Result<()> {
 
     map.insert(
         Value::from("rules"),
-        serde_yaml::to_value(build_rules(mode, &target))?,
+        serde_yaml::to_value(build_rules_with_tailscale(
+            mode,
+            internet_target.as_deref(),
+            tailscale_target.as_deref(),
+        ))?,
     );
     Ok(())
 }
@@ -505,22 +591,24 @@ mod tests {
         assert_eq!(cfg.proxy_groups[0].proxies, ["Tokyo", "DIRECT"]);
         assert_eq!(cfg.rules.last().map(String::as_str), Some("MATCH,Proxy"));
         assert!(cfg.rules.iter().any(|r| r == "GEOSITE,cn,DIRECT"));
-        assert!(cfg.rules.iter().any(|r| r == "GEOIP,cn,DIRECT"));
+        assert!(cfg.rules.iter().any(|r| r == "GEOIP,cn,DIRECT,no-resolve"));
+        assert!(
+            cfg.rules
+                .iter()
+                .filter(|r| r.starts_with("GEOIP,")
+                    || r.starts_with("IP-CIDR,")
+                    || r.starts_with("IP-CIDR6,"))
+                .all(|r| r.ends_with(",no-resolve"))
+        );
     }
 
     #[test]
-    fn multi_node_generates_select_and_urltest_groups() {
+    fn multi_node_generates_manual_select_group_only() {
         let cfg = Config::parse(TWO_NODES.as_bytes()).unwrap();
-        assert_eq!(cfg.proxy_groups.len(), 2);
+        assert_eq!(cfg.proxy_groups.len(), 1);
         assert_eq!(cfg.proxy_groups[0].name, "Proxy");
         assert_eq!(cfg.proxy_groups[0].kind, GroupKind::Select);
-        assert_eq!(
-            cfg.proxy_groups[0].proxies,
-            ["Auto", "Tokyo", "SG", "DIRECT"]
-        );
-        assert_eq!(cfg.proxy_groups[1].name, "Auto");
-        assert_eq!(cfg.proxy_groups[1].kind, GroupKind::UrlTest);
-        assert_eq!(cfg.proxy_groups[1].proxies, ["Tokyo", "SG"]);
+        assert_eq!(cfg.proxy_groups[0].proxies, ["Tokyo", "SG", "DIRECT"]);
     }
 
     #[test]
@@ -537,11 +625,13 @@ mod tests {
     }
 
     #[test]
-    fn proxy_named_proxy_or_auto_does_not_collide_with_generated_groups() {
-        let yaml = "proxies:\n  - {name: Proxy, type: vless, server: 1.2.3.4, port: 443, uuid: 11111111-1111-4111-8111-111111111111}\n  - {name: Auto, type: hysteria2, server: 5.6.7.8, port: 443, password: pass}\n";
+    fn proxy_named_proxy_does_not_collide_with_generated_groups() {
+        let yaml = "proxies:\n  - {name: Proxy, type: vless, server: 1.2.3.4, port: 443, uuid: 11111111-1111-4111-8111-111111111111}\n  - {name: SG, type: hysteria2, server: 5.6.7.8, port: 443, password: pass}\n";
         let cfg = Config::parse(yaml.as_bytes()).unwrap();
+        assert_eq!(cfg.proxy_groups.len(), 1);
         assert_eq!(cfg.proxy_groups[0].name, "AutoProxy");
-        assert_eq!(cfg.proxy_groups[1].name, "AutoTest");
+        assert_eq!(cfg.proxy_groups[0].kind, GroupKind::Select);
+        assert_eq!(cfg.proxy_groups[0].proxies, ["Proxy", "SG", "DIRECT"]);
         assert_eq!(
             cfg.rules.last().map(String::as_str),
             Some("MATCH,AutoProxy")
@@ -578,11 +668,63 @@ mod tests {
     }
 
     #[test]
-    fn tailscale_only_profile_does_not_trigger_auto_routing() {
+    fn tailscale_only_without_exit_node_routes_tailnet_and_match_direct() {
         let yaml = "proxies:\n  - {name: ts, type: tailscale}\n";
         let cfg = Config::parse(yaml.as_bytes()).unwrap();
         assert!(cfg.proxy_groups.is_empty());
-        assert_eq!(cfg.rules, ["MATCH,DIRECT"]);
+        assert!(!cfg.geodata_mode);
+        assert!(!cfg.geo_auto_update);
+        assert!(cfg.dns.enable);
+        assert_eq!(cfg.dns.enhanced_mode, "fake-ip");
+        assert!(cfg.sniffer.enable);
+        assert!(cfg.tun.auto_dns);
+        assert_eq!(
+            cfg.rules,
+            [
+                "DOMAIN-SUFFIX,ts.net,ts",
+                "IP-CIDR,100.64.0.0/10,ts,no-resolve",
+                "IP-CIDR6,fd7a:115c:a1e0::/48,ts,no-resolve",
+                "MATCH,DIRECT",
+            ]
+        );
+    }
+
+    #[test]
+    fn tailscale_with_exit_node_creates_proxy_group_and_geo_rules() {
+        let yaml = "proxies:\n  - {name: ts, type: tailscale, exit-node: us-exit}\n";
+        let cfg = Config::parse(yaml.as_bytes()).unwrap();
+        assert!(cfg.geodata_mode);
+        assert!(cfg.geo_auto_update);
+        assert_eq!(cfg.proxy_groups.len(), 1);
+        assert_eq!(cfg.proxy_groups[0].name, "Proxy");
+        assert_eq!(cfg.proxy_groups[0].kind, GroupKind::Select);
+        assert_eq!(cfg.proxy_groups[0].proxies, ["ts", "DIRECT"]);
+        assert_eq!(cfg.rules[0], "DOMAIN-SUFFIX,ts.net,ts");
+        assert_eq!(cfg.rules[1], "IP-CIDR,100.64.0.0/10,ts,no-resolve");
+        assert_eq!(cfg.rules[2], "IP-CIDR6,fd7a:115c:a1e0::/48,ts,no-resolve");
+        assert_eq!(cfg.rules[3], "GEOSITE,private,DIRECT");
+        assert_eq!(cfg.rules.last().map(String::as_str), Some("MATCH,Proxy"));
+    }
+
+    #[test]
+    fn mixed_vless_and_tailscale_generate_select_groups() {
+        let yaml = "proxies:\n  - {name: Tokyo, type: vless, server: 1.2.3.4, port: 443, uuid: 11111111-1111-4111-8111-111111111111}\n  - {name: ts1, type: tailscale}\n  - {name: ts2, type: tailscale, exit-node: us-exit}\n";
+        let cfg = Config::parse(yaml.as_bytes()).unwrap();
+        assert!(cfg.geodata_mode);
+        assert_eq!(cfg.proxy_groups.len(), 2);
+        assert_eq!(cfg.proxy_groups[0].name, "Proxy");
+        assert_eq!(cfg.proxy_groups[0].kind, GroupKind::Select);
+        assert_eq!(cfg.proxy_groups[0].proxies, ["Tokyo", "ts2", "DIRECT"]);
+        assert_eq!(cfg.proxy_groups[1].name, "Tailscale");
+        assert_eq!(cfg.proxy_groups[1].kind, GroupKind::Select);
+        assert_eq!(cfg.proxy_groups[1].proxies, ["ts1", "ts2", "DIRECT"]);
+        assert_eq!(cfg.rules[0], "DOMAIN-SUFFIX,ts.net,Tailscale");
+        assert_eq!(cfg.rules[1], "IP-CIDR,100.64.0.0/10,Tailscale,no-resolve");
+        assert_eq!(
+            cfg.rules[2],
+            "IP-CIDR6,fd7a:115c:a1e0::/48,Tailscale,no-resolve"
+        );
+        assert_eq!(cfg.rules.last().map(String::as_str), Some("MATCH,Proxy"));
     }
 
     #[test]
