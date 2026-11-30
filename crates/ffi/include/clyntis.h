@@ -253,6 +253,13 @@ int32_t meta_dns_leak_v1(meta_handle handle, uint32_t online,
     uint8_t *buffer, size_t capacity, size_t *output_length);
 int32_t meta_write_packet_v1(meta_handle handle, const uint8_t *packet, size_t length);
 int32_t meta_read_packet_v1(meta_handle handle, uint8_t *buffer, size_t capacity, size_t *length);
+typedef struct {
+    size_t input_queued;
+    size_t output_queued;
+    uint64_t last_input_age_ms; /* UINT64_MAX until the core dequeues its first packet. */
+} meta_packet_queue_stats_v1;
+/* Snapshot of the host packet queues. Does not consume packets or change notifications. */
+int32_t meta_packet_queues_v1(meta_handle handle, meta_packet_queue_stats_v1 *stats);
 /* Write a batch of framed IP packets ([u16_le length][bytes]...) to the core.
  * Packets are validated and enqueued in order. *written receives the number
  * of packets accepted before returning. Returns META_OK when every packet in

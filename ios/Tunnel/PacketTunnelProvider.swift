@@ -30,6 +30,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Reused by every submit on `queue` to frame up to `packetBatch` packets.
     private var writeBuffer: [UInt8] = []
     private var drainScheduled = false
+    private var inputBlockedSince: TimeInterval?
+    private var lastBackpressureCheck: TimeInterval?
+    private var lastSystemWrite: TimeInterval?
     private var monitor: NWPathMonitor?
     private var receivedInitialPath = false
     /// The network the core last adapted to, and the coalescing of path updates.
@@ -58,6 +61,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Open descriptors allowed; see `Diagnostics.raiseFileLimit`.
     private static let fileLimit = 4096
     private static let packetBatch = 64
+    private static let inputStallDelay: TimeInterval = 5
+    private static let backpressureCheckInterval: TimeInterval = 30
     private static let inetProtocol = NSNumber(value: AF_INET)
     private static let inet6Protocol = NSNumber(value: AF_INET6)
 
@@ -202,6 +207,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         logTimer = nil
         epoch = UUID()
         drainScheduled = false
+        inputBlockedSince = nil
+        lastBackpressureCheck = nil
+        lastSystemWrite = nil
         droppedPackets = 0
         monitor?.cancel()
         monitor = nil
@@ -211,6 +219,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         appliedNetwork = nil
         ignoredPathUpdates = 0
         resetStall()
+        probing = false
         routesIPv6 = nil
         healthTimer?.cancel()
         healthTimer = nil
@@ -229,7 +238,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Hands packets to the core. While its input is full the rest wait,
     /// retried after `delay` ms, doubling up to 100 ms: a fixed 2 ms retry
     /// against a stalled core woke the extension 500 times a second.
-    private func submit(_ packets: [Data], index: Int, epoch: UUID, delay: Int = 2, waited: Int = 0) {
+    private func submit(_ packets: [Data], index: Int, epoch: UUID, delay: Int = 2) {
         guard self.epoch == epoch, let core else { return }
         watchdog.begin("write packets")
         defer { watchdog.end() }
@@ -262,15 +271,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let result = writeBuffer.withUnsafeBytes {
                     meta_write_packets_v1(core.handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, &written)
                 }
+                if written > 0 { inputBlockedSince = nil }
                 if result == META_WOULD_BLOCK {
                     // Keep unread packets rather than silently dropping a saturated batch.
                     let retry = written > 0 ? nextIndices[min(written, nextIndices.count) - 1] : batchStart
-                    let total = waited + delay
-                    if waited < 5_000, total >= 5_000 {
-                        log.warning("core packet input full for 5 s; still retrying memory=\(memory())")
-                    }
+                    checkPacketBackpressure(core: core, epoch: epoch)
                     queue.asyncAfter(deadline: .now() + .milliseconds(delay)) {
-                        self.submit(packets, index: retry, epoch: epoch, delay: min(delay * 2, 100), waited: total)
+                        self.submit(packets, index: retry, epoch: epoch, delay: min(delay * 2, 100))
                     }
                     return false
                 }
@@ -281,7 +288,39 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             return true
         }
-        if finished { readPackets(epoch: epoch) }
+        if finished {
+            inputBlockedSince = nil
+            readPackets(epoch: epoch)
+        }
+    }
+
+    private func checkPacketBackpressure(core: CoreSession, epoch: UUID) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let since = inputBlockedSince ?? now
+        inputBlockedSince = since
+        guard now - since >= Self.inputStallDelay,
+              lastBackpressureCheck.map({ now - $0 >= Self.backpressureCheckInterval }) ?? true else { return }
+        lastBackpressureCheck = now
+
+        var stats = meta_packet_queue_stats_v1()
+        var queueDetails = "packet queues unavailable"
+        if meta_packet_queues_v1(core.handle, &stats) == META_OK {
+            let inputAge = stats.last_input_age_ms == UInt64.max ? "never" : "\(stats.last_input_age_ms) ms ago"
+            queueDetails = "input_queued=\(stats.input_queued) output_queued=\(stats.output_queued) core_last_input=\(inputAge)"
+            if stats.output_queued > 0 { scheduleDrain(epoch: epoch) }
+        }
+        let systemWrite = lastSystemWrite.map { "\(Int(now - $0)) s ago" } ?? "never"
+        let path = appliedNetwork
+        log.warning("core packet input full without progress for \(Int(now - since)) s; \(queueDetails) "
+                    + "last_system_write=\(systemWrite) path=\(path?.description ?? "unknown") memory=\(memory())")
+        // A satisfied Wi-Fi path can still have no usable Internet access.
+        // Unsatisfied paths already have their own recovery checks.
+        guard path?.usable == true, !probing else { return }
+        probeEgress { result in
+            guard self.inputBlockedSince == since, self.appliedNetwork == path else { return }
+            let outcome = result.reachable ? "answered" : "no answer"
+            log.warning("packet backpressure egress probe: \(outcome), refused=\(result.refused): \(result)")
+        }
     }
 
     private func dropped(_ reason: String) {
@@ -351,9 +390,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 fail(ClientError.message(L("无法读取内核 IP 数据包。")))
                 return false
             }
-            if !packets.isEmpty, !packetFlow.writePackets(packets, withProtocols: protocols) {
-                // The flow refuses while it is being torn down; stopTunnel follows.
-                dropped("the system refused \(packets.count) packet(s)")
+            if !packets.isEmpty {
+                if packetFlow.writePackets(packets, withProtocols: protocols) {
+                    lastSystemWrite = ProcessInfo.processInfo.systemUptime
+                } else {
+                    // The flow refuses while it is being torn down; stopTunnel follows.
+                    dropped("the system refused \(packets.count) packet(s)")
+                }
             }
             return true
         }
@@ -515,7 +558,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         stallProbes = 0
         stallRecoveries = 0
         stallUpdates = 0
-        probing = false
     }
 
     private func scheduleStallCheck() {
@@ -531,19 +573,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         queue.asyncAfter(deadline: .now() + .seconds(delay), execute: work)
     }
 
+    private func probeEgress(_ completion: @escaping (EgressProbe.Result) -> Void) {
+        probing = true
+        let epoch = self.epoch
+        EgressProbe.run(queue: queue) { result in
+            guard self.epoch == epoch else { return }
+            self.probing = false
+            completion(result)
+        }
+    }
+
     /// Probes the device network, then: it answers, so only the path report is
     /// wrong and the core reconnects; it does not, so re-apply the settings
     /// and restart the path monitor (a few times); iOS still refuses the
     /// sockets after that, so stop the tunnel. A network that is simply gone
     /// is left to come back.
     private func checkStall() {
-        guard let since = stalledSince, !probing, core != nil else { return }
-        probing = true
+        guard let since = stalledSince, core != nil else { return }
+        guard !probing else {
+            scheduleStallCheck()
+            return
+        }
         stallProbes += 1
-        let epoch = self.epoch
-        EgressProbe.run(queue: queue) { result in
-            guard self.epoch == epoch, self.stalledSince == since, let core = self.core else { return }
-            self.probing = false
+        probeEgress { result in
+            guard self.stalledSince == since, let core = self.core else { return }
             let elapsed = Date().timeIntervalSince(since)
             if result.reachable {
                 log.warning("egress probe \(self.stallProbes): iOS reports the network unusable for \(Int(elapsed)) s "

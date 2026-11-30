@@ -7,10 +7,10 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -136,6 +136,17 @@ struct HostPackets {
     wake: Arc<PacketWake>,
     inbound_pool: Arc<PacketPool>,
     outbound_pool: Arc<PacketPool>,
+    progress: Arc<PacketProgress>,
+}
+
+struct PacketProgress {
+    started: Instant,
+    last_input_ms: AtomicU64,
+}
+impl PacketProgress {
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX - 1)
+    }
 }
 
 /// Coalesces packet_ready: after one notification the host drains until
@@ -170,6 +181,9 @@ impl PacketIo for HostPackets {
             .recv()
             .await
             .context("host packet channel closed")?;
+        self.progress
+            .last_input_ms
+            .store(self.progress.elapsed_ms(), Ordering::Relaxed);
         let len = bytes.len();
         if len > packet.len() {
             self.inbound_pool.recycle(bytes);
@@ -264,6 +278,7 @@ pub(crate) struct Handle {
     pub(crate) packet_input: Option<mpsc::Sender<Vec<u8>>>,
     pub(crate) inbound_pool: Arc<PacketPool>,
     pub(crate) packet_output: Mutex<PacketsOut>,
+    progress: Arc<PacketProgress>,
     packet_queue_enabled: Arc<AtomicBool>,
     pub(crate) cached_groups_json: String,
     pub(crate) cached_proxies_json: String,
@@ -303,6 +318,10 @@ impl Handle {
         let inbound_pool = PacketPool::new();
         let outbound_pool = PacketPool::new();
         let wake = Arc::new(PacketWake::default());
+        let progress = Arc::new(PacketProgress {
+            started: Instant::now(),
+            last_input_ms: AtomicU64::new(u64::MAX),
+        });
         let packet_input = core.config.tun.enable.then_some(input_sender);
         let packet_queue_enabled = Arc::new(AtomicBool::new(core.config.tun.enable));
         #[cfg(target_os = "android")]
@@ -315,6 +334,7 @@ impl Handle {
                 wake: wake.clone(),
                 inbound_pool: inbound_pool.clone(),
                 outbound_pool: outbound_pool.clone(),
+                progress: progress.clone(),
             }) as Arc<dyn PacketIo>
         });
         let owner = core.clone();
@@ -407,6 +427,7 @@ impl Handle {
             packet_input,
             inbound_pool,
             packet_queue_enabled,
+            progress,
             packet_output: Mutex::new(PacketsOut {
                 receiver: output_receiver,
                 pending: None,
@@ -428,6 +449,14 @@ impl Handle {
             "host packet queue unavailable: TUN is disabled or uses an Android fd"
         );
         Ok(())
+    }
+    pub(crate) fn packet_input_age_ms(&self) -> u64 {
+        let last = self.progress.last_input_ms.load(Ordering::Relaxed);
+        if last == u64::MAX {
+            last
+        } else {
+            self.progress.elapsed_ms().saturating_sub(last)
+        }
     }
     /// Measures `name` like the desktop's delay test; blocks the caller.
     pub(crate) fn probe(&self, name: &str, timeout_ms: u64) -> Result<u64> {

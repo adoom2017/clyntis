@@ -1420,6 +1420,37 @@ pub unsafe extern "C" fn meta_read_packet_v1(
 
 const MAX_PACKET_BATCH: usize = 64;
 
+#[repr(C)]
+pub struct MetaPacketQueuesV1 {
+    input_queued: usize,
+    output_queued: usize,
+    last_input_age_ms: u64,
+}
+
+/// Reads host packet queue depths and the time since the core last dequeued input.
+///
+/// # Safety
+/// `stats` must be writable and properly aligned for one `MetaPacketQueuesV1`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn meta_packet_queues_v1(id: u64, stats: *mut MetaPacketQueuesV1) -> i32 {
+    packet_boundary(|| {
+        ensure!(!stats.is_null(), "packet queue stats output is required");
+        let handle = handle(id)?;
+        handle.check_packet_queue()?;
+        let input = handle.packet_input.as_ref().context("TUN is disabled")?;
+        let output = handle.packet_output.lock().unwrap();
+        // A packet peeked during a short read still belongs to the output queue.
+        let value = MetaPacketQueuesV1 {
+            input_queued: input.max_capacity() - input.capacity(),
+            output_queued: output.receiver.len() + usize::from(output.pending.is_some()),
+            last_input_age_ms: handle.packet_input_age_ms(),
+        };
+        // SAFETY: the caller supplies writable storage of the declared type.
+        unsafe { stats.write(value) };
+        Ok(OK)
+    })
+}
+
 /// Writes a batch of `[u16_le len][bytes]...` framed IP packets to the core.
 ///
 /// # Safety

@@ -1543,6 +1543,15 @@ fn batched_packet_io_roundtrips_multiple_packets_and_rearms_wake() {
     );
     assert_eq!(length, 0);
     assert_eq!(count, 0);
+    let mut queues = MetaPacketQueuesV1 {
+        input_queued: usize::MAX,
+        output_queued: usize::MAX,
+        last_input_age_ms: u64::MAX,
+    };
+    assert_eq!(unsafe { meta_packet_queues_v1(id, &mut queues) }, OK);
+    assert_eq!(queues.input_queued, 0);
+    assert_eq!(queues.output_queued, 0);
+    assert_ne!(queues.last_input_age_ms, u64::MAX);
     assert_eq!(meta_destroy_v1(id), OK);
 }
 
@@ -1578,8 +1587,19 @@ fn batched_packet_io_handles_buffer_too_small_and_partial_capacity() {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(1));
     }
-    // Wait briefly for both replies to land in output queue.
-    std::thread::sleep(Duration::from_millis(20));
+    let mut queues = MetaPacketQueuesV1 {
+        input_queued: 0,
+        output_queued: 0,
+        last_input_age_ms: u64::MAX,
+    };
+    loop {
+        assert_eq!(unsafe { meta_packet_queues_v1(id, &mut queues) }, OK);
+        if queues.output_queued == 2 {
+            break;
+        }
+        assert!(Instant::now() < until, "timed out waiting for both replies");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 
     // Too small for even 1 packet -> BUFFER_TOO_SMALL, leaves packet queued.
     let mut length = 0usize;
@@ -1600,6 +1620,8 @@ fn batched_packet_io_handles_buffer_too_small_and_partial_capacity() {
     );
     assert_eq!(length, 2 + p1.len());
     assert_eq!(count, 0);
+    assert_eq!(unsafe { meta_packet_queues_v1(id, &mut queues) }, OK);
+    assert_eq!(queues.output_queued, 2);
 
     // Exact capacity for 1 packet -> reads 1, leaves second queued.
     let mut one_buf = vec![0u8; length];
@@ -1684,6 +1706,16 @@ fn batched_packet_io_rejects_malformed_framing_and_reports_would_block() {
         WOULD_BLOCK
     );
     assert_eq!(written, 6);
+
+    let mut queues = MetaPacketQueuesV1 {
+        input_queued: 0,
+        output_queued: usize::MAX,
+        last_input_age_ms: 0,
+    };
+    assert_eq!(unsafe { meta_packet_queues_v1(id, &mut queues) }, OK);
+    assert_eq!(queues.input_queued, 256);
+    assert_eq!(queues.output_queued, 0);
+    assert_eq!(queues.last_input_age_ms, u64::MAX);
 
     assert_eq!(meta_destroy_v1(id), OK);
 }
