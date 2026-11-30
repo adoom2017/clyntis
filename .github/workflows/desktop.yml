@@ -59,6 +59,7 @@ jobs:
             winget install -e --id NASM.NASM --accept-package-agreements --accept-source-agreements --silent
           }
           if (Test-Path "C:\Program Files\NASM\nasm.exe") {
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
             $env:PATH = "C:\Program Files\NASM;$env:PATH"
           }
           $nasm = Get-Command nasm -ErrorAction SilentlyContinue
@@ -66,7 +67,9 @@ jobs:
             throw "NASM installation failed"
           }
           Write-Host "Using NASM: $($nasm.Source)"
-          Split-Path $nasm.Source | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if ($nasm.Source -like "*\WinGet\*" -or $nasm.Source -like "*\chocolatey\*") {
+            Split-Path $nasm.Source | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
           @("target", "desktop/target") | Where-Object { Test-Path $_ } | ForEach-Object {
             Get-ChildItem -Path $_ -Filter "CMakeCache.txt" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
               $compilerLine = Select-String -Path $_.FullName -Pattern "^CMAKE_ASM_NASM_COMPILER:FILEPATH=(.+)$" | Select-Object -First 1
