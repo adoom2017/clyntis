@@ -1326,7 +1326,40 @@ async fn a_panicking_packet_loop_stops_the_core() {
     tokio::time::timeout(Duration::from_secs(5), core.stop.cancelled())
         .await
         .expect("the core kept running after its packet loop panicked");
+    assert_eq!(core.packet_phase(), crate::packet::Phase::Stopped as u32);
     drop(running);
+}
+
+#[tokio::test]
+async fn packet_phase_and_turns_track_waiting_and_stopped() {
+    struct IdleIo;
+    #[async_trait::async_trait]
+    impl clyntis_platform::PacketIo for IdleIo {
+        async fn recv(&self, _: &mut [u8]) -> anyhow::Result<usize> {
+            std::future::pending().await
+        }
+        async fn send(&self, _: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let config = Config::parse(b"tun: {enable: true}\nrules: ['MATCH,DIRECT']\n").unwrap();
+    let core = Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+    assert_eq!(core.packet_phase(), crate::packet::Phase::Stopped as u32);
+    assert_eq!(core.packet_turns(), 0);
+    let running = core
+        .start_with_packets(Some(Arc::new(IdleIo)))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while core.packet_turns() == 0 || core.packet_phase() != crate::packet::Phase::Waiting as u32 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "packet loop did not enter Phase::Waiting"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    running.shutdown().await;
+    assert_eq!(core.packet_phase(), crate::packet::Phase::Stopped as u32);
 }
 
 /// The same name resolves to its LAN address at home and its public one

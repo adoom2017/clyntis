@@ -862,6 +862,57 @@ fn network_changes_never_block_or_fail_on_a_busy_worker() {
     assert_eq!(meta_network_changed_v1(id), ERROR);
 }
 
+#[tokio::test]
+async fn asynchronous_network_reports_apply_the_latest_override() {
+    let id = create(
+        concat!(
+            "networks: {home: {ssid: Home}, wired: {type: wired}}\n",
+            "network-overrides: [{network: home, hosts: {nas.example: 192.168.2.10}}, ",
+            "{network: wired, hosts: {nas.example: 192.168.3.10}}]\n",
+            "hosts: {nas.example: 192.0.2.1}\n",
+            "rules: ['MATCH,DIRECT']\n"
+        )
+        .as_bytes(),
+        std::ptr::null(),
+    );
+    let report = |json: &[u8], reconnect| unsafe {
+        meta_report_network_v1(id, json.as_ptr(), json.len(), reconnect)
+    };
+    let core = handle(id).unwrap();
+    let wait_for_override = async |expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let network = core.core.network_status();
+            if network["override"] == expected && core.network_apply_age_ms() == u64::MAX {
+                break;
+            }
+            assert!(Instant::now() < deadline, "last network status: {network}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+
+    assert_eq!(report(br#"{"type":"wifi","ssid":"Home"}"#, 0), OK);
+    wait_for_override("home").await;
+    assert_eq!(
+        core.core.resolver.lookup("nas.example", 443).await.unwrap(),
+        ["192.168.2.10:443".parse().unwrap()]
+    );
+    for _ in 0..32 {
+        assert_eq!(report(br#"{"type":"cellular"}"#, 1), OK);
+        assert_eq!(report(br#"{"type":"wifi","ssid":"Home"}"#, 1), OK);
+    }
+    assert_eq!(report(br#"{"type":"wired"}"#, 1), OK);
+    assert_eq!(meta_network_changed_v1(id), OK);
+    wait_for_override("wired").await;
+    assert_eq!(
+        core.core.resolver.lookup("nas.example", 443).await.unwrap(),
+        ["192.168.3.10:443".parse().unwrap()]
+    );
+    assert_eq!(report(b"{", 1), ERROR);
+    assert_eq!(meta_destroy_v1(id), OK);
+    assert_eq!(report(br#"{}"#, 1), ERROR);
+}
+
 #[test]
 fn the_reported_network_selects_overrides_and_shows_in_the_snapshot() {
     let id = create(
@@ -1552,6 +1603,28 @@ fn batched_packet_io_roundtrips_multiple_packets_and_rearms_wake() {
     assert_eq!(queues.input_queued, 0);
     assert_eq!(queues.output_queued, 0);
     assert_ne!(queues.last_input_age_ms, u64::MAX);
+    let mut progress = MetaTunnelProgressV1 {
+        last_input_age_ms: u64::MAX,
+        last_output_age_ms: u64::MAX,
+        network_apply_age_ms: 0,
+        packet_turns: 0,
+        packet_phase: 0,
+        reserved: 0,
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let status = unsafe { meta_tunnel_progress_v1(id, &mut progress) };
+        if status == OK && progress.last_output_age_ms != u64::MAX {
+            break;
+        }
+        assert!(matches!(status, OK | WOULD_BLOCK));
+        assert!(Instant::now() < deadline, "no packet writer progress");
+        std::thread::yield_now();
+    }
+    assert_ne!(progress.last_input_age_ms, u64::MAX);
+    assert_eq!(progress.network_apply_age_ms, u64::MAX);
+    assert!(progress.packet_turns > 0);
+    assert_ne!(progress.packet_phase, 0);
     assert_eq!(meta_destroy_v1(id), OK);
 }
 
@@ -1718,4 +1791,92 @@ fn batched_packet_io_rejects_malformed_framing_and_reports_would_block() {
     assert_eq!(queues.last_input_age_ms, u64::MAX);
 
     assert_eq!(meta_destroy_v1(id), OK);
+}
+
+#[test]
+fn network_updates_do_not_starve_worker_commands() {
+    let config = br#"
+mode: rule
+rules:
+  - DOMAIN,example.com,DIRECT
+  - MATCH,DIRECT
+"#;
+    let id = create(config, std::ptr::null());
+    assert_eq!(meta_start_v1(id), OK);
+
+    // Flood asynchronous network updates with reconnect=1 while issuing worker
+    // commands (meta_test_route_v1) to verify the dedicated network task does
+    // not starve the Command select loop.
+    let net_json = br#"{"type":"wifi","ssid":"TestNet"}"#;
+    let route_req = br#"{"target":"example.com","port":443,"network":"tcp"}"#;
+    let mut out = vec![0u8; 4096];
+    for _ in 0..20 {
+        assert_eq!(
+            unsafe { meta_report_network_v1(id, net_json.as_ptr(), net_json.len(), 1) },
+            OK
+        );
+        let mut out_len = 0usize;
+        assert_eq!(
+            unsafe {
+                meta_test_route_v1(
+                    id,
+                    route_req.as_ptr(),
+                    route_req.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                )
+            },
+            OK
+        );
+        assert!(out_len > 0);
+    }
+
+    assert_eq!(meta_destroy_v1(id), OK);
+}
+
+#[test]
+fn bounded_destroy_returns_ok_normally_and_fences_callbacks_on_timeout() {
+    unsafe extern "C" fn count_protect(context: *mut c_void, _socket: u64) -> i32 {
+        let count = unsafe { &*(context as *const AtomicUsize) };
+        count.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    // 1. Normal bounded destroy returns META_OK and removes the handle.
+    let id = create(b"mode: rule\nrules: ['MATCH,DIRECT']\n", std::ptr::null());
+    assert_eq!(meta_start_v1(id), OK);
+    assert_eq!(meta_destroy_bounded_v1(id, 5_000), OK);
+    assert_eq!(meta_destroy_bounded_v1(id, 5_000), ERROR);
+
+    // 2. Timed-out bounded destroy returns META_WOULD_BLOCK, removes the handle,
+    //    and fences host callbacks so context is never touched again.
+    let callback_count = Box::new(AtomicUsize::new(0));
+    let hooks_raw = MetaPlatformV1 {
+        size: std::mem::size_of::<MetaPlatformV1>() as u32,
+        version: 1,
+        context: (&*callback_count as *const AtomicUsize).cast_mut().cast(),
+        protect_socket: Some(count_protect),
+        packet_ready: None,
+    };
+    let mut hooks = HostHooks::new(hooks_raw).unwrap();
+    let id2 = create(b"mode: rule\nrules: ['MATCH,DIRECT']\n", &hooks_raw);
+    assert_eq!(meta_start_v1(id2), OK);
+
+    let h2 = handle(id2).unwrap();
+    hooks.gate = h2.hooks_gate_for_test();
+    let (_old_rx, _keep_tx_alive) = h2.wedge_shutdown_for_test();
+    drop(h2);
+
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    use clyntis_platform::PlatformHooks;
+    assert!(hooks.protect_socket(&sock).is_ok());
+    assert_eq!(callback_count.load(Ordering::Relaxed), 1);
+
+    assert_eq!(meta_destroy_bounded_v1(id2, 20), WOULD_BLOCK);
+    // Handle is removed even on timeout.
+    assert!(handle(id2).is_err());
+    // Callbacks are fenced: protect_socket bails without invoking C callback.
+    assert!(hooks.protect_socket(&sock).is_err());
+    assert_eq!(callback_count.load(Ordering::Relaxed), 1);
 }

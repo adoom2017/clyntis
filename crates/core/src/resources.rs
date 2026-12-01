@@ -396,6 +396,18 @@ impl Resources {
                     };
                     let matcher = match previous.providers.get(name) {
                         Some((built, matcher)) if *built == source => matcher.clone(),
+                        _ if mode != LoadMode::Cached => {
+                            let p = p.clone();
+                            let data = data.clone();
+                            let path = path.clone();
+                            tokio::task::spawn_blocking(move || {
+                                load_provider_matcher_cached(&p, &data, Some((&path, stamp)))
+                            })
+                            .await
+                            .map_err(|e| {
+                                anyhow::anyhow!("rule provider build task failed: {e}")
+                            })??
+                        }
                         _ => load_provider_matcher_cached(p, &data, Some((&path, stamp)))?,
                     };
                     staged.commit()?;
@@ -458,14 +470,37 @@ impl Resources {
                     // Unchanged file: the matchers were carried over.
                     staged.commit()?;
                 } else {
-                    populate_geoip(
-                        &data,
-                        config.geodata_mode,
-                        &ip_refs,
-                        previous,
-                        data == path,
-                        &mut out,
-                    )?;
+                    if mode != LoadMode::Cached {
+                        let prev = previous.clone_snapshot();
+                        let ip_refs = ip_refs.clone();
+                        let geodata_mode = config.geodata_mode;
+                        let reuse_db = data == path;
+                        let mut next_out = std::mem::take(&mut out);
+                        let (next_out, res) = tokio::task::spawn_blocking(move || {
+                            let res = populate_geoip(
+                                &data,
+                                geodata_mode,
+                                &ip_refs,
+                                &prev,
+                                reuse_db,
+                                &mut next_out,
+                            );
+                            (next_out, res)
+                        })
+                        .await
+                        .map_err(|e| anyhow::anyhow!("geoip build task failed: {e}"))?;
+                        out = next_out;
+                        res?;
+                    } else {
+                        populate_geoip(
+                            &data,
+                            config.geodata_mode,
+                            &ip_refs,
+                            previous,
+                            data == path,
+                            &mut out,
+                        )?;
+                    }
                     staged.commit()?;
                 }
                 Ok(())
@@ -495,7 +530,21 @@ impl Resources {
                     // Unchanged file: the matchers were carried over.
                     staged.commit()?;
                 } else {
-                    populate_geosite(&data, &site_refs, previous, &mut out)?;
+                    if mode != LoadMode::Cached {
+                        let prev = previous.clone_snapshot();
+                        let site_refs = site_refs.clone();
+                        let mut next_out = std::mem::take(&mut out);
+                        let (next_out, res) = tokio::task::spawn_blocking(move || {
+                            let res = populate_geosite(&data, &site_refs, &prev, &mut next_out);
+                            (next_out, res)
+                        })
+                        .await
+                        .map_err(|e| anyhow::anyhow!("geosite build task failed: {e}"))?;
+                        out = next_out;
+                        res?;
+                    } else {
+                        populate_geosite(&data, &site_refs, previous, &mut out)?;
+                    }
                     staged.commit()?;
                 }
                 Ok(())
@@ -515,7 +564,7 @@ impl Resources {
         }
         out.rules(&config.rules)?;
         (out.adblock, out.adblock_sources, out.adblock_cache) =
-            adblock(config, refresh, &fetch, previous).await;
+            adblock(config, refresh, &fetch, previous, mode).await;
         (out.rewrite, out.rewrite_sources) = rewrite(config, refresh, &fetch, previous).await;
         Ok(out)
     }
@@ -838,25 +887,29 @@ fn populate_geosite(
 /// Lists whose contents did not change since `previous` keep its compiled
 /// sets: rebuilding ~100,000 domains next to the live copy every refresh
 /// costs the iOS tunnel several MiB of its ~50 MiB.
+type AdblockResult = (
+    Option<Arc<crate::adblock::Filter>>,
+    Vec<ListSource>,
+    HashMap<(String, String, Stamp), CachedAdblockList>,
+);
+
+struct ResolvedAdblockList {
+    data: Result<PathBuf>,
+    stamp: Option<Stamp>,
+    updated: Option<u64>,
+}
+
 async fn adblock(
     config: &Config,
     refresh: bool,
     fetch: &Fetch<'_>,
     previous: &Resources,
-) -> (
-    Option<Arc<crate::adblock::Filter>>,
-    Vec<ListSource>,
-    HashMap<(String, String, Stamp), CachedAdblockList>,
-) {
+    mode: LoadMode,
+) -> AdblockResult {
     let settings = &config.adblock;
     // Without lists the built-in endpoints and QUIC fallback still apply.
     if !settings.enable {
         return (None, vec![], HashMap::new());
-    }
-    struct Resolved {
-        data: Result<PathBuf>,
-        stamp: Option<Stamp>,
-        updated: Option<u64>,
     }
     let mut resolved = Vec::new();
     let mut sources = Vec::new();
@@ -901,7 +954,7 @@ async fn adblock(
             list: list.clone(),
             stamp,
         });
-        resolved.push(Resolved {
+        resolved.push(ResolvedAdblockList {
             data: committed.map(|(path, _)| path),
             stamp,
             updated,
@@ -937,6 +990,33 @@ async fn adblock(
             previous.adblock_cache.clone(),
         );
     }
+    if mode != LoadMode::Cached {
+        let settings = settings.clone();
+        let directory = config.directory.clone();
+        let limit = fetch.limit;
+        match tokio::task::spawn_blocking(move || {
+            build_adblock_filter(&settings, &directory, limit, resolved, sources)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(%error, "ad blocking build task failed");
+                (None, Vec::new(), HashMap::new())
+            }
+        }
+    } else {
+        build_adblock_filter(settings, &config.directory, fetch.limit, resolved, sources)
+    }
+}
+
+fn build_adblock_filter(
+    settings: &clyntis_config::adblock::Adblock,
+    directory: &Path,
+    limit: usize,
+    resolved: Vec<ResolvedAdblockList>,
+    sources: Vec<ListSource>,
+) -> AdblockResult {
     let mut block = clyntis_config::rule::DomainSetBuilder::default();
     let mut allow = clyntis_config::rule::DomainSetBuilder::default();
     let mut addresses = Vec::new();
@@ -946,40 +1026,18 @@ async fn adblock(
         let key = resolved
             .stamp
             .map(|stamp| (list.url.clone(), list.format.clone(), stamp));
-        let path = config.directory.join(list.file_name());
+        let path = directory.join(list.file_name());
         let cache_path = rule_cache::cache_path(&path);
         let config_hash = rule_cache::hash_strs(&[list.format.as_str()]);
-        let loaded = match (
-            resolved.data,
-            key.as_ref()
-                .and_then(|k| previous.adblock_cache.get(k).map(|c| (k, c))),
-        ) {
-            (Ok(data), Some((cache_key, _cached))) => {
+        let loaded = match resolved.data {
+            Ok(data) => {
                 let res = load_or_parse_adblock_list(
                     &data,
                     &cache_path,
                     resolved.stamp,
                     config_hash,
                     &list.format,
-                    fetch.limit,
-                    &mut block,
-                    &mut allow,
-                    &mut addresses,
-                );
-                if let Ok(entries) = res {
-                    let _ = entries;
-                    next_cache.insert(cache_key.clone(), CachedAdblockList);
-                }
-                res
-            }
-            (Ok(data), None) => {
-                let res = load_or_parse_adblock_list(
-                    &data,
-                    &cache_path,
-                    resolved.stamp,
-                    config_hash,
-                    &list.format,
-                    fetch.limit,
+                    limit,
                     &mut block,
                     &mut allow,
                     &mut addresses,
@@ -989,7 +1047,7 @@ async fn adblock(
                 }
                 res
             }
-            (Err(error), _) => Err(error),
+            Err(error) => Err(error),
         };
         let info = match loaded {
             Ok(entries) => crate::adblock::ListInfo {
@@ -5490,5 +5548,30 @@ rules:
         );
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn available_mode_prepares_adblock_and_providers_off_worker_threads() {
+        let dir = std::env::temp_dir().join(format!("meta-available-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("adblock")).unwrap();
+        std::fs::write(dir.join("ads.txt"), "+.ads.example\n").unwrap();
+        std::fs::write(
+            dir.join("adblock/list.list"),
+            "payload:\n  - '+.tracker.example'\n",
+        )
+        .unwrap();
+        let mut config = Config::parse(
+            b"rule-providers:\n  ads: {type: file, path: ads.txt, behavior: domain, format: text}\nadblock:\n  enable: true\n  lists: [{name: list, url: 'https://example.invalid/l.yaml'}]\nrules: ['RULE-SET,ads,REJECT', 'MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        config.directory = dir.clone();
+        let core = crate::Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        core.prepare_resources_with(false, LoadMode::Available)
+            .await
+            .unwrap();
+        let resources = core.resources.read().unwrap().clone();
+        assert!(resources.adblock.is_some());
+        assert_eq!(core.policy.read().unwrap().rules.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

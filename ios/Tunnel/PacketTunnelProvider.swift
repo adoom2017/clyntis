@@ -5,6 +5,26 @@ import os
 private let log = Diagnostics.tunnel
 private func memory() -> String { String(format: "%.1f MiB", Diagnostics.footprintMiB()) }
 
+private func coreProgress(_ handle: UInt64) -> String {
+    var stats = meta_tunnel_progress_stats_v1()
+    guard meta_tunnel_progress_v1(handle, &stats) == META_OK else { return "core progress unavailable" }
+    let phase = switch stats.packet_phase {
+    case UInt32(META_TUNNEL_PACKET_STOPPED): "stopped"
+    case UInt32(META_TUNNEL_PACKET_WAITING): "waiting"
+    case UInt32(META_TUNNEL_PACKET_INGRESS): "ingress"
+    case UInt32(META_TUNNEL_PACKET_MAINTENANCE): "maintenance"
+    case UInt32(META_TUNNEL_PACKET_SMOLTCP): "smoltcp"
+    case UInt32(META_TUNNEL_PACKET_SESSIONS): "sessions"
+    case UInt32(META_TUNNEL_PACKET_REPLIES): "replies"
+    default: "unknown"
+    }
+    let input = stats.last_input_age_ms == UInt64.max ? "never" : "\(stats.last_input_age_ms) ms ago"
+    let output = stats.last_output_age_ms == UInt64.max ? "never" : "\(stats.last_output_age_ms) ms ago"
+    let network = stats.network_apply_age_ms == UInt64.max ? "idle" : "\(stats.network_apply_age_ms) ms"
+    return "core_packet_phase=\(phase) core_packet_turns=\(stats.packet_turns) "
+        + "core_last_input=\(input) core_last_output=\(output) core_network_apply=\(network)"
+}
+
 /// The packet_ready context: which tunnel run a notification belongs to, so
 /// one from a core the tunnel has since replaced drains nothing. The core
 /// sends one per drain, not per packet (see meta_hooks_v1).
@@ -19,9 +39,14 @@ private final class PacketWake {
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let queue = DispatchQueue(label: "org.clyntis.ios.packet-tunnel", autoreleaseFrequency: .workItem)
+    private let ipcQueue = DispatchQueue(label: "org.clyntis.ios.tunnel-ipc", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private let metricsQueue = DispatchQueue(label: "org.clyntis.ios.tunnel-metrics", qos: .utility, autoreleaseFrequency: .workItem)
     private var core: CoreSession?
     private var epoch = UUID()
+    private var wakeEpoch = UUID()
+    private var profileID: UUID?
+    private var submitGeneration: UInt64 = 0
+    private var coreRestarts = 0
     /// Outlives its core: shutdown destroys the core (joining its callbacks)
     /// before a new start replaces it.
     private var packetWake: PacketWake?
@@ -32,11 +57,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var drainScheduled = false
     private var inputBlockedSince: TimeInterval?
     private var lastBackpressureCheck: TimeInterval?
+    private var inputStallStartTurns: UInt64?
     private var lastSystemWrite: TimeInterval?
     private var monitor: NWPathMonitor?
     private var receivedInitialPath = false
-    /// The network the core last adapted to, and the coalescing of path updates.
-    private var appliedNetwork: NetworkSnapshot?
+    /// The latest settled system path and the report awaiting its Wi-Fi name.
+    private var observedNetwork: NetworkSnapshot?
+    private var observedPath: Network.NWPath?
+    private var networkReportID: UUID?
+    private var pendingReconnect = false
     private var pendingNetwork: DispatchWorkItem?
     private var ignoredPathUpdates = 0
     /// While iOS reports the device network unusable: since when, the next
@@ -97,6 +126,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    private func makeHooks(wakeEpoch: UUID) -> meta_hooks_v1 {
+        var hooks = meta_hooks_v1()
+        hooks.size = UInt32(MemoryLayout<meta_hooks_v1>.size)
+        hooks.version = 1
+        let wake = PacketWake(provider: self, epoch: wakeEpoch)
+        self.packetWake = wake
+        hooks.context = Unmanaged.passUnretained(wake).toOpaque()
+        hooks.packet_ready = { context in
+            guard let context else { return }
+            let wake = Unmanaged<PacketWake>.fromOpaque(context).takeUnretainedValue()
+            guard let provider = wake.provider else { return }
+            let wakeEpoch = wake.epoch
+            provider.queue.async { provider.drainOnWake(wakeEpoch: wakeEpoch) }
+        }
+        return hooks
+    }
+
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         // The app passes "source"; iOS starts the tunnel without options when
         // connect-on-demand brings it back (after a crash, a kill or a reboot).
@@ -115,34 +161,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     throw ClientError.message(L("缺少有效的 VPN 配置。"))
                 }
                 log.info("start: profile=\(id.uuidString)")
+                self.profileID = id
                 step = "open profile store"
                 let store = try ProfileStore.shared()
                 Self.reportCorePanics(in: store.directory(for: id))
-                var hooks = meta_hooks_v1()
-                hooks.size = UInt32(MemoryLayout<meta_hooks_v1>.size)
-                hooks.version = 1
-                let wake = PacketWake(provider: self, epoch: self.epoch)
-                self.packetWake = wake
-                hooks.context = Unmanaged.passUnretained(wake).toOpaque()
-                hooks.packet_ready = { context in
-                    guard let context else { return }
-                    let wake = Unmanaged<PacketWake>.fromOpaque(context).takeUnretainedValue()
-                    guard let provider = wake.provider else { return }
-                    let epoch = wake.epoch
-                    provider.queue.async { provider.drainOnWake(epoch: epoch) }
-                }
-                self.core = try self.createCore(for: id, in: store, hooks: &hooks, step: &step)
+                let wakeEpoch = self.wakeEpoch
+                var hooks = self.makeHooks(wakeEpoch: wakeEpoch)
+                let core = try self.createCore(for: id, in: store, hooks: &hooks, step: &step)
+                self.core = core
+                self.watchdog.observeCore(core.handle)
                 log.info("start: core created memory=\(memory())")
                 self.collectLogs()
                 // Loads cached resources only; downloads and hot updates run after startup.
                 step = "start core"
-                try self.core?.start()
+                try core.start()
                 log.info("start: core started memory=\(memory())")
                 // Like mihomo, claim IPv6 only when the profile enables it, and only
                 // while the device network can route it. Claiming it otherwise makes
                 // apps believe IPv6 works: they dial IPv6 literals (WeChat avatars,
                 // Meituan's HTTPDNS) that fail with "no route" before falling back.
-                self.profileIPv6 = try self.core?.enablesIPv6() ?? false
+                self.profileIPv6 = try core.enablesIPv6()
                 let epoch = self.epoch
                 step = "wait for network"
                 log.info("start: waiting for the device network")
@@ -162,7 +200,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             return
                         }
                         self.readPackets(epoch: epoch)
-                        self.scheduleDrain(epoch: epoch)
+                        self.scheduleDrain(wakeEpoch: wakeEpoch)
                         self.watchCore()
                         log.info("start: tunnel up memory=\(memory())")
                         StartFailures.clear()
@@ -195,7 +233,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         logTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(10))
-        timer.setEventHandler { Diagnostics.collectCoreLogs() }
+        timer.setEventHandler { [weak self] in
+            self?.watchdog.track("collect core logs") { Diagnostics.collectCoreLogs() }
+        }
         logTimer = timer
         timer.resume()
     }
@@ -206,9 +246,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         logTimer?.cancel()
         logTimer = nil
         epoch = UUID()
+        wakeEpoch = UUID()
+        submitGeneration &+= 1
+        profileID = nil
+        coreRestarts = 0
         drainScheduled = false
         inputBlockedSince = nil
         lastBackpressureCheck = nil
+        inputStallStartTurns = nil
         lastSystemWrite = nil
         droppedPackets = 0
         monitor?.cancel()
@@ -216,7 +261,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         receivedInitialPath = false
         pendingNetwork?.cancel()
         pendingNetwork = nil
-        appliedNetwork = nil
+        observedNetwork = nil
+        observedPath = nil
+        networkReportID = nil
+        pendingReconnect = false
         ignoredPathUpdates = 0
         resetStall()
         probing = false
@@ -238,8 +286,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Hands packets to the core. While its input is full the rest wait,
     /// retried after `delay` ms, doubling up to 100 ms: a fixed 2 ms retry
     /// against a stalled core woke the extension 500 times a second.
-    private func submit(_ packets: [Data], index: Int, epoch: UUID, delay: Int = 2) {
-        guard self.epoch == epoch, let core else { return }
+    private func submit(_ packets: [Data], index: Int, epoch: UUID, generation: UInt64? = nil, delay: Int = 2) {
+        let expectedGeneration = generation ?? submitGeneration
+        guard self.epoch == epoch, self.submitGeneration == expectedGeneration, let core else { return }
         watchdog.begin("write packets")
         defer { watchdog.end() }
         let finished: Bool = autoreleasepool {
@@ -271,13 +320,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let result = writeBuffer.withUnsafeBytes {
                     meta_write_packets_v1(core.handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, &written)
                 }
-                if written > 0 { inputBlockedSince = nil }
+                if written > 0 {
+                    inputBlockedSince = nil
+                    inputStallStartTurns = nil
+                }
                 if result == META_WOULD_BLOCK {
                     // Keep unread packets rather than silently dropping a saturated batch.
                     let retry = written > 0 ? nextIndices[min(written, nextIndices.count) - 1] : batchStart
-                    checkPacketBackpressure(core: core, epoch: epoch)
+                    checkPacketBackpressure(core: core, epoch: epoch, packets: packets, retryIndex: retry)
                     queue.asyncAfter(deadline: .now() + .milliseconds(delay)) {
-                        self.submit(packets, index: retry, epoch: epoch, delay: min(delay * 2, 100))
+                        self.submit(packets, index: retry, epoch: epoch, generation: expectedGeneration, delay: min(delay * 2, 100))
                     }
                     return false
                 }
@@ -290,11 +342,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         if finished {
             inputBlockedSince = nil
+            inputStallStartTurns = nil
             readPackets(epoch: epoch)
         }
     }
 
-    private func checkPacketBackpressure(core: CoreSession, epoch: UUID) {
+    private func checkPacketBackpressure(core: CoreSession, epoch: UUID, packets: [Data], retryIndex: Int) {
         let now = ProcessInfo.processInfo.systemUptime
         let since = inputBlockedSince ?? now
         inputBlockedSince = since
@@ -305,21 +358,72 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var stats = meta_packet_queue_stats_v1()
         var queueDetails = "packet queues unavailable"
         if meta_packet_queues_v1(core.handle, &stats) == META_OK {
-            let inputAge = stats.last_input_age_ms == UInt64.max ? "never" : "\(stats.last_input_age_ms) ms ago"
-            queueDetails = "input_queued=\(stats.input_queued) output_queued=\(stats.output_queued) core_last_input=\(inputAge)"
-            if stats.output_queued > 0 { scheduleDrain(epoch: epoch) }
+            queueDetails = "input_queued=\(stats.input_queued) output_queued=\(stats.output_queued)"
+            if stats.output_queued > 0 { scheduleDrain(wakeEpoch: wakeEpoch) }
+        }
+        var progress = meta_tunnel_progress_stats_v1()
+        if meta_tunnel_progress_v1(core.handle, &progress) == META_OK, inputStallStartTurns == nil {
+            inputStallStartTurns = progress.packet_turns
         }
         let systemWrite = lastSystemWrite.map { "\(Int(now - $0)) s ago" } ?? "never"
-        let path = appliedNetwork
+        let path = observedNetwork
         log.warning("core packet input full without progress for \(Int(now - since)) s; \(queueDetails) "
-                    + "last_system_write=\(systemWrite) path=\(path?.description ?? "unknown") memory=\(memory())")
+                    + "\(coreProgress(core.handle)) last_system_write=\(systemWrite) "
+                    + "path=\(path?.description ?? "unknown") memory=\(memory())")
         // A satisfied Wi-Fi path can still have no usable Internet access.
         // Unsatisfied paths already have their own recovery checks.
         guard path?.usable == true, !probing else { return }
         probeEgress { result in
-            guard self.inputBlockedSince == since, self.appliedNetwork == path else { return }
+            guard self.inputBlockedSince == since, self.observedNetwork == path, self.core === core else { return }
             let outcome = result.reachable ? "answered" : "no answer"
             log.warning("packet backpressure egress probe: \(outcome), refused=\(result.refused): \(result)")
+            guard result.reachable, ProcessInfo.processInfo.systemUptime - since >= 30 else { return }
+            var latest = meta_tunnel_progress_stats_v1()
+            guard meta_tunnel_progress_v1(core.handle, &latest) == META_OK else { return }
+            if latest.last_input_age_ms >= 30_000 || latest.packet_turns == self.inputStallStartTurns {
+                self.recoverStalledCore(stalledCore: core, pendingPackets: packets, retryIndex: retryIndex)
+            }
+        }
+    }
+
+    private func recoverStalledCore(stalledCore: CoreSession, pendingPackets: [Data], retryIndex: Int) {
+        guard self.core === stalledCore else { return }
+        submitGeneration &+= 1
+        Diagnostics.collectCoreLogs()
+        watchdog.observeCore(nil)
+        self.core = nil
+        let joined = stalledCore.close(timeoutMs: 3_000)
+        let footprint = Diagnostics.footprintMiB()
+        guard joined, coreRestarts < 1, footprint < 30, let id = profileID else {
+            log.error("core packet input stalled: cannot restart in-process (joined=\(joined) restarts=\(self.coreRestarts) memory=\(String(format: "%.1f", footprint)) MiB)")
+            self.fail(ClientError.message(L("代理内核数据包处理已停滞，请重新连接。")))
+            return
+        }
+        coreRestarts += 1
+        log.warning("core packet input stalled: restarting core in-process (attempt \(self.coreRestarts), memory=\(String(format: "%.1f", footprint)) MiB)")
+        var step = "open profile store"
+        do {
+            let store = try ProfileStore.shared()
+            let newWakeEpoch = UUID()
+            self.wakeEpoch = newWakeEpoch
+            self.drainScheduled = false
+            self.inputBlockedSince = nil
+            self.lastBackpressureCheck = nil
+            self.inputStallStartTurns = nil
+            var hooks = makeHooks(wakeEpoch: newWakeEpoch)
+            let newCore = try createCore(for: id, in: store, hooks: &hooks, step: &step)
+            self.core = newCore
+            watchdog.observeCore(newCore.handle)
+            step = "start core"
+            try newCore.start()
+            if let path = observedPath, let snapshot = observedNetwork {
+                reportNetwork(path, snapshot: snapshot, reconnect: false)
+            }
+            scheduleDrain(wakeEpoch: newWakeEpoch)
+            submit(pendingPackets, index: retryIndex, epoch: self.epoch)
+        } catch {
+            log.error("core restart failed at \(step): \(Diagnostics.describe(error)) memory=\(memory())")
+            self.fail(ClientError.message(L("代理内核数据包处理已停滞，请重新连接。")))
         }
     }
 
@@ -332,22 +436,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func scheduleDrain(epoch: UUID) {
-        guard self.epoch == epoch, core != nil, !drainScheduled else { return }
+    private func scheduleDrain(wakeEpoch: UUID) {
+        guard self.wakeEpoch == wakeEpoch, core != nil, !drainScheduled else { return }
         drainScheduled = true
-        queue.async { self.drainPackets(epoch: epoch) }
+        queue.async { self.drainPackets(wakeEpoch: wakeEpoch) }
     }
 
-    private func drainOnWake(epoch: UUID) {
-        guard self.epoch == epoch, core != nil, !drainScheduled else { return }
-        drainPackets(epoch: epoch)
+    private func drainOnWake(wakeEpoch: UUID) {
+        guard self.wakeEpoch == wakeEpoch, core != nil, !drainScheduled else { return }
+        drainPackets(wakeEpoch: wakeEpoch)
     }
 
     /// Drains the core's packets, at most 64 per turn so the queue still
     /// serves uploads and network changes; continues until the core reports
     /// none left, which re-arms its next notification.
-    private func drainPackets(epoch: UUID) {
-        guard self.epoch == epoch, let core else { return }
+    private func drainPackets(wakeEpoch: UUID) {
+        guard self.wakeEpoch == wakeEpoch, let core else { return }
         drainScheduled = false
         watchdog.begin("read packets")
         defer { watchdog.end() }
@@ -400,7 +504,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             return true
         }
-        if shouldContinue { scheduleDrain(epoch: epoch) }
+        if shouldContinue { scheduleDrain(wakeEpoch: wakeEpoch) }
     }
 
     /// Routes for the tunnel; IPv6 only when `ipv6`. Completes on `queue`.
@@ -438,24 +542,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         watchdog.begin("network change")
         defer { watchdog.end() }
         let snapshot = NetworkSnapshot(path)
-        let changes = appliedNetwork.map { snapshot.changes(from: $0) } ?? ["initial"]
+        let changes = observedNetwork.map { snapshot.changes(from: $0) } ?? ["initial"]
         guard !changes.isEmpty else {
             ignoredPathUpdates += 1
             return
         }
-        appliedNetwork = snapshot
+        observedNetwork = snapshot
+        observedPath = path
         let line = "network changed: \(changes.joined(separator: ", ")) (\(ignoredPathUpdates) unchanged updates ignored) \(snapshot)"
         // Nothing gets through while iOS reports the network unusable.
         if snapshot.usable { log.info(line) } else { log.warning(line) }
         ignoredPathUpdates = 0
         if snapshot.usable { endStall() } else { beginStall() }
-        // Returns at once; fails only when the core already stopped, which
-        // the health check reports.
-        reportNetwork(path) { core in
-            do { try core.networkChanged() } catch {
-                log.warning("network change not delivered: \(Diagnostics.describe(error))")
-            }
-        }
+        reportNetwork(path, snapshot: snapshot, reconnect: true)
         let ipv6 = profileIPv6 && path.supportsIPv6
         guard let routed = routesIPv6, routed != ipv6 else { return }
         let epoch = self.epoch
@@ -469,23 +568,59 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// Tells the core which network the device is on, for the profile's
-    /// network-overrides, then calls `then` on the tunnel queue. The Wi-Fi
+    /// Queues the settled path and its reconnect on the core worker. The Wi-Fi
     /// name needs the wifi-info entitlement; iOS gives it to a provider whose
     /// VPN configuration is enabled.
-    private func reportNetwork(_ path: Network.NWPath, then: @escaping (CoreSession) -> Void) {
-        let epoch = self.epoch
-        let deliver: (String?) -> Void = { ssid in
-            self.queue.async {
-                guard self.epoch == epoch, let core = self.core else { return }
-                do { try core.setNetwork(NetworkSnapshot.info(path, ssid: ssid)) } catch {
+    private func reportNetwork(_ path: Network.NWPath, snapshot: NetworkSnapshot, reconnect: Bool) {
+        pendingReconnect = pendingReconnect || reconnect
+        let reportID = UUID()
+        networkReportID = reportID
+
+        let submit: (String?, Bool) -> Bool = { ssid, shouldReconnect in
+            guard let core = self.core else { return false }
+            var succeeded = false
+            self.watchdog.track("submit network update") {
+                do {
+                    try core.reportNetwork(snapshot.info(for: path, ssid: ssid), reconnect: shouldReconnect)
+                    succeeded = true
+                } catch {
                     log.warning("network not reported: \(Diagnostics.describe(error))")
                 }
-                then(core)
+            }
+            return succeeded
+        }
+
+        guard path.usesInterfaceType(.wifi) else {
+            if submit(nil, pendingReconnect) {
+                pendingReconnect = false
+            }
+            return
+        }
+
+        var initialSubmitted = false
+        queue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+            guard let self, self.networkReportID == reportID, !initialSubmitted else { return }
+            initialSubmitted = true
+            if submit(nil, self.pendingReconnect) {
+                self.pendingReconnect = false
             }
         }
-        guard path.usesInterfaceType(.wifi) else { return deliver(nil) }
-        NEHotspotNetwork.fetchCurrent { network in deliver(network?.ssid) }
+        NEHotspotNetwork.fetchCurrent { [weak self] network in
+            guard let self else { return }
+            let ssid = network?.ssid
+            self.queue.async {
+                // fetchCurrent can return after a subsequent path has settled.
+                guard self.networkReportID == reportID else { return }
+                if !initialSubmitted {
+                    initialSubmitted = true
+                    if submit(ssid, self.pendingReconnect) {
+                        self.pendingReconnect = false
+                    }
+                } else if let ssid {
+                    _ = submit(ssid, false)
+                }
+            }
+        }
     }
 
     /// Calls `ready` with the first device path, then reacts to changes. Only
@@ -497,8 +632,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let self, self.core != nil else { return }
             guard self.receivedInitialPath else {
                 self.receivedInitialPath = true
-                self.appliedNetwork = NetworkSnapshot(path)
-                self.reportNetwork(path) { _ in }
+                let snapshot = NetworkSnapshot(path)
+                self.observedNetwork = snapshot
+                self.observedPath = path
+                self.reportNetwork(path, snapshot: snapshot, reconnect: false)
                 ready(path)
                 return
             }
@@ -706,88 +843,92 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         queue.async {
-            do {
-                guard messageData.count <= 16 * 1024, let core = self.core else {
-                    throw ClientError.message(L("VPN 未连接。"))
+            guard messageData.count <= 16 * 1024, let core = self.core else {
+                completionHandler?(try? JSONSerialization.data(withJSONObject: ["error": L("VPN 未连接。")]))
+                return
+            }
+            self.ipcQueue.async {
+                do {
+                    let message = try JSONDecoder().decode(TunnelMessage.self, from: messageData)
+                    switch message.command {
+                    case "snapshot": break
+                    case "status":
+                        completionHandler?(try core.status())
+                        return
+                    case "traffic-details":
+                        completionHandler?(try core.trafficDetails(host: message.host))
+                        return
+                    case "mode":
+                        guard let mode = message.mode else { throw ClientError.message(L("缺少模式。")) }
+                        try core.updateMode(mode)
+                    case "select":
+                        guard let group = message.group, let node = message.node else { throw ClientError.message(L("缺少节点。")) }
+                        try core.select(group: group, node: node)
+                    case "adblock-allow":
+                        try core.updateAdblockAllow(message.allow ?? [])
+                    case "mitm":
+                        let settings = (message.mitm ?? MitmSettings()).withAuthority(MitmAuthority.load())
+                        try core.updateMitm(settings)
+                        log.info("mitm: enable=\(settings.enable) hosts=\(settings.hostnames.count)")
+                    case "mitm-bypass-clear":
+                        try core.clearMitmBypass()
+                    case "clear-requests":
+                        try core.clearRequests()
+                    case "requests":
+                        completionHandler?(try core.requests(after: message.after ?? 0))
+                        return
+                    case "export-requests":
+                        completionHandler?(try core.exportRequests(csv: message.format == "csv"))
+                        return
+                    case "request-detail":
+                        guard let id = message.request else { throw ClientError.message(L("缺少请求编号。")) }
+                        completionHandler?(try core.requestDetail(id))
+                        return
+                    case "close":
+                        try core.closeConnection(message.id)
+                    case "probe":
+                        guard let node = message.node else { throw ClientError.message(L("缺少节点。")) }
+                        // Seconds of network I/O: off both the packet queue and the IPC queue.
+                        // A failed probe is a result too; the snapshot carries it in the node's status.
+                        DispatchQueue.global(qos: .utility).async {
+                            _ = try? core.probe(node)
+                            self.ipcQueue.async {
+                                do {
+                                    completionHandler?(try core.snapshot())
+                                } catch {
+                                    completionHandler?(try? JSONSerialization.data(withJSONObject: ["error": error.localizedDescription]))
+                                }
+                            }
+                        }
+                        return
+                    case "test-route":
+                        guard let target = message.target else { throw ClientError.message(L("缺少测试目标。")) }
+                        // A rule may resolve the name: off the packet queue.
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            do {
+                                completionHandler?(try core.testRoute(target, network: message.network ?? "tcp"))
+                            } catch {
+                                completionHandler?(try? JSONSerialization.data(withJSONObject: ["error": error.localizedDescription]))
+                            }
+                        }
+                        return
+                    case "dns-leak":
+                        let online = message.online ?? false
+                        // The online test takes seconds of network I/O: off the packet queue.
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            do {
+                                completionHandler?(try core.dnsLeak(online: online))
+                            } catch {
+                                completionHandler?(try? JSONSerialization.data(withJSONObject: ["error": error.localizedDescription]))
+                            }
+                        }
+                        return
+                    default: throw ClientError.message(L("不支持的内核命令。"))
+                    }
+                    completionHandler?(try core.snapshot())
+                } catch {
+                    completionHandler?(try? JSONSerialization.data(withJSONObject: ["error": error.localizedDescription]))
                 }
-                let message = try JSONDecoder().decode(TunnelMessage.self, from: messageData)
-                self.watchdog.begin("app message \(message.command)")
-                defer { self.watchdog.end() }
-                switch message.command {
-                case "snapshot": break
-                case "status":
-                    completionHandler?(try core.status())
-                    return
-                case "traffic-details":
-                    completionHandler?(try core.trafficDetails(host: message.host))
-                    return
-                case "mode":
-                    guard let mode = message.mode else { throw ClientError.message(L("缺少模式。")) }
-                    try core.updateMode(mode)
-                case "select":
-                    guard let group = message.group, let node = message.node else { throw ClientError.message(L("缺少节点。")) }
-                    try core.select(group: group, node: node)
-                case "adblock-allow":
-                    try core.updateAdblockAllow(message.allow ?? [])
-                case "mitm":
-                    let settings = (message.mitm ?? MitmSettings()).withAuthority(MitmAuthority.load())
-                    try core.updateMitm(settings)
-                    log.info("mitm: enable=\(settings.enable) hosts=\(settings.hostnames.count)")
-                case "mitm-bypass-clear":
-                    try core.clearMitmBypass()
-                case "clear-requests":
-                    try core.clearRequests()
-                case "requests":
-                    completionHandler?(try core.requests(after: message.after ?? 0))
-                    return
-                case "export-requests":
-                    completionHandler?(try core.exportRequests(csv: message.format == "csv"))
-                    return
-                case "request-detail":
-                    guard let id = message.request else { throw ClientError.message(L("缺少请求编号。")) }
-                    completionHandler?(try core.requestDetail(id))
-                    return
-                case "close":
-                    try core.closeConnection(message.id)
-                case "probe":
-                    guard let node = message.node else { throw ClientError.message(L("缺少节点。")) }
-                    // Seconds of network I/O: off the packet queue. A failed probe is
-                    // a result too; the snapshot carries it in the node's status.
-                    DispatchQueue.global(qos: .utility).async {
-                        _ = try? core.probe(node)
-                        self.queue.async {
-                            let reply = try? self.core?.snapshot()
-                            completionHandler?(reply ?? (try? JSONSerialization.data(withJSONObject: ["error": L("VPN 未连接。")])))
-                        }
-                    }
-                    return
-                case "test-route":
-                    guard let target = message.target else { throw ClientError.message(L("缺少测试目标。")) }
-                    // A rule may resolve the name: off the packet queue.
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        do {
-                            completionHandler?(try core.testRoute(target, network: message.network ?? "tcp"))
-                        } catch {
-                            completionHandler?(try? JSONSerialization.data(withJSONObject: ["error": error.localizedDescription]))
-                        }
-                    }
-                    return
-                case "dns-leak":
-                    let online = message.online ?? false
-                    // The online test takes seconds of network I/O: off the packet queue.
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        do {
-                            completionHandler?(try core.dnsLeak(online: online))
-                        } catch {
-                            completionHandler?(try? JSONSerialization.data(withJSONObject: ["error": error.localizedDescription]))
-                        }
-                    }
-                    return
-                default: throw ClientError.message(L("不支持的内核命令。"))
-                }
-                completionHandler?(try core.snapshot())
-            } catch {
-                completionHandler?(try? JSONSerialization.data(withJSONObject: ["error": error.localizedDescription]))
             }
         }
     }
@@ -840,10 +981,9 @@ private struct NetworkSnapshot: Equatable, CustomStringConvertible {
 
     var usable: Bool { status == "satisfied" }
 
-    /// The network as `meta_set_network_v1` takes it: the preferred physical
+    /// The network as `meta_report_network_v1` takes it: the preferred physical
     /// interface's type, its IPv4 addresses and the gateways.
-    static func info(_ path: Network.NWPath, ssid: String?) throws -> Data {
-        let snapshot = NetworkSnapshot(path)
+    func info(for path: Network.NWPath, ssid: String?) throws -> Data {
         let kind = path.availableInterfaces.first { $0.type != .other }.flatMap { interface -> String? in
             switch interface.type {
             case .wifi: "wifi"
@@ -862,7 +1002,7 @@ private struct NetworkSnapshot: Equatable, CustomStringConvertible {
             }
         }
         var info: [String: Any] = [
-            "addresses": snapshot.addresses.compactMap { $0.split(separator: "=").last.map(String.init) },
+            "addresses": addresses.compactMap { $0.split(separator: "=").last.map(String.init) },
             "gateways": gateways,
         ]
         info["type"] = kind
@@ -924,6 +1064,7 @@ private final class TunnelWatchdog {
     private var answered = TunnelWatchdog.uptime()
     private var reported: TimeInterval?
     private var timer: DispatchSourceTimer?
+    private var coreHandle: UInt64?
     private var lastHeartbeatWrite: TimeInterval = 0
     private var lastHeartbeatOperation = ""
     private var lastHeartbeatBlocked = -1
@@ -963,6 +1104,7 @@ private final class TunnelWatchdog {
     func start(watching tunnelQueue: DispatchQueue) {
         queue.sync {
             timer?.cancel()
+            coreHandle = nil
             lastHeartbeatWrite = 0
             lastHeartbeatOperation = ""
             lastHeartbeatBlocked = -1
@@ -978,11 +1120,20 @@ private final class TunnelWatchdog {
         }
     }
 
+    func observeCore(_ handle: UInt64?) {
+        if handle == nil {
+            queue.sync { self.coreHandle = nil }
+        } else {
+            queue.async { self.coreHandle = handle }
+        }
+    }
+
     /// A clean stop: no heartbeat is left for the next start to report.
     func stop() {
         queue.sync {
             timer?.cancel()
             timer = nil
+            coreHandle = nil
             if let heartbeat { try? FileManager.default.removeItem(at: heartbeat) }
         }
     }
@@ -1005,7 +1156,9 @@ private final class TunnelWatchdog {
         lock.unlock()
         let footprint = String(format: "%.1f", Diagnostics.footprintMiB())
         if report {
-            log.warning("tunnel queue blocked for \(Int(blocked)) s in \(operation) (\(Int(busy)) s) memory=\(footprint) MiB")
+            let progress = coreHandle.map { " " + coreProgress($0) } ?? ""
+            log.warning("tunnel queue blocked for \(Int(blocked)) s in \(operation) (\(Int(busy)) s)"
+                        + "\(progress) memory=\(footprint) MiB")
         }
         guard let heartbeat else { return }
         let blockedSeconds = Int(blocked)

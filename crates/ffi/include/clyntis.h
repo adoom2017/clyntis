@@ -169,6 +169,12 @@ int32_t meta_create_packet_tunnel_v1(const uint8_t *config, size_t length,
 int32_t meta_start_v1(meta_handle handle);
 int32_t meta_stop_v1(meta_handle handle);
 int32_t meta_destroy_v1(meta_handle handle);
+/* Stops the core and waits up to timeout_ms for its worker to exit; removes
+ * the handle in all cases (unless handle is invalid). Returns META_OK if
+ * joined cleanly within timeout_ms; if timeout_ms elapses first, atomically
+ * fences host callbacks so hooks.context is never touched again, detaches the
+ * stuck worker thread, and returns META_WOULD_BLOCK. */
+int32_t meta_destroy_bounded_v1(meta_handle handle, uint64_t timeout_ms);
 int32_t meta_close_connections_v1(meta_handle handle);
 /* The device network changed. Returns at once (the core rebuilds sockets,
  * relays and paths in the background; changes in quick succession are
@@ -180,6 +186,10 @@ int32_t meta_network_changed_v1(meta_handle handle);
  * network-overrides entry for it applies before this returns. Report it once
  * the network is known and before each meta_network_changed_v1. */
 int32_t meta_set_network_v1(meta_handle handle, const uint8_t *network, size_t length);
+/* Submit the same JSON asynchronously. The worker applies the latest pending
+ * facts, then rebuilds egress if any pending report requested reconnect. */
+int32_t meta_report_network_v1(meta_handle handle, const uint8_t *network,
+    size_t length, uint32_t reconnect);
 #ifdef __ANDROID__
 /* Before start, duplicates a configured TUN fd. The host keeps its original fd.
  * Once set, meta_read/write_packet_v1 return META_ERROR; use fd packet I/O. */
@@ -260,6 +270,26 @@ typedef struct {
 } meta_packet_queue_stats_v1;
 /* Snapshot of the host packet queues. Does not consume packets or change notifications. */
 int32_t meta_packet_queues_v1(meta_handle handle, meta_packet_queue_stats_v1 *stats);
+enum {
+    META_TUNNEL_PACKET_STOPPED = 0,
+    META_TUNNEL_PACKET_WAITING = 1,
+    META_TUNNEL_PACKET_INGRESS = 2,
+    META_TUNNEL_PACKET_MAINTENANCE = 3,
+    META_TUNNEL_PACKET_SMOLTCP = 4,
+    META_TUNNEL_PACKET_SESSIONS = 5,
+    META_TUNNEL_PACKET_REPLIES = 6
+};
+typedef struct {
+    uint64_t last_input_age_ms;   /* UINT64_MAX until the first dequeue. */
+    uint64_t last_output_age_ms;  /* UINT64_MAX until the first host reply is queued. */
+    uint64_t network_apply_age_ms; /* UINT64_MAX while no update is being applied. */
+    uint64_t packet_turns;         /* Iterations entered by the core's packet loop. */
+    uint32_t packet_phase;
+    uint32_t reserved;
+} meta_tunnel_progress_stats_v1;
+/* Does not wait for packet or policy locks; returns META_WOULD_BLOCK if the
+ * handle registry is busy. The fields are sampled independently. */
+int32_t meta_tunnel_progress_v1(meta_handle handle, meta_tunnel_progress_stats_v1 *progress);
 /* Write a batch of framed IP packets ([u16_le length][bytes]...) to the core.
  * Packets are validated and enqueued in order. *written receives the number
  * of packets accepted before returning. Returns META_OK when every packet in

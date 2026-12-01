@@ -49,6 +49,19 @@ const GUARD_EVERY: Duration = Duration::from_millis(75);
 /// housekeeping (fragment and UDP expiry, refusal cleanup, summaries).
 const IDLE_WAKE: Duration = Duration::from_secs(1);
 
+// Shared with the host diagnostic ABI in clyntis.h.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum Phase {
+    Stopped = 0,
+    Waiting = 1,
+    Ingress = 2,
+    Maintenance = 3,
+    Smoltcp = 4,
+    Sessions = 5,
+    Replies = 6,
+}
+
 /// Per-flow limits. Hosted packet tunnels (the iOS Network Extension) are
 /// killed above ~50 MiB, and an app opening many QUIC/DNS destinations at once
 /// used to exhaust that with 128 KiB of UDP buffers per destination; there the
@@ -1369,13 +1382,20 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
     let hosted = budget.max_tcp == Budget::HOSTED.max_tcp;
     let incoming_cap = if hosted { 64 } else { 256 };
     let mut retired: Vec<SocketHandle> = Vec::new();
+    let phase = |phase: Phase| core.packet_phase.store(phase as u32, Ordering::Relaxed);
+    phase(Phase::Waiting);
+    let mut turns = 0u64;
     loop {
+        turns = turns.wrapping_add(1);
+        core.packet_turns.store(turns, Ordering::Relaxed);
+        phase(Phase::Waiting);
         let mut tcp_active = !device.incoming.is_empty();
         tokio::select! {
             biased;
             _ = core.stop.cancelled() => break,
             result = &mut writer => { result??; break; },
             result = io.recv(&mut packet), if device.incoming.len() < incoming_cap => {
+                phase(Phase::Ingress);
                 let n = result?;
                 ensure!(n <= packet.len(), "PacketIo returned invalid length");
                 if n == 0 { continue; }
@@ -1493,6 +1513,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
             },
             _ = &mut sleep => { tcp_active = true; },
         }
+        phase(Phase::Maintenance);
         if last_expiry.elapsed() >= Duration::from_secs(1) {
             last_expiry = Instant::now();
             fragments.expire(last_expiry.into());
@@ -1592,8 +1613,10 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
             }
         }
         if tcp_active {
+            phase(Phase::Smoltcp);
             poll(&mut iface, now(), &mut device, &mut sockets);
         }
+        phase(Phase::Sessions);
         while let Some(result) = finished.take().or_else(|| tasks.try_join_next()) {
             match result {
                 Ok((flow, generation, result)) => {
@@ -1721,6 +1744,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 sockets.remove(handle);
             }
         }
+        phase(Phase::Replies);
         'replies: for _ in 0..256 {
             let Some(next) = reply.take().or_else(|| incoming_replies.try_recv().ok()) else {
                 break;
@@ -1738,6 +1762,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
             }
         }
         if tcp_active {
+            phase(Phase::Smoltcp);
             poll(&mut iface, now(), &mut device, &mut sockets);
         }
         let mut delay = iface

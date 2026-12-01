@@ -47,7 +47,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, RwLock, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -85,6 +85,8 @@ pub struct Core {
     traffic: Mutex<traffic::Ledger>,
     pub upload: AtomicU64,
     pub download: AtomicU64,
+    packet_phase: AtomicU32,
+    packet_turns: AtomicU64,
     slots: Arc<tokio::sync::Semaphore>,
     lifecycle: Mutex<bool>,
     pub events: tokio::sync::broadcast::Sender<String>,
@@ -632,6 +634,8 @@ impl Core {
             traffic,
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
+            packet_phase: AtomicU32::new(packet::Phase::Stopped as u32),
+            packet_turns: AtomicU64::new(0),
             slots: Arc::new(tokio::sync::Semaphore::new(inbound::CONNECTION_SLOTS)),
             lifecycle: Mutex::new(false),
             events,
@@ -779,6 +783,9 @@ impl Core {
                 struct StopOnExit(Arc<Core>);
                 impl Drop for StopOnExit {
                     fn drop(&mut self) {
+                        self.0
+                            .packet_phase
+                            .store(packet::Phase::Stopped as u32, Ordering::Relaxed);
                         self.0.stop.cancel();
                     }
                 }
@@ -1151,11 +1158,33 @@ impl Core {
         );
         let loaded_shares_dns = self.resolver.is_configured() && next.shares_dns(&previous);
         drop(previous);
+        let raw_rules = self.policy.read().unwrap().raw_rules.clone();
+        let (next_with_geo, rules) = if mode != resources::LoadMode::Cached {
+            let next = next.clone();
+            let config = config.clone();
+            let raw_rules = raw_rules.clone();
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let next_with_geo = next.with_cached_geo(&config, &raw_rules);
+                let rules = next_with_geo.rules(&raw_rules)?;
+                Ok((next_with_geo, rules))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("resource rule build task failed: {e}"))??
+        } else {
+            let next_with_geo = next.with_cached_geo(&config, &raw_rules);
+            let rules = next_with_geo.rules(&raw_rules)?;
+            (next_with_geo, rules)
+        };
         let mut resources = self.resources.write().unwrap();
         let mut policy = self.policy.write().unwrap();
-        let next_with_geo = next.with_cached_geo(&config, &policy.raw_rules);
+        let (next_with_geo, rules) = if Arc::ptr_eq(&policy.raw_rules, &raw_rules) {
+            (next_with_geo, rules)
+        } else {
+            let next_with_geo = next.with_cached_geo(&config, &policy.raw_rules);
+            let rules = next_with_geo.rules(&policy.raw_rules)?;
+            (next_with_geo, rules)
+        };
         let clear_dns = !loaded_shares_dns || !Arc::ptr_eq(&next, &next_with_geo);
-        let rules = next_with_geo.rules(&policy.raw_rules)?;
         let network = self.network.read().unwrap().1;
         self.resolver.configure_with(
             &config.hosts,
@@ -2342,6 +2371,14 @@ impl Core {
     }
     pub fn connection_count(&self) -> usize {
         self.traffic.lock().unwrap().active_count()
+    }
+    /// Last entered phase of the userspace TUN loop, for host diagnostics.
+    pub fn packet_phase(&self) -> u32 {
+        self.packet_phase.load(Ordering::Relaxed)
+    }
+    /// Number of iterations entered by the userspace TUN loop, for host diagnostics.
+    pub fn packet_turns(&self) -> u64 {
+        self.packet_turns.load(Ordering::Relaxed)
     }
     pub fn traffic_details(&self, host: Option<&str>) -> TrafficDetails {
         self.traffic.lock().unwrap().details(host)

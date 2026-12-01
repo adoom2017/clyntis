@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
+use clyntis_config::network::NetworkInfo;
 use clyntis_core::{Core, Running};
 use clyntis_platform::{PacketIo, PlatformHooks};
 use std::{
@@ -12,7 +13,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify as TokioNotify, mpsc};
 
 type Protect = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 type Notify = unsafe extern "C" fn(*mut c_void);
@@ -25,11 +26,22 @@ pub struct MetaHooksV1 {
     pub protect_socket: Option<Protect>,
     pub packet_ready: Option<Notify>,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct HostHooks {
     context: usize,
     protect: Option<Protect>,
     notify: Option<Notify>,
+    pub(crate) gate: Arc<std::sync::RwLock<bool>>,
+}
+impl Default for HostHooks {
+    fn default() -> Self {
+        Self {
+            context: 0,
+            protect: None,
+            notify: None,
+            gate: Arc::new(std::sync::RwLock::new(true)),
+        }
+    }
 }
 impl HostHooks {
     pub(crate) fn new(hooks: MetaHooksV1) -> Result<Self> {
@@ -41,6 +53,7 @@ impl HostHooks {
             context: hooks.context as usize,
             protect: hooks.protect_socket,
             notify: hooks.packet_ready,
+            gate: Arc::new(std::sync::RwLock::new(true)),
         })
     }
 }
@@ -68,6 +81,10 @@ impl PlatformHooks for HostHooks {
         let Some(callback) = self.protect else {
             return Ok(());
         };
+        let active = self.gate.read().unwrap();
+        if !*active {
+            anyhow::bail!("core shutting down");
+        }
         #[cfg(windows)]
         let raw = {
             use std::os::windows::io::AsRawSocket;
@@ -142,10 +159,20 @@ struct HostPackets {
 struct PacketProgress {
     started: Instant,
     last_input_ms: AtomicU64,
+    last_output_ms: AtomicU64,
 }
 impl PacketProgress {
     fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX - 1)
+    }
+
+    fn age_ms(&self, timestamp: &AtomicU64) -> u64 {
+        let timestamp = timestamp.load(Ordering::Relaxed);
+        if timestamp == u64::MAX {
+            timestamp
+        } else {
+            self.elapsed_ms().saturating_sub(timestamp)
+        }
     }
 }
 
@@ -200,14 +227,20 @@ impl PacketIo for HostPackets {
             self.outbound_pool.recycle(err.0);
             anyhow::bail!("packet channel closed");
         }
+        self.progress
+            .last_output_ms
+            .store(self.progress.elapsed_ms(), Ordering::Relaxed);
         if !self.wake.queued() {
             return Ok(());
         }
         if let Some(notify) = self.hooks.notify {
-            let _scope = Scope::enter();
-            // The nonblocking packet reader may be called from this notification.
-            unsafe {
-                notify(self.hooks.context as *mut c_void);
+            let active = self.hooks.gate.read().unwrap();
+            if *active {
+                let _scope = Scope::enter();
+                // The nonblocking packet reader may be called from this notification.
+                unsafe {
+                    notify(self.hooks.context as *mut c_void);
+                }
             }
         }
         Ok(())
@@ -270,11 +303,67 @@ enum Command {
         std::sync::mpsc::SyncSender<Result<(), String>>,
     ),
 }
+#[derive(Default)]
+struct NetworkUpdate {
+    info: Option<NetworkInfo>,
+    reconnect: bool,
+}
+
+struct NetworkUpdates {
+    pending: Mutex<NetworkUpdate>,
+    ready: TokioNotify,
+    applying_since_ms: AtomicU64,
+}
+
+impl NetworkUpdates {
+    fn has_pending(&self) -> bool {
+        let pending = self.pending.lock().unwrap();
+        pending.info.is_some() || pending.reconnect
+    }
+
+    fn submit(&self, info: Option<NetworkInfo>, reconnect: bool) {
+        let mut pending = self.pending.lock().unwrap();
+        if info.is_some() {
+            pending.info = info;
+        }
+        pending.reconnect |= reconnect;
+        drop(pending);
+        self.ready.notify_one();
+    }
+
+    async fn apply(&self, core: &Core, progress: &PacketProgress) {
+        // Take the pending update before touching the core. A slow application
+        // must never hold up the host submitting the next path.
+        let NetworkUpdate { info, reconnect } = std::mem::take(&mut *self.pending.lock().unwrap());
+        if info.is_none() && !reconnect {
+            return;
+        }
+        let started = progress.elapsed_ms();
+        self.applying_since_ms.store(started, Ordering::Relaxed);
+        tracing::info!(reconnect, "applying host network update");
+        if let Some(info) = info
+            && let Err(error) = core.set_network(info)
+        {
+            tracing::warn!(%error, "could not apply host network policy");
+        }
+        if reconnect {
+            core.network_changed().await;
+        }
+        self.applying_since_ms.store(u64::MAX, Ordering::Relaxed);
+        tracing::info!(
+            elapsed_ms = progress.elapsed_ms().saturating_sub(started),
+            "host network update finished"
+        );
+    }
+}
+
 pub(crate) struct Handle {
     pub(crate) core: Arc<Core>,
     commands: mpsc::Sender<Command>,
-    network: tokio::sync::watch::Sender<u64>,
+    network: Arc<NetworkUpdates>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    done_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    hooks_gate: Arc<std::sync::RwLock<bool>>,
     pub(crate) packet_input: Option<mpsc::Sender<Vec<u8>>>,
     pub(crate) inbound_pool: Arc<PacketPool>,
     pub(crate) packet_output: Mutex<PacketsOut>,
@@ -312,7 +401,12 @@ impl Handle {
         // Network changes bypass the bounded command queue: a full queue or a
         // slow reply made the host treat a change as fatal. Changes made
         // while one is handled collapse into the next.
-        let (network, mut network_changes) = tokio::sync::watch::channel(0u64);
+        let network = Arc::new(NetworkUpdates {
+            pending: Mutex::default(),
+            ready: TokioNotify::new(),
+            applying_since_ms: AtomicU64::new(u64::MAX),
+        });
+        let network_updates = network.clone();
         let (input_sender, input_receiver) = mpsc::channel(256);
         let (output_sender, output_receiver) = mpsc::channel(256);
         let inbound_pool = PacketPool::new();
@@ -321,11 +415,14 @@ impl Handle {
         let progress = Arc::new(PacketProgress {
             started: Instant::now(),
             last_input_ms: AtomicU64::new(u64::MAX),
+            last_output_ms: AtomicU64::new(u64::MAX),
         });
+        let worker_progress = progress.clone();
         let packet_input = core.config.tun.enable.then_some(input_sender);
         let packet_queue_enabled = Arc::new(AtomicBool::new(core.config.tun.enable));
         #[cfg(target_os = "android")]
         let queue_enabled = packet_queue_enabled.clone();
+        let hooks_gate = hooks.gate.clone();
         let packets = core.config.tun.enable.then(|| {
             Arc::new(HostPackets {
                 input: tokio::sync::Mutex::new(input_receiver),
@@ -337,6 +434,7 @@ impl Handle {
                 progress: progress.clone(),
             }) as Arc<dyn PacketIo>
         });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let owner = core.clone();
         let worker = std::thread::Builder::new()
             .name(format!("meta-host-{id}"))
@@ -345,14 +443,26 @@ impl Handle {
                 #[cfg(target_os = "android")]
                 let mut packets = packets;
                 let mut running: Option<Running> = None;
+                let net_core = owner.clone();
+                let net_updates = network_updates.clone();
+                let net_progress = worker_progress.clone();
+                let network_task = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = net_core.stop.cancelled() => break,
+                            _ = net_updates.ready.notified() => {
+                                while !net_core.stop.is_cancelled() && net_updates.has_pending() {
+                                    net_updates.apply(&net_core, &net_progress).await;
+                                }
+                            }
+                        }
+                    }
+                });
                 loop {
                     tokio::select! {
                         biased;
                         _ = owner.stop.cancelled() => break,
-                        changed = network_changes.changed() => match changed {
-                            Ok(()) => owner.network_changed().await,
-                            Err(_) => break,
-                        },
                         command = receiver.recv() => match command {
                             Some(Command::Start(reply)) => {
                                 let result = match owner.start_with_packets(packets.clone()).await {
@@ -414,16 +524,21 @@ impl Handle {
                         },
                     }
                 }
+                owner.stop.cancel();
+                let _ = network_task.await;
                 if let Some(running) = running { running.shutdown().await; }
             });
                 // Runtime drop joins workers: no callback survives stop/destroy.
                 drop(runtime);
+                let _ = done_tx.send(());
             })?;
         Ok(Self {
             core,
             commands,
             network,
             worker: Mutex::new(Some(worker)),
+            done_rx: Mutex::new(Some(done_rx)),
+            hooks_gate,
             packet_input,
             inbound_pool,
             packet_queue_enabled,
@@ -451,12 +566,13 @@ impl Handle {
         Ok(())
     }
     pub(crate) fn packet_input_age_ms(&self) -> u64 {
-        let last = self.progress.last_input_ms.load(Ordering::Relaxed);
-        if last == u64::MAX {
-            last
-        } else {
-            self.progress.elapsed_ms().saturating_sub(last)
-        }
+        self.progress.age_ms(&self.progress.last_input_ms)
+    }
+    pub(crate) fn packet_output_age_ms(&self) -> u64 {
+        self.progress.age_ms(&self.progress.last_output_ms)
+    }
+    pub(crate) fn network_apply_age_ms(&self) -> u64 {
+        self.progress.age_ms(&self.network.applying_since_ms)
     }
     /// Measures `name` like the desktop's delay test; blocks the caller.
     pub(crate) fn probe(&self, name: &str, timeout_ms: u64) -> Result<u64> {
@@ -498,11 +614,10 @@ impl Handle {
     }
     /// Queues a network change for the worker and returns at once; changes
     /// queued while one is handled are handled together.
-    pub(crate) fn network_changed(&self) -> Result<()> {
+    pub(crate) fn report_network(&self, info: Option<NetworkInfo>, reconnect: bool) -> Result<()> {
         check_lifecycle()?;
         ensure!(!self.core.stop.is_cancelled(), "core is stopped");
-        self.network
-            .send_modify(|count| *count = count.wrapping_add(1));
+        self.network.submit(info, reconnect);
         Ok(())
     }
     #[cfg(target_os = "android")]
@@ -535,21 +650,67 @@ impl Handle {
             }
         }
     }
-    pub(crate) fn shutdown(&self) -> Result<()> {
+    pub(crate) fn shutdown_bounded(&self, timeout: Option<Duration>) -> Result<bool> {
         check_lifecycle()?;
         self.core.stop.cancel();
-        let mut worker = self.worker.lock().unwrap();
-        if let Some(worker) = worker.take() {
-            worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("core worker panicked"))?;
+        let mut done_rx = self.done_rx.lock().unwrap();
+        let Some(rx) = done_rx.as_ref() else {
+            *self.hooks_gate.write().unwrap() = false;
+            return Ok(true);
+        };
+        let wait_result = match timeout {
+            Some(duration) => rx.recv_timeout(duration).map_err(|err| match err {
+                std::sync::mpsc::RecvTimeoutError::Timeout => true,
+                std::sync::mpsc::RecvTimeoutError::Disconnected => false,
+            }),
+            None => rx.recv().map_err(|_| false),
+        };
+        match wait_result {
+            Ok(()) | Err(false) => {
+                *done_rx = None;
+                drop(done_rx);
+                let mut worker = self.worker.lock().unwrap();
+                let join_result = worker.take().map(JoinHandle::join);
+                *self.hooks_gate.write().unwrap() = false;
+                if let Some(Err(_)) = join_result {
+                    anyhow::bail!("core worker panicked");
+                }
+                Ok(true)
+            }
+            Err(true) => {
+                *done_rx = None;
+                drop(done_rx);
+                *self.hooks_gate.write().unwrap() = false;
+                let detached = self.worker.lock().unwrap().take();
+                drop(detached);
+                tracing::warn!(
+                    "core worker did not exit within bounded shutdown timeout; detached"
+                );
+                Ok(false)
+            }
         }
-        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wedge_shutdown_for_test(
+        &self,
+    ) -> (
+        Option<std::sync::mpsc::Receiver<()>>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let old = self.done_rx.lock().unwrap().replace(rx);
+        (old, tx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hooks_gate_for_test(&self) -> Arc<std::sync::RwLock<bool>> {
+        self.hooks_gate.clone()
     }
 }
 impl Drop for Handle {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        let _ = self.shutdown_bounded(Some(Duration::from_millis(100)));
     }
 }
 

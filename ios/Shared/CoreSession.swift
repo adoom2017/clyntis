@@ -1,33 +1,61 @@
 import Foundation
 
-// Every instance is confined to its owner's serial queue; FFI callbacks only enqueue work.
+// Thread-safe wrapper around a core FFI handle; `close` atomically clears `rawHandle`
+// and bounds teardown join time so concurrent IPC callers fail cleanly.
 final class CoreSession {
-    private(set) var handle: UInt64 = 0
+    private let lock = NSLock()
+    private var rawHandle: UInt64 = 0
+
+    var handle: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return rawHandle
+    }
+
+    private func currentHandle() throws -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        guard rawHandle != 0 else { throw ClientError.message(L("VPN 未连接。")) }
+        return rawHandle
+    }
 
     init(configuration: Data, directory: URL, hooks: UnsafePointer<meta_hooks_v1>? = nil) throws {
         guard meta_abi_version_v1() == 1 else { throw ClientError.message(L("内核接口版本不匹配。")) }
         let path = Data(directory.path.utf8)
+        var created: UInt64 = 0
         let result = configuration.withUnsafeBytes { config in
             path.withUnsafeBytes { path in
                 meta_create_packet_tunnel_v1(
                     config.bindMemory(to: UInt8.self).baseAddress, config.count,
-                    path.bindMemory(to: UInt8.self).baseAddress, path.count, hooks, &handle)
+                    path.bindMemory(to: UInt8.self).baseAddress, path.count, hooks, &created)
             }
         }
         try Self.check(result)
+        lock.lock()
+        rawHandle = created
+        lock.unlock()
     }
 
-    deinit { close() }
-    func start() throws { try Self.check(meta_start_v1(handle)) }
-    func networkChanged() throws { try Self.check(meta_network_changed_v1(handle)) }
-    /// What is known of the device network, as the JSON `meta_set_network_v1` takes.
-    func setNetwork(_ json: Data) throws {
-        try Self.check(json.withUnsafeBytes { meta_set_network_v1(handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count) })
+    deinit { _ = close() }
+    func start() throws { try Self.check(meta_start_v1(try currentHandle())) }
+    func networkChanged() throws { try Self.check(meta_network_changed_v1(try currentHandle())) }
+    /// Queues the network policy update and any egress reconnect together.
+    func reportNetwork(_ json: Data, reconnect: Bool) throws {
+        let handle = try currentHandle()
+        try Self.check(json.withUnsafeBytes {
+            meta_report_network_v1(handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, reconnect ? 1 : 0)
+        })
     }
-    func close() {
-        guard handle != 0 else { return }
-        _ = meta_destroy_v1(handle) // Stops workers and joins callbacks before invalidating context.
-        handle = 0
+
+    @discardableResult
+    func close(timeoutMs: UInt64 = 3_000) -> Bool {
+        lock.lock()
+        let taken = rawHandle
+        rawHandle = 0
+        lock.unlock()
+        guard taken != 0 else { return true }
+        // Bounded teardown stops workers and fences callbacks before invalidating context.
+        return meta_destroy_bounded_v1(taken, timeoutMs) == META_OK
     }
 
     /// Downloads missing/expired routing resources into `directory`. Blocking; run
@@ -351,25 +379,29 @@ final class CoreSession {
     /// Top-level `ipv6` of the running configuration; the tunnel routes IPv6
     /// only when it is enabled.
     func enablesIPv6() throws -> Bool {
+        let handle = try currentHandle()
         var enabled: UInt32 = 0
         try Self.check(meta_config_ipv6_v1(handle, &enabled))
         return enabled != 0
     }
 
     func snapshot() throws -> Data {
-        try Self.read { meta_snapshot_v1(handle, $0, $1, $2) }
+        let handle = try currentHandle()
+        return try Self.read { meta_snapshot_v1(handle, $0, $1, $2) }
     }
 
     /// Whether the core stopped, its connection count and traffic: the cheap
     /// periodic check (the snapshot also serializes the configuration).
     func status() throws -> Data {
-        try Self.read(initialCapacity: 512) { meta_status_v1(handle, $0, $1, $2) }
+        let handle = try currentHandle()
+        return try Self.read(initialCapacity: 512) { meta_status_v1(handle, $0, $1, $2) }
     }
 
     /// Traffic breakdown by destination host and connection, optionally filtered
     /// to `host` in the core before truncation. Uses its own read limit so large
     /// breakdowns never affect periodic `snapshot()` refreshes.
     func trafficDetails(host: String? = nil) throws -> Data {
+        let handle = try currentHandle()
         let bytes = Data((host ?? "").utf8)
         return try bytes.withUnsafeBytes { raw in
             try Self.read(limit: 2 * 1024 * 1024) {
@@ -381,6 +413,7 @@ final class CoreSession {
     /// Delay through `name` in milliseconds; blocks, so never call it on the
     /// packet queue. The outcome also lands in the snapshot's `proxies`.
     func probe(_ name: String, timeoutMs: UInt32 = 8000) throws -> UInt32 {
+        let handle = try currentHandle()
         let bytes = Data(name.utf8)
         var delay: UInt32 = 0
         let result = bytes.withUnsafeBytes {
@@ -394,6 +427,7 @@ final class CoreSession {
     /// would use, as the core's JSON. May resolve the name: never call it on
     /// the packet queue.
     func testRoute(_ target: String, network: String) throws -> Data {
+        let handle = try currentHandle()
         let request = try JSONSerialization.data(withJSONObject: ["target": target, "network": network])
         return try request.withUnsafeBytes { request in
             try Self.read {
@@ -405,11 +439,13 @@ final class CoreSession {
     /// DNS leak detection as the core's JSON (`audit`, and `test` when
     /// `online`). Online blocks for up to ~30 s: never on the packet queue.
     func dnsLeak(online: Bool) throws -> Data {
-        try Self.read { meta_dns_leak_v1(handle, online ? 1 : 0, $0, $1, $2) }
+        let handle = try currentHandle()
+        return try Self.read { meta_dns_leak_v1(handle, online ? 1 : 0, $0, $1, $2) }
     }
 
     /// Closes connection `id`, or every connection when `id` is nil.
     func closeConnection(_ id: String?) throws {
+        let handle = try currentHandle()
         guard let id else {
             try Self.check(meta_close_connections_v1(handle))
             return
@@ -422,25 +458,29 @@ final class CoreSession {
 
     /// The request log after id `after`, as the core's JSON `{requests, next}`.
     func requests(after: UInt64, limit: UInt32 = 300) throws -> Data {
-        try Self.read(limit: 4 * 1024 * 1024) { meta_requests_v1(handle, after, limit, $0, $1, $2) }
+        let handle = try currentHandle()
+        return try Self.read(limit: 4 * 1024 * 1024) { meta_requests_v1(handle, after, limit, $0, $1, $2) }
     }
 
     /// One request log entry with its headers and bodies, as JSON.
     func requestDetail(_ id: UInt64) throws -> Data {
-        try Self.read(limit: 4 * 1024 * 1024) { meta_request_detail_v1(handle, id, $0, $1, $2) }
+        let handle = try currentHandle()
+        return try Self.read(limit: 4 * 1024 * 1024) { meta_request_detail_v1(handle, id, $0, $1, $2) }
     }
 
     /// The request log as a file: HAR (HTTP requests with headers and
     /// bodies) or, with `csv`, every entry as CSV.
     func exportRequests(csv: Bool) throws -> Data {
-        try Self.read(limit: 16 * 1024 * 1024) { meta_requests_export_v1(handle, csv ? 1 : 0, $0, $1, $2) }
+        let handle = try currentHandle()
+        return try Self.read(limit: 16 * 1024 * 1024) { meta_requests_export_v1(handle, csv ? 1 : 0, $0, $1, $2) }
     }
 
-    func clearRequests() throws { try Self.check(meta_clear_requests_v1(handle)) }
-    func clearMitmBypass() throws { try Self.check(meta_clear_mitm_bypass_v1(handle)) }
+    func clearRequests() throws { try Self.check(meta_clear_requests_v1(try currentHandle())) }
+    func clearMitmBypass() throws { try Self.check(meta_clear_mitm_bypass_v1(try currentHandle())) }
 
     /// Applies decryption settings (with the CA) without restarting.
     func updateMitm(_ settings: MitmSettings) throws {
+        let handle = try currentHandle()
         let data = try settings.coreUpdate()
         try Self.check(data.withUnsafeBytes {
             meta_update_v1(handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
@@ -468,6 +508,7 @@ final class CoreSession {
 
     /// Replaces the ad blocking allowlist without restarting.
     func updateAdblockAllow(_ allow: [String]) throws {
+        let handle = try currentHandle()
         let data = try JSONSerialization.data(withJSONObject: ["adblock-allow": allow])
         try Self.check(data.withUnsafeBytes {
             meta_update_v1(handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
@@ -476,6 +517,7 @@ final class CoreSession {
 
     func updateMode(_ mode: String) throws {
         guard ["rule", "global", "direct"].contains(mode) else { throw ClientError.message(L("无效的代理模式。")) }
+        let handle = try currentHandle()
         let data = try JSONSerialization.data(withJSONObject: ["mode": mode])
         let result = data.withUnsafeBytes {
             meta_update_v1(handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
@@ -484,6 +526,7 @@ final class CoreSession {
     }
 
     func select(group: String, node: String) throws {
+        let handle = try currentHandle()
         let group = Data(group.utf8), node = Data(node.utf8)
         let result = group.withUnsafeBytes { group in
             node.withUnsafeBytes { node in

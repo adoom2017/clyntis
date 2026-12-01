@@ -828,16 +828,25 @@ pub extern "C" fn meta_start_v1(id: u64) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn meta_stop_v1(id: u64) -> i32 {
     boundary(|| {
-        handle(id)?.shutdown()?;
+        handle(id)?.shutdown_bounded(None)?;
         Ok(OK)
     })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn meta_destroy_v1(id: u64) -> i32 {
     boundary(|| {
-        handle(id)?.shutdown()?;
+        handle(id)?.shutdown_bounded(None)?;
         handles().lock().unwrap().remove(&id);
         Ok(OK)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn meta_destroy_bounded_v1(id: u64, timeout_ms: u64) -> i32 {
+    boundary(|| {
+        let joined =
+            handle(id)?.shutdown_bounded(Some(std::time::Duration::from_millis(timeout_ms)))?;
+        handles().lock().unwrap().remove(&id);
+        Ok(if joined { OK } else { WOULD_BLOCK })
     })
 }
 #[unsafe(no_mangle)]
@@ -853,7 +862,7 @@ pub extern "C" fn meta_close_connections_v1(id: u64) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn meta_network_changed_v1(id: u64) -> i32 {
     boundary(|| {
-        handle(id)?.network_changed()?;
+        handle(id)?.report_network(None, true)?;
         Ok(OK)
     })
 }
@@ -871,6 +880,26 @@ pub unsafe extern "C" fn meta_set_network_v1(id: u64, data: *const u8, len: usiz
         let info: clyntis_config::network::NetworkInfo =
             serde_json::from_slice(unsafe { input(data, len)? })?;
         handle(id)?.core.set_network(info)?;
+        Ok(OK)
+    })
+}
+/// Submits the latest network facts without waiting for the policy to apply.
+/// If reconnect is nonzero, the worker also rebuilds the egress after applying
+/// the policy. A newer pending report replaces the network facts but keeps any
+/// pending reconnect.
+///
+/// # Safety
+/// Data must be readable for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn meta_report_network_v1(
+    id: u64,
+    data: *const u8,
+    len: usize,
+    reconnect: u32,
+) -> i32 {
+    boundary(|| {
+        let info = serde_json::from_slice(unsafe { input(data, len)? })?;
+        handle(id)?.report_network(Some(info), reconnect != 0)?;
         Ok(OK)
     })
 }
@@ -1447,6 +1476,47 @@ pub unsafe extern "C" fn meta_packet_queues_v1(id: u64, stats: *mut MetaPacketQu
         };
         // SAFETY: the caller supplies writable storage of the declared type.
         unsafe { stats.write(value) };
+        Ok(OK)
+    })
+}
+
+#[repr(C)]
+pub struct MetaTunnelProgressV1 {
+    last_input_age_ms: u64,
+    last_output_age_ms: u64,
+    network_apply_age_ms: u64,
+    packet_turns: u64,
+    packet_phase: u32,
+    reserved: u32,
+}
+
+/// Samples progress without waiting on the packet queues or network policy.
+///
+/// # Safety
+/// `progress` must be writable and aligned for one `MetaTunnelProgressV1`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn meta_tunnel_progress_v1(
+    id: u64,
+    progress: *mut MetaTunnelProgressV1,
+) -> i32 {
+    packet_boundary(|| {
+        ensure!(!progress.is_null(), "tunnel progress output is required");
+        let handle = match handles().try_lock() {
+            Ok(registry) => registry.get(&id).cloned(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(WOULD_BLOCK),
+            Err(error) => anyhow::bail!("core handle registry unavailable: {error}"),
+        }
+        .context("invalid or destroyed core handle")?;
+        let value = MetaTunnelProgressV1 {
+            last_input_age_ms: handle.packet_input_age_ms(),
+            last_output_age_ms: handle.packet_output_age_ms(),
+            network_apply_age_ms: handle.network_apply_age_ms(),
+            packet_turns: handle.core.packet_turns(),
+            packet_phase: handle.core.packet_phase(),
+            reserved: 0,
+        };
+        // SAFETY: the caller supplies writable storage of the declared type.
+        unsafe { progress.write(value) };
         Ok(OK)
     })
 }
