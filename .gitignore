@@ -67,3 +67,5 @@ config-decrypt.yaml
 /ios/*.xcodeproj/xcuserdata/
 /ios/*.xcodeproj/project.xcworkspace/xcuserdata/
 /ios/Signing.xcconfig
+
+.agent/
