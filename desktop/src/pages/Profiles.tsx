@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
@@ -396,23 +396,62 @@ function TailscaleFields({
   onChange,
   dialerTargets,
   autoFocusAuthKey,
+  leadingField,
 }: {
   form: TailscaleFormState;
   onChange: (next: TailscaleFormState) => void;
   dialerTargets?: string[];
   autoFocusAuthKey?: boolean;
+  leadingField?: ReactNode;
 }) {
+  const baseId = useId();
+  const nameField = (
+    <label className="field">
+      {t("节点名称（可选）")}
+      <input
+        value={form.name}
+        maxLength={100}
+        onChange={(e) => onChange({ ...form, name: e.target.value })}
+        placeholder="Tailscale"
+      />
+    </label>
+  );
+  const dialerField =
+    (dialerTargets?.length ?? 0) > 0 ? (
+      <label className="field">
+        {t("前置代理（可选）")}
+        <select
+          value={form.dialerProxy}
+          onChange={(e) => onChange({ ...form, dialerProxy: e.target.value })}
+        >
+          <option value="">{t("直连（不使用代理）")}</option>
+          {dialerTargets!.map((target) => (
+            <option key={target} value={target}>
+              {target}
+            </option>
+          ))}
+        </select>
+      </label>
+    ) : null;
+
   return (
     <>
-      <label className="field">
-        {t("节点名称（可选）")}
-        <input
-          value={form.name}
-          maxLength={100}
-          onChange={(e) => onChange({ ...form, name: e.target.value })}
-          placeholder="Tailscale"
-        />
-      </label>
+      {leadingField ? (
+        <>
+          <div className="field-grid">
+            {leadingField}
+            {nameField}
+          </div>
+          {dialerField}
+        </>
+      ) : dialerField ? (
+        <div className="field-grid">
+          {nameField}
+          {dialerField}
+        </div>
+      ) : (
+        nameField
+      )}
       <label className="field">
         Auth Key
         <input
@@ -425,22 +464,6 @@ function TailscaleFields({
           autoComplete="off"
         />
       </label>
-      {(dialerTargets?.length ?? 0) > 0 && (
-        <label className="field">
-          {t("前置代理（可选）")}
-          <select
-            value={form.dialerProxy}
-            onChange={(e) => onChange({ ...form, dialerProxy: e.target.value })}
-          >
-            <option value="">{t("直连（不使用代理）")}</option>
-            {dialerTargets!.map((target) => (
-              <option key={target} value={target}>
-                {target}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
       <label className="field">
         {t("出口节点（可选）")}
         <input
@@ -468,24 +491,40 @@ function TailscaleFields({
           spellCheck={false}
         />
       </label>
-      <div className="field" style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
-        <label className="rule-check">
+      <div className="check-grid">
+        <label className={`check-card ${form.acceptRoutes ? "checked" : ""}`}>
           <input
             type="checkbox"
             checked={form.acceptRoutes}
+            aria-labelledby={`${baseId}-routes`}
+            aria-describedby={`${baseId}-routes-desc`}
             onChange={(e) =>
               onChange({ ...form, acceptRoutes: e.target.checked })
             }
           />
-          {t("接收子网路由")}
+          <span>
+            <strong id={`${baseId}-routes`}>{t("接收子网路由")}</strong>
+            <small id={`${baseId}-routes-desc`}>
+              {t("访问通告的内网网段")}
+            </small>
+          </span>
         </label>
-        <label className="rule-check">
+        <label className={`check-card ${form.ephemeral ? "checked" : ""}`}>
           <input
             type="checkbox"
             checked={form.ephemeral}
-            onChange={(e) => onChange({ ...form, ephemeral: e.target.checked })}
+            aria-labelledby={`${baseId}-ephemeral`}
+            aria-describedby={`${baseId}-ephemeral-desc`}
+            onChange={(e) =>
+              onChange({ ...form, ephemeral: e.target.checked })
+            }
           />
-          {t("临时节点")}
+          <span>
+            <strong id={`${baseId}-ephemeral`}>{t("临时节点")}</strong>
+            <small id={`${baseId}-ephemeral-desc`}>
+              {t("离线后自动移除设备")}
+            </small>
+          </span>
         </label>
       </div>
     </>
@@ -526,6 +565,21 @@ export function NodeLinksModal({
     (tab === "links"
       ? !links.trim() || (encryptedDetected && !password)
       : !tsForm.authKey.trim());
+  const profileNameField = (
+    <label className="field">
+      {t("配置名称（可选）")}
+      <input
+        value={name}
+        maxLength={100}
+        onChange={(e) => setName(e.target.value)}
+        placeholder={
+          tab === "links"
+            ? t("留空则使用首个节点名称")
+            : t("留空则使用节点名称")
+        }
+      />
+    </label>
+  );
   return (
     <Modal title={t("添加节点")} onClose={onClose}>
       <form
@@ -570,21 +624,9 @@ export function NodeLinksModal({
             </button>
           </div>
         </div>
-        <label className="field">
-          {t("配置名称（可选）")}
-          <input
-            value={name}
-            maxLength={100}
-            onChange={(e) => setName(e.target.value)}
-            placeholder={
-              tab === "links"
-                ? t("留空则使用首个节点名称")
-                : t("留空则使用节点名称")
-            }
-          />
-        </label>
         {tab === "links" ? (
           <>
+            {profileNameField}
             <label className="field">
               {t("节点链接")}
               <textarea
@@ -618,7 +660,11 @@ export function NodeLinksModal({
             )}
           </>
         ) : (
-          <TailscaleFields form={tsForm} onChange={setTsForm} />
+          <TailscaleFields
+            form={tsForm}
+            onChange={setTsForm}
+            leadingField={profileNameField}
+          />
         )}
         {showAutoRouting ? (
           <div className="field">
@@ -646,7 +692,7 @@ export function NodeLinksModal({
             </p>
           </div>
         ) : (
-          <p className="small muted">
+          <p className="small muted modal-hint">
             {t(
               "未填写出口节点时，仅 100.64.0.0/10 与 *.ts.net 流量走 Tailscale，其余流量直连。",
             )}

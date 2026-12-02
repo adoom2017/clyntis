@@ -681,4 +681,6 @@ export const en: Record<string, string> = {
   "前置代理（可选）": "Dialer proxy (optional)",
   "直连（不使用代理）": "Direct (no proxy)",
   "已添加 Tailscale 节点，待应用": "Added Tailscale node, pending apply",
+  访问通告的内网网段: "Reach advertised LAN subnets",
+  离线后自动移除设备: "Auto-remove device when offline",
 };
