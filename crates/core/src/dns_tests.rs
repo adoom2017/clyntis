@@ -453,7 +453,7 @@ fn fake_ip_capacity_evicts_the_least_recently_queried_without_reusing_addresses(
     // b's address is not handed out while unused ones remain.
     assert!(![a, b, c].contains(&d));
     let names: Vec<_> = resolver.export_fake().into_iter().map(|e| e.0).collect();
-    assert_eq!(names, ["c.test", "a.test", "d.test"]);
+    assert_eq!(names, ["c.test", "d.test", "a.test"]);
     // The pool (offsets 2..=6) wraps around past live mappings, many times.
     for i in 0..50 {
         let ip = resolver.fake_address(&format!("n{i}.test"), false).unwrap();
@@ -703,4 +703,304 @@ async fn fake_ip_returns_nodata_for_https_and_svcb_without_upstream() {
     let reply = query_type(&redir_resolver, "pbs.twimg.com.", RecordType::HTTPS).await;
     assert_eq!(reply.response_code(), ResponseCode::NoError);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn fake_ip_original_refreshes_lru_and_prevents_eviction() {
+    let resolver = Resolver::new(
+        Dns::default(),
+        std::sync::Arc::new(clyntis_platform::DefaultHooks),
+    );
+    resolver.set_fake_capacity(3);
+    let ip_a = resolver.fake_address("a.test", false).unwrap();
+    let ip_b = resolver.fake_address("b.test", false).unwrap();
+    let ip_c = resolver.fake_address("c.test", false).unwrap();
+
+    let gen_before = resolver.fake_generation();
+    assert_eq!(resolver.original(ip_a).as_deref(), Some("a.test"));
+    assert_eq!(resolver.fake_generation(), gen_before);
+
+    let ip_d = resolver.fake_address("d.test", false).unwrap();
+    assert_eq!(resolver.original(ip_a).as_deref(), Some("a.test"));
+    assert_eq!(resolver.original(ip_b), None);
+    assert_eq!(resolver.original(ip_c).as_deref(), Some("c.test"));
+    assert_eq!(resolver.original(ip_d).as_deref(), Some("d.test"));
+}
+
+#[tokio::test]
+async fn pooled_doh_and_dot_connections_expire_after_idle_ttl() {
+    let now = Instant::now();
+    let expired_at = now - POOL_IDLE_TTL - Duration::from_secs(1);
+    let fresh_at = now - Duration::from_secs(5);
+
+    // 1. DoT pool discards expired connections on pop and returns fresh ones.
+    let dot_pool: ConnPool<clyntis_protocol::BoxStream> = ConnPool::default();
+    let dot_key = "tls://1.1.1.1:853";
+    let (c1, _s1) = tokio::io::duplex(64);
+    dot_pool.push_at(dot_key, Box::new(c1), expired_at);
+    assert!(dot_pool.pop_at(dot_key, now).is_none());
+    assert_eq!(dot_pool.len_for(dot_key), 0);
+
+    let (c_old, _s_old) = tokio::io::duplex(64);
+    let (c_fresh, _s_fresh) = tokio::io::duplex(64);
+    dot_pool.push_at(dot_key, Box::new(c_old), expired_at);
+    dot_pool.push_at(dot_key, Box::new(c_fresh), fresh_at);
+    assert!(dot_pool.pop_at(dot_key, now).is_some());
+    assert_eq!(dot_pool.len_for(dot_key), 0);
+
+    // 2. DoH pool discards expired connections on pop_or_enter_handshake.
+    let doh_pool: ConnPool<DohConn> = ConnPool::default();
+    let doh_key = "https://1.1.1.1/dns-query";
+    let (doh_client, _doh_server) = tokio::io::duplex(1024);
+    let (sender, conn) = hyper::client::conn::http1::Builder::new()
+        .handshake(hyper_util::rt::TokioIo::new(doh_client))
+        .await
+        .unwrap();
+    let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn));
+    doh_pool.push_at(
+        doh_key,
+        DohConn {
+            sender,
+            _driver: driver,
+        },
+        expired_at,
+    );
+    match doh_pool.pop_or_enter_handshake_at(doh_key, now) {
+        AcquireConn::Lead(guard) => {
+            assert_eq!(doh_pool.len_for(doh_key), 0);
+            guard.finish_ok();
+        }
+        AcquireConn::Conn(_) => panic!("expired DoH connection must not be reused"),
+        AcquireConn::Wait(_) => panic!("unexpected inflight waiter"),
+    }
+
+    // 3. Resolver::clear_idle_pools clears DoH/DoT pools without wiping DNS cache.
+    let resolver = Resolver::new(Dns::default(), Arc::new(clyntis_platform::DefaultHooks));
+    resolver.seed_test_cache_entry();
+    assert_eq!(resolver.cache_entry_count(), 1);
+    let (dot_c, _dot_s) = tokio::io::duplex(64);
+    resolver.dot_pool.push(dot_key, Box::new(dot_c));
+    let (doh_c2, _doh_s2) = tokio::io::duplex(1024);
+    let (sender2, conn2) = hyper::client::conn::http1::Builder::new()
+        .handshake(hyper_util::rt::TokioIo::new(doh_c2))
+        .await
+        .unwrap();
+    resolver.doh_pool.push(
+        doh_key,
+        DohConn {
+            sender: sender2,
+            _driver: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn2)),
+        },
+    );
+    assert_eq!(resolver.dot_pool.len_for(dot_key), 1);
+    assert_eq!(resolver.doh_pool.len_for(doh_key), 1);
+
+    resolver.clear_idle_pools();
+    assert_eq!(resolver.dot_pool.len_for(dot_key), 0);
+    assert_eq!(resolver.doh_pool.len_for(doh_key), 0);
+    assert_eq!(resolver.cache_entry_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hung_pooled_dot_and_doh_connections_timeout_and_retry_fresh() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // --- DoT: 4 hung pooled streams must time out once (POOLED_QUERY_TIMEOUT) and dial fresh ---
+    let dot_pool: ConnPool<clyntis_protocol::BoxStream> = ConnPool::default();
+    let dot_key = "tls://hung.test:853";
+    let mut _hung_dot_servers = Vec::new();
+    for _ in 0..MAX_POOLED_CONNS_PER_KEY {
+        let (client, server) = tokio::io::duplex(4096);
+        _hung_dot_servers.push(server);
+        dot_pool.push(dot_key, Box::new(client));
+    }
+
+    let dot_dials = Arc::new(AtomicUsize::new(0));
+    let mut dot_server_tasks = Vec::new();
+    let start = tokio::time::Instant::now();
+    let q1 = request("hung-dot.test.", 501);
+    let reply = Resolver::query_dot_with(&dot_pool, dot_key, &q1, POOLED_QUERY_TIMEOUT, || {
+        let dials = Arc::clone(&dot_dials);
+        let (client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok(len) = server.read_u16().await else {
+                    break;
+                };
+                let mut req_buf = vec![0; len as usize];
+                if server.read_exact(&mut req_buf).await.is_err() {
+                    break;
+                }
+                let mut msg = Message::from_vec(&req_buf).unwrap();
+                msg.set_message_type(MessageType::Response);
+                let out = msg.to_vec().unwrap();
+                server.write_u16(out.len() as u16).await.unwrap();
+                server.write_all(&out).await.unwrap();
+            }
+        });
+        dot_server_tasks.push(task);
+        async move {
+            dials.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(client) as clyntis_protocol::BoxStream)
+        }
+    })
+    .await
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(reply.id(), 501);
+    assert_eq!(dot_dials.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed >= POOLED_QUERY_TIMEOUT && elapsed < POOLED_QUERY_TIMEOUT * 2,
+        "expected single pooled timeout retry, took {elapsed:?}"
+    );
+
+    // Follow-up DoT query immediately reuses the fresh connection from the pool back (LIFO).
+    let start2 = tokio::time::Instant::now();
+    let q2 = request("fresh-dot.test.", 502);
+    let reply2 =
+        Resolver::query_dot_with(&dot_pool, dot_key, &q2, POOLED_QUERY_TIMEOUT, || async {
+            dot_dials.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("should have reused fresh pooled DoT connection")
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply2.id(), 502);
+    assert_eq!(dot_dials.load(Ordering::SeqCst), 1);
+    assert!(start2.elapsed() < Duration::from_millis(100));
+    drop(dot_pool);
+    for t in dot_server_tasks {
+        t.await.unwrap();
+    }
+
+    // --- DoH: 4 hung pooled connections must time out once (POOLED_QUERY_TIMEOUT) and dial fresh ---
+    let doh_pool: ConnPool<DohConn> = ConnPool::default();
+    let doh_key = "https://hung.test/dns-query";
+    let uri: http::Uri = doh_key.parse().unwrap();
+    let mut _hung_doh_servers = Vec::new();
+    for _ in 0..MAX_POOLED_CONNS_PER_KEY {
+        let (client, server) = tokio::io::duplex(8192);
+        let srv = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let service = hyper::service::service_fn(
+                |_req: hyper::Request<hyper::body::Incoming>| async move {
+                    std::future::pending::<
+                        std::result::Result<
+                            hyper::Response<http_body_util::Full<bytes::Bytes>>,
+                            hyper::Error,
+                        >,
+                    >()
+                    .await
+                },
+            );
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(server), service)
+                .await;
+        }));
+        _hung_doh_servers.push(srv);
+        let (sender, conn) = hyper::client::conn::http1::Builder::new()
+            .handshake(hyper_util::rt::TokioIo::new(client))
+            .await
+            .unwrap();
+        doh_pool.push(
+            doh_key,
+            DohConn {
+                sender,
+                _driver: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn)),
+            },
+        );
+    }
+
+    let doh_dials = Arc::new(AtomicUsize::new(0));
+    let doh_servers = Arc::new(Mutex::new(Vec::new()));
+    let make_fresh_doh = {
+        let dials = Arc::clone(&doh_dials);
+        let servers = Arc::clone(&doh_servers);
+        move || {
+            let dials = Arc::clone(&dials);
+            let servers = Arc::clone(&servers);
+            async move {
+                dials.fetch_add(1, Ordering::SeqCst);
+                let (client, server) = tokio::io::duplex(8192);
+                let srv = tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        |req: hyper::Request<hyper::body::Incoming>| async move {
+                            use http_body_util::BodyExt;
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let mut msg = Message::from_vec(&body).unwrap();
+                            msg.set_message_type(MessageType::Response);
+                            let resp = hyper::Response::builder()
+                                .status(200)
+                                .header(http::header::CONTENT_TYPE, "application/dns-message")
+                                .body(http_body_util::Full::new(bytes::Bytes::from(
+                                    msg.to_vec().unwrap(),
+                                )))
+                                .unwrap();
+                            Ok::<_, hyper::Error>(resp)
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(server), service)
+                        .await;
+                });
+                servers.lock().unwrap().push(srv);
+                let (sender, conn) = hyper::client::conn::http1::Builder::new()
+                    .handshake(hyper_util::rt::TokioIo::new(client))
+                    .await
+                    .unwrap();
+                Ok(DohConn {
+                    sender,
+                    _driver: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn)),
+                })
+            }
+        }
+    };
+
+    let start = tokio::time::Instant::now();
+    let q3 = request("hung-doh.test.", 601);
+    let wire3 = q3.to_vec().unwrap();
+    let reply3 = Resolver::query_doh_with(
+        &doh_pool,
+        doh_key,
+        &uri,
+        &wire3,
+        &q3,
+        POOLED_QUERY_TIMEOUT,
+        make_fresh_doh.clone(),
+    )
+    .await
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(reply3.id(), 601);
+    assert_eq!(doh_dials.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed >= POOLED_QUERY_TIMEOUT && elapsed < POOLED_QUERY_TIMEOUT * 2,
+        "expected single pooled DoH timeout retry, took {elapsed:?}"
+    );
+
+    // Follow-up DoH query immediately reuses the fresh connection (LIFO).
+    let start2 = tokio::time::Instant::now();
+    let q4 = request("fresh-doh.test.", 602);
+    let wire4 = q4.to_vec().unwrap();
+    let reply4 = Resolver::query_doh_with(
+        &doh_pool,
+        doh_key,
+        &uri,
+        &wire4,
+        &q4,
+        POOLED_QUERY_TIMEOUT,
+        || async {
+            doh_dials.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("should have reused fresh pooled DoH connection")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply4.id(), 602);
+    assert_eq!(doh_dials.load(Ordering::SeqCst), 1);
+    assert!(start2.elapsed() < Duration::from_millis(100));
+
+    drop(doh_pool);
+    let servers: Vec<_> = doh_servers.lock().unwrap().drain(..).collect();
+    for srv in servers {
+        srv.await.unwrap();
+    }
 }

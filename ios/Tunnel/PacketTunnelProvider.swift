@@ -82,6 +82,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var routesIPv6: Bool?
     private var healthTimer: DispatchSourceTimer?
     private var logTimer: DispatchSourceTimer?
+    private var sleepStarted: Date?
     private let watchdog = TunnelWatchdog()
     /// Packets dropped as malformed; logged at 1, 10, 100… so a flood cannot
     /// fill the log.
@@ -92,6 +93,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static let packetBatch = 64
     private static let inputStallDelay: TimeInterval = 5
     private static let backpressureCheckInterval: TimeInterval = 30
+    private static let wakeIdlePoolThreshold: TimeInterval = 30
     private static let inetProtocol = NSNumber(value: AF_INET)
     private static let inet6Protocol = NSNumber(value: AF_INET6)
 
@@ -269,6 +271,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         resetStall()
         probing = false
         routesIPv6 = nil
+        sleepStarted = nil
         healthTimer?.cancel()
         healthTimer = nil
         core?.close()
@@ -779,12 +782,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
-        log.info("sleep memory=\(memory())")
-        completionHandler()
+        queue.async {
+            self.sleepStarted = Date()
+            log.info("sleep memory=\(memory())")
+            completionHandler()
+        }
     }
 
     override func wake() {
-        log.info("wake memory=\(memory())")
+        queue.async {
+            let since = self.sleepStarted
+            self.sleepStarted = nil
+            guard let since else {
+                log.info("wake memory=\(memory())")
+                return
+            }
+            let elapsed = Date().timeIntervalSince(since)
+            guard let core = self.core, elapsed >= Self.wakeIdlePoolThreshold else {
+                log.info("wake after \(Int(max(0, elapsed)))s sleep memory=\(memory())")
+                return
+            }
+            self.watchdog.track("wake idle pools") {
+                do {
+                    try core.wake()
+                    log.info("wake: cleared idle pools after \(Int(elapsed))s sleep memory=\(memory())")
+                } catch {
+                    log.warning("wake: idle pool cleanup failed after \(Int(elapsed))s sleep: \(Diagnostics.describe(error)) memory=\(memory())")
+                }
+            }
+        }
     }
 
     /// Logs core panics recorded by a previous run (`panic.log`, written by the

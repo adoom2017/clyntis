@@ -866,6 +866,16 @@ pub extern "C" fn meta_network_changed_v1(id: u64) -> i32 {
         Ok(OK)
     })
 }
+/// Tells the core the host woke from sleep so idle DNS/proxy pools are cleared
+/// in the background without closing active TCP connections. Returns at once;
+/// fails only for an unknown or stopped core.
+#[unsafe(no_mangle)]
+pub extern "C" fn meta_wake_v1(id: u64) -> i32 {
+    boundary(|| {
+        handle(id)?.wake()?;
+        Ok(OK)
+    })
+}
 /// What the host knows of the device network, as UTF-8 JSON: `{"type":
 /// "wifi"|"cellular"|"wired", "ssid": "...", "addresses": ["192.168.2.7"],
 /// "gateways": ["192.168.2.1"]}`, every field optional. The configuration's

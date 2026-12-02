@@ -120,9 +120,9 @@ impl Default for Config {
             tcp_concurrent: false,
             external_ui: String::new(),
             find_process_mode: "strict".into(),
-            // Each probe of an idle connection wakes an iPhone's radio;
-            // overnight a few idle connections cost noticeable battery.
-            keep_alive_interval: if cfg!(target_os = "ios") { 300 } else { 30 },
+            // Keep mobile CGNAT/router mappings (typically 120-180 s) alive for
+            // long-lived background streams without probing as aggressively as desktop.
+            keep_alive_interval: if cfg!(target_os = "ios") { 75 } else { 30 },
             global_client_fingerprint: "chrome".into(),
             hosts: Default::default(),
             networks: Default::default(),

@@ -1,4 +1,6 @@
 //! Raw IP to proxy-session adapter. smoltcp owns TCP/IP protocol state.
+#[path = "direct_udp.rs"]
+mod direct_udp;
 #[path = "packet_ipv6.rs"]
 mod ipv6;
 #[path = "udp_table.rs"]
@@ -28,7 +30,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -40,7 +42,7 @@ use tokio::{
     time::Instant,
 };
 use tokio_util::{sync::PollSender, task::AbortOnDropHandle};
-use udp_table::{Drops, UdpTable};
+use udp_table::{Admit, Drops, UdpTable};
 
 const CHUNK: usize = 8192;
 /// How often the memory guard samples the footprint.
@@ -71,12 +73,16 @@ pub(crate) enum Phase {
 struct Budget {
     max_tcp: usize,
     max_udp: usize,
+    max_udp_per_source: usize,
     max_ports: usize,
     /// smoltcp receive and send buffer, each, per TCP flow.
     tcp_buffer: usize,
     /// smoltcp receive and send payload storage, each, per UDP destination.
     udp_buffer: usize,
     udp_idle: Duration,
+    udp_quic_idle: Duration,
+    udp_unreplied_idle: Duration,
+    direct_max_dests: usize,
     /// Chunks of up to CHUNK bytes queued per direction for each TCP flow.
     tcp_queue: usize,
     /// Datagrams queued for each UDP flow's session. A flow's opening burst
@@ -97,10 +103,14 @@ impl Budget {
     const DESKTOP: Self = Self {
         max_tcp: 2048,
         max_udp: 512,
+        max_udp_per_source: 128,
         max_ports: 256,
         tcp_buffer: 32 * 1024,
         udp_buffer: 65535,
         udp_idle: Duration::from_secs(120),
+        udp_quic_idle: Duration::from_secs(120),
+        udp_unreplied_idle: Duration::from_secs(20),
+        direct_max_dests: 256,
         tcp_queue: 4,
         udp_queue: 128,
         trace_above: 0,
@@ -111,10 +121,14 @@ impl Budget {
     const HOSTED: Self = Self {
         max_tcp: 256,
         max_udp: 256,
+        max_udp_per_source: 64,
         max_ports: 128,
         tcp_buffer: 16 * 1024,
         udp_buffer: 16 * 1024,
         udp_idle: Duration::from_secs(60),
+        udp_quic_idle: Duration::from_secs(30),
+        udp_unreplied_idle: Duration::from_secs(15),
+        direct_max_dests: 128,
         tcp_queue: 2,
         udp_queue: 32,
         trace_above: 32 * MIB,
@@ -125,6 +139,15 @@ impl Budget {
     /// so a hijacked DNS flow needs no long idle period.
     fn dns_idle(self) -> Duration {
         self.udp_idle.min(Duration::from_secs(15))
+    }
+    /// Idle lifetime for a replied UDP flow/destination: hosted tunnels expire
+    /// QUIC (UDP/443) zombies sooner than long-lived non-443 UDP sessions.
+    fn udp_replied_idle(self, target_port: u16) -> Duration {
+        if target_port == 443 {
+            self.udp_quic_idle
+        } else {
+            self.udp_idle
+        }
     }
     fn for_config(config: &clyntis_config::Config) -> Self {
         #[cfg(test)]
@@ -252,10 +275,17 @@ impl Guard {
     fn due(&self) -> bool {
         self.next_due().is_some_and(|at| Instant::now() >= at)
     }
-    fn refuses_new_flow(&self) -> bool {
+    /// TCP may use the bounded `reconnect_slots` budget while shedding so
+    /// background streams can reconnect without being starved by UDP bursts.
+    fn refuses_new_tcp(&self) -> bool {
         self.shedding && self.reconnect_slots == 0
     }
-    fn admitted_flow(&mut self) {
+    /// Non-DNS UDP is always refused while memory shedding is active and never
+    /// consumes TCP's `reconnect_slots`.
+    fn refuses_new_udp(&self) -> bool {
+        self.shedding
+    }
+    fn admitted_tcp(&mut self) {
         if self.shedding {
             self.reconnect_slots = self.reconnect_slots.saturating_sub(1);
         }
@@ -430,7 +460,7 @@ struct TcpFlow {
     pending: Option<(Vec<u8>, usize)>,
     eof: bool,
     created: Instant,
-    time_wait_since: Option<Instant>,
+    closing_since: Option<Instant>,
     task: tokio::task::AbortHandle,
 }
 struct Reply {
@@ -438,6 +468,25 @@ struct Reply {
     /// The session that produced it (see `UdpTable::superseded`).
     generation: u64,
     payload: Vec<u8>,
+    /// Set when produced by a multiplexed per-source direct UDP port.
+    direct_key: Option<direct_udp::DirectSocketKey>,
+}
+
+enum TaskDone {
+    Session {
+        flow: Flow,
+        generation: u64,
+        result: Result<()>,
+    },
+    UdpRouted {
+        flow: Flow,
+        result: Result<direct_udp::ResolvedUdp>,
+    },
+    DirectPort {
+        key: direct_udp::DirectSocketKey,
+        generation: u64,
+        result: Result<()>,
+    },
 }
 /// How often the TUN logs its UDP drop counters, when they changed.
 const DROPS_LOG_EVERY: Duration = Duration::from_secs(30);
@@ -1151,6 +1200,13 @@ async fn tcp_session(
     let (outbound, name) = core.dial_logged(&target, None, &source).await?;
     core.relay(Box::new(stream), target, outbound, name).await
 }
+fn is_non_unicast_udp_target(addr: IpAddress) -> bool {
+    match addr {
+        IpAddress::Ipv4(ip) => ip.is_multicast() || ip.is_broadcast() || ip.is_unspecified(),
+        IpAddress::Ipv6(ip) => ip.is_multicast() || ip.is_unspecified(),
+    }
+}
+
 #[cfg(test)]
 async fn udp_session(
     core: Arc<Core>,
@@ -1161,13 +1217,15 @@ async fn udp_session(
     drops: Arc<Drops>,
 ) -> Result<()> {
     let hijack = DnsHijack::parse(&core.config.tun.dns_hijack).matches(flow.target, false);
-    udp_session_with_hijack(core, flow, generation, hijack, input, output, drops).await
+    udp_session_with_hijack(core, flow, generation, hijack, None, input, output, drops).await
 }
+#[allow(clippy::too_many_arguments)]
 async fn udp_session_with_hijack(
     core: Arc<Core>,
     flow: Flow,
     generation: u64,
     hijack: bool,
+    initial: Option<Vec<u8>>,
     mut input: mpsc::Receiver<Vec<u8>>,
     output: mpsc::Sender<Reply>,
     drops: Arc<Drops>,
@@ -1178,6 +1236,7 @@ async fn udp_session_with_hijack(
                 flow,
                 generation,
                 payload,
+                direct_key: None,
             })
             .is_err()
         {
@@ -1185,64 +1244,200 @@ async fn udp_session_with_hijack(
         }
     };
     if hijack {
-        while let Some(packet) =
-            tokio::time::timeout(Budget::for_config(&core.config).dns_idle(), input.recv()).await?
-        {
-            let answer =
-                tokio::time::timeout(Duration::from_secs(10), core.resolver.answer(&packet)).await;
-            let request_bytes = packet.len();
-            INGRESS_POOL.put(packet);
-            match answer {
-                Ok(Ok(payload)) => {
-                    tracing::debug!(
-                        request_bytes,
-                        response_bytes = payload.len(),
-                        "TUN DNS UDP query answered"
-                    );
-                    reply(payload);
-                }
-                Ok(Err(error)) => {
-                    tracing::debug!(%error, "TUN DNS UDP query failed");
-                    drops.dns_failure(Some(&error));
-                }
-                Err(_) => {
-                    tracing::debug!("TUN DNS UDP query timed out");
-                    drops.dns_failure(None);
+        let budget = Budget::for_config(&core.config);
+        let answer_one = |packet: Vec<u8>| {
+            let core = core.clone();
+            let drops = drops.clone();
+            async move {
+                let answer =
+                    tokio::time::timeout(Duration::from_secs(10), core.resolver.answer(&packet))
+                        .await;
+                let request_bytes = packet.len();
+                INGRESS_POOL.put(packet);
+                match answer {
+                    Ok(Ok(payload)) => {
+                        tracing::debug!(
+                            request_bytes,
+                            response_bytes = payload.len(),
+                            "TUN DNS UDP query answered"
+                        );
+                        reply(payload);
+                    }
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "TUN DNS UDP query failed");
+                        drops.dns_failure(Some(&error));
+                    }
+                    Err(_) => {
+                        tracing::debug!("TUN DNS UDP query timed out");
+                        drops.dns_failure(None);
+                    }
                 }
             }
+        };
+        if let Some(first) = initial {
+            answer_one(first).await;
+        }
+        while let Some(packet) = tokio::time::timeout(budget.dns_idle(), input.recv()).await? {
+            answer_one(packet).await;
         }
         return Ok(());
     }
     let target = Target::new(flow.target.addr.to_string(), flow.target.port)?;
-    let session = core
-        .datagram_for_source(&target, &format!("tun:{}", flow.source))
-        .await?;
+    let source = format!("tun:{}", flow.source);
+    let session = match initial.as_deref() {
+        Some(first) => {
+            core.datagram_for_source_with_initial(&target, &source, first)
+                .await
+        }
+        None => core.datagram_for_source(&target, &source).await,
+    };
+    let session = match session {
+        Ok(session) => session,
+        Err(error) => {
+            if let Some(first) = initial {
+                INGRESS_POOL.put(first);
+            }
+            return Err(error);
+        }
+    };
     let target = core.restore_target(&target);
+    let mut initial_packets = VecDeque::new();
+    if let Some(first) = initial {
+        initial_packets.push_back(first);
+    }
+    run_udp_datagram_session(
+        core,
+        flow,
+        generation,
+        session,
+        target,
+        initial_packets,
+        input,
+        output,
+        drops,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn udp_session_routed(
+    core: Arc<Core>,
+    flow: Flow,
+    generation: u64,
+    route: crate::UdpRoute,
+    initial_packets: VecDeque<Vec<u8>>,
+    input: mpsc::Receiver<Vec<u8>>,
+    output: mpsc::Sender<Reply>,
+    drops: Arc<Drops>,
+) -> Result<()> {
+    let source = format!("tun:{}", flow.source);
+    let target = route.destination.clone();
+    let session = match core.datagram_for_routed(route, Some(&source)).await {
+        Ok(session) => session,
+        Err(error) => {
+            direct_udp::recycle_packets(initial_packets);
+            return Err(error);
+        }
+    };
+    run_udp_datagram_session(
+        core,
+        flow,
+        generation,
+        session,
+        target,
+        initial_packets,
+        input,
+        output,
+        drops,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_udp_datagram_session(
+    core: Arc<Core>,
+    flow: Flow,
+    generation: u64,
+    session: Arc<dyn clyntis_protocol::Datagram>,
+    target: Target,
+    mut initial_packets: VecDeque<Vec<u8>>,
+    mut input: mpsc::Receiver<Vec<u8>>,
+    output: mpsc::Sender<Reply>,
+    drops: Arc<Drops>,
+) -> Result<()> {
+    let reply = |payload: Vec<u8>| {
+        if output
+            .try_send(Reply {
+                flow,
+                generation,
+                payload,
+                direct_key: None,
+            })
+            .is_err()
+        {
+            drops.reply_full.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let budget = Budget::for_config(&core.config);
+    let started = Instant::now();
+    let last_active_ms = Arc::new(AtomicU64::new(0));
+    let replied = Arc::new(AtomicBool::new(false));
+    let touch = || {
+        last_active_ms.store(started.elapsed().as_millis() as u64, Ordering::Release);
+    };
+    while let Some(first) = initial_packets.pop_front() {
+        let res = session.send(&target, &first).await;
+        INGRESS_POOL.put(first);
+        if let Err(error) = res {
+            direct_udp::recycle_packets(initial_packets);
+            return Err(error);
+        }
+        touch();
+    }
     // Keep each receive alive while sending: stream-based UDP decoders cannot
     // resume safely if a partially read frame is cancelled for every upload.
     let send = async {
-        while let Some(packet) =
-            tokio::time::timeout(Budget::for_config(&core.config).udp_idle, input.recv()).await?
-        {
+        while let Some(packet) = input.recv().await {
             let res = session.send(&target, &packet).await;
             INGRESS_POOL.put(packet);
             res?;
+            touch();
         }
         Ok::<(), anyhow::Error>(())
     };
     let recv = async {
         loop {
             let (_, payload) = session.recv().await?;
+            replied.store(true, Ordering::Release);
+            touch();
             reply(payload);
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
+    };
+    let idle = async {
+        loop {
+            let limit = if replied.load(Ordering::Acquire) {
+                budget.udp_replied_idle(flow.target.port)
+            } else {
+                budget.udp_unreplied_idle
+            };
+            let active_ms = last_active_ms.load(Ordering::Acquire);
+            let quiet = started
+                .elapsed()
+                .saturating_sub(Duration::from_millis(active_ms));
+            if quiet >= limit {
+                return Ok::<(), anyhow::Error>(());
+            }
+            tokio::time::sleep(limit - quiet).await;
+        }
     };
     tokio::select! {
         biased;
         _ = core.stop.cancelled() => Ok(()),
         result = send => result,
         result = recv => result,
+        result = idle => result,
     }
 }
 
@@ -1272,6 +1467,116 @@ fn poll(
     for _ in 0..256 {
         if iface.poll_egress(now, device, sockets) == PollResult::None {
             break;
+        }
+    }
+}
+
+fn try_evict_global_udp(
+    udp: &mut UdpTable,
+    direct_udp: &mut direct_udp::DirectUdpTable,
+    now: Instant,
+) -> bool {
+    match (
+        udp.peek_global_victim(now),
+        direct_udp.peek_global_victim(now),
+    ) {
+        (Some(u), Some(d)) => {
+            if u <= d {
+                udp.evict_global(now)
+            } else {
+                direct_udp.evict_global(now)
+            }
+        }
+        (Some(_), None) => udp.evict_global(now),
+        (None, Some(_)) => direct_udp.evict_global(now),
+        (None, None) => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_routed_udp_session(
+    core: &Arc<Core>,
+    device: &PacketDevice,
+    udp: &mut UdpTable,
+    direct_udp: &mut direct_udp::DirectUdpTable,
+    flow: Flow,
+    route: crate::UdpRoute,
+    packets: VecDeque<Vec<u8>>,
+    shedding: bool,
+    now: Instant,
+    budget: Budget,
+    replies: &mpsc::Sender<Reply>,
+    drops: &Arc<Drops>,
+    tasks: &mut JoinSet<TaskDone>,
+) {
+    if !shedding && !udp.flows.contains_key(&flow) {
+        match udp.evict_per_source(flow.source, now) {
+            Ok(true) => {
+                drops.evicted.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => {}
+            Err(refusal) => {
+                direct_udp::recycle_packets(packets);
+                drops.refused(refusal);
+                if udp.notice(flow, now) {
+                    refuse(device, &flow);
+                }
+                return;
+            }
+        }
+        let data_used = udp.data_sessions() + direct_udp.port_count();
+        let total_used = udp.flows.len() + direct_udp.port_count();
+        if (data_used >= udp.data_limit() || total_used >= udp.max_sessions())
+            && try_evict_global_udp(udp, direct_udp, now)
+        {
+            drops.evicted.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    match udp.admit_or_evict_with_extra(&flow, false, shedding, direct_udp.port_count(), now) {
+        Ok(Admit::Existing) => {
+            udp.touch_uplink(&flow, now);
+            if let Some(session) = udp.flows.get(&flow) {
+                for packet in packets {
+                    match session.input.try_reserve() {
+                        Ok(permit) => permit.send(packet),
+                        Err(_) => {
+                            INGRESS_POOL.put(packet);
+                            drops.input_full.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            } else {
+                direct_udp::recycle_packets(packets);
+            }
+        }
+        Ok(Admit::AdmitNew { evicted }) => {
+            if evicted {
+                drops.evicted.fetch_add(1, Ordering::Relaxed);
+            }
+            let (input, receiver) = mpsc::channel(budget.udp_queue);
+            let core = core.clone();
+            let replies = replies.clone();
+            let drops = drops.clone();
+            udp.insert(flow, false, now, input, |generation| {
+                tasks.spawn(async move {
+                    let result = udp_session_routed(
+                        core, flow, generation, route, packets, receiver, replies, drops,
+                    )
+                    .await;
+                    TaskDone::Session {
+                        flow,
+                        generation,
+                        result,
+                    }
+                })
+            });
+        }
+        Err(refusal) => {
+            direct_udp::recycle_packets(packets);
+            drops.refused(refusal);
+            if udp.notice(flow, now) {
+                refuse(device, &flow);
+            }
         }
     }
 }
@@ -1345,9 +1650,12 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
     iface.set_any_ip(true);
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp_flows: HashMap<Flow, TcpFlow> = HashMap::new();
-    let mut udp = UdpTable::new(budget.max_udp);
+    let mut udp = UdpTable::new(budget.max_udp, budget.max_udp_per_source);
+    let mut direct_udp = direct_udp::DirectUdpTable::new(budget.direct_max_dests);
+    let mut pending_udp: HashMap<Flow, VecDeque<Vec<u8>>> = HashMap::new();
+    let mut pending_sources: HashMap<IpEndpoint, usize> = HashMap::new();
     let drops = Arc::new(Drops::default());
-    let mut drops_logged = ([0u64; 6], Instant::now());
+    let mut drops_logged = ([0u64; 7], Instant::now());
     // TCP sessions that failed since the last summary, and the latest error.
     let mut tcp_failed = 0u64;
     // SYNs smoltcp answered with a reset because the flow table was full or
@@ -1355,7 +1663,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
     let mut tcp_refused = 0u64;
     let mut last_tcp_error: Option<String> = None;
     let mut failures_logged = [0u64; 2];
-    let mut tasks = JoinSet::new();
+    let mut tasks: JoinSet<TaskDone> = JoinSet::new();
     let (replies, mut incoming_replies) = mpsc::channel::<Reply>(256);
     let wake = Arc::new(TcpWake::default());
     // The loop sleeps until smoltcp's next timer (retransmission, delayed
@@ -1417,66 +1725,162 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     if !core.config.ipv6 && matches!(flow.target.addr, IpAddress::Ipv6(_)) { continue; }
                     if !flow.tcp {
                         forward_to_smoltcp = false;
-                        if refused
+                        if is_non_unicast_udp_target(flow.target.addr) {
+                            // Local discovery (mDNS/SSDP/broadcast) is link-local noise, not proxy traffic.
+                        } else if refused
                             .get(&flow)
                             .is_some_and(|since| since.elapsed() < REFUSED_FOR)
                         {
                             refuse(&device, &flow);
                         } else {
-                            let admitted = if udp.flows.contains_key(&flow) {
-                                true
-                            } else {
-                                let dns = dns_hijack.matches(flow.target, false);
-                                match udp.admit_session(&flow, dns, guard.refuses_new_flow()) {
-                                    Ok(false) => true,
-                                    Ok(true) => {
-                                        if !dns {
-                                            guard.admitted_flow();
+                            let now_instant = Instant::now();
+                            let dns = dns_hijack.matches(flow.target, false);
+                            if dns {
+                                match udp.admit_or_evict_with_extra(
+                                    &flow,
+                                    true,
+                                    guard.refuses_new_udp(),
+                                    direct_udp.port_count(),
+                                    now_instant,
+                                ) {
+                                    Ok(Admit::Existing) => {
+                                        udp.touch_uplink(&flow, now_instant);
+                                        if let Some(session) = udp.flows.get(&flow) {
+                                            match session.input.try_reserve() {
+                                                Ok(permit) => {
+                                                    permit.send(INGRESS_POOL.take_slice(udp_payload));
+                                                }
+                                                Err(_) => {
+                                                    drops.input_full.fetch_add(1, Ordering::Relaxed);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(Admit::AdmitNew { evicted }) => {
+                                        if evicted {
+                                            drops.evicted.fetch_add(1, Ordering::Relaxed);
                                         }
                                         let (input, receiver) = mpsc::channel(budget.udp_queue);
                                         let core = core.clone();
                                         let replies = replies.clone();
                                         let drops = drops.clone();
-                                        udp.insert(flow, dns, input, |generation| {
+                                        let initial = INGRESS_POOL.take_slice(udp_payload);
+                                        udp.insert(flow, true, now_instant, input, |generation| {
                                             tasks.spawn(async move {
                                                 let result = udp_session_with_hijack(
-                                                    core, flow, generation, dns, receiver, replies, drops,
+                                                    core,
+                                                    flow,
+                                                    generation,
+                                                    true,
+                                                    Some(initial),
+                                                    receiver,
+                                                    replies,
+                                                    drops,
                                                 )
                                                 .await;
-                                                (flow, generation, result)
+                                                TaskDone::Session {
+                                                    flow,
+                                                    generation,
+                                                    result,
+                                                }
                                             })
                                         });
-                                        true
                                     }
                                     Err(refusal) => {
-                                        // A full table used to drop these silently: the app saw a
-                                        // black hole until its own timeout.
                                         drops.refused(refusal);
-                                        if udp.notice(flow, Instant::now()) {
+                                        if udp.notice(flow, now_instant) {
                                             refuse(&device, &flow);
                                         }
-                                        false
                                     }
                                 }
-                            };
-                            if admitted && let Some(session) = udp.flows.get(&flow) {
-                                match session.input.try_reserve() {
-                                    Ok(permit) => {
-                                        permit.send(INGRESS_POOL.take_slice(udp_payload));
+                            } else if udp.flows.contains_key(&flow) {
+                                udp.touch_uplink(&flow, now_instant);
+                                if let Some(session) = udp.flows.get(&flow) {
+                                    match session.input.try_reserve() {
+                                        Ok(permit) => {
+                                            permit.send(INGRESS_POOL.take_slice(udp_payload));
+                                        }
+                                        Err(_) => {
+                                            drops.input_full.fetch_add(1, Ordering::Relaxed);
+                                        }
                                     }
-                                    Err(_) => {
-                                        drops.input_full.fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else if direct_udp.send_existing(
+                                &flow,
+                                udp_payload,
+                                now_instant,
+                                &drops,
+                            ) {
+                                // Handled via existing multiplexed per-source direct UDP port.
+                            } else if let Some(queue) = pending_udp.get_mut(&flow) {
+                                if queue.len() < budget.udp_queue {
+                                    queue.push_back(INGRESS_POOL.take_slice(udp_payload));
+                                } else {
+                                    drops.input_full.fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else if guard.refuses_new_udp() {
+                                drops.refused(udp_table::Refusal::Memory);
+                                if udp.notice(flow, now_instant) {
+                                    refuse(&device, &flow);
+                                }
+                            } else {
+                                let max_pending = budget.max_udp.max(128);
+                                let source_known = direct_udp.has_source(flow.source)
+                                    || pending_sources.contains_key(&flow.source);
+                                let mut allowed = pending_udp.len() < max_pending;
+                                if allowed && !source_known {
+                                    let in_flight_new_sources = pending_sources
+                                        .keys()
+                                        .filter(|src| !direct_udp.has_source(**src))
+                                        .count();
+                                    let data_used = udp.data_sessions()
+                                        + direct_udp.port_count()
+                                        + in_flight_new_sources;
+                                    let total_used = udp.flows.len()
+                                        + direct_udp.port_count()
+                                        + in_flight_new_sources;
+                                    if data_used >= udp.data_limit()
+                                        || total_used >= udp.max_sessions()
+                                    {
+                                        if try_evict_global_udp(
+                                            &mut udp,
+                                            &mut direct_udp,
+                                            now_instant,
+                                        ) {
+                                            drops.evicted.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            allowed = false;
+                                        }
                                     }
+                                }
+                                if !allowed {
+                                    drops.refused(udp_table::Refusal::Sessions);
+                                    if udp.notice(flow, now_instant) {
+                                        refuse(&device, &flow);
+                                    }
+                                } else {
+                                    let mut queue = VecDeque::with_capacity(4);
+                                    queue.push_back(INGRESS_POOL.take_slice(udp_payload));
+                                    pending_udp.insert(flow, queue);
+                                    *pending_sources.entry(flow.source).or_insert(0) += 1;
+                                    let sniff = (flow.target.port == 443)
+                                        .then(|| udp_payload.to_vec());
+                                    let core = core.clone();
+                                    tasks.spawn(async move {
+                                        let result =
+                                            direct_udp::resolve_udp(core, flow, sniff).await;
+                                        TaskDone::UdpRouted { flow, result }
+                                    });
                                 }
                             }
                         }
                     } else {
                         let admit_tcp = syn && !tcp_flows.contains_key(&flow);
-                        if admit_tcp && (guard.refuses_new_flow() || tcp_flows.len() >= budget.max_tcp) {
+                        if admit_tcp && (guard.refuses_new_tcp() || tcp_flows.len() >= budget.max_tcp) {
                             tcp_refused += 1;
                         }
-                        if admit_tcp && !guard.refuses_new_flow() && tcp_flows.len() < budget.max_tcp {
-                            guard.admitted_flow();
+                        if admit_tcp && !guard.refuses_new_tcp() && tcp_flows.len() < budget.max_tcp {
+                            guard.admitted_tcp();
                             let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; budget.tcp_buffer]), tcp::SocketBuffer::new(vec![0; budget.tcp_buffer]));
                             socket.set_timeout(Some(NetDuration::from_secs(300)));
                             socket.set_keep_alive(Some(NetDuration::from_secs(30)));
@@ -1493,8 +1897,14 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                             let stream = ChannelStream { input: receiver, pending: None, output: Some(PollSender::new(sender)), wake: wake.clone() };
                             let core = core.clone();
                             let dns = dns_hijack.matches(flow.target, true);
-                            let task = tasks.spawn(async move { (flow, 0, tcp_session(core, flow, dns, stream).await) });
-                            tcp_flows.insert(flow, TcpFlow { handle, input: Some(input), output, pending: None, eof: false, created: Instant::now(), time_wait_since: None, task });
+                            let task = tasks.spawn(async move {
+                                TaskDone::Session {
+                                    flow,
+                                    generation: 0,
+                                    result: tcp_session(core, flow, dns, stream).await,
+                                }
+                            });
+                            tcp_flows.insert(flow, TcpFlow { handle, input: Some(input), output, pending: None, eof: false, created: Instant::now(), closing_since: None, task });
                         }
                     }
                 }
@@ -1530,15 +1940,18 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                         reply_full,
                         xudp_inbox_full,
                         hysteria2_inbox_full,
+                        evicted,
                     ] = now;
                     tracing::info!(
                         memory,
                         sessions,
+                        evicted,
                         input_full,
                         reply_full,
                         xudp_inbox_full,
                         hysteria2_inbox_full,
-                        udp_sessions = udp.flows.len(),
+                        udp_sessions = udp.flows.len() + direct_udp.destination_count(),
+                        direct_udp_ports = direct_udp.port_count(),
                         "UDP datagrams refused or dropped since start"
                     );
                 }
@@ -1566,16 +1979,30 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
             }
         }
         if guard.due() {
+            let was_shedding = guard.shedding;
             let closed = guard.check(&core, memory::usage(), || Load {
                 tcp_flows: tcp_flows.len(),
-                udp_flows: udp.flows.len(),
-                udp_ports: 0,
+                udp_flows: udp.flows.len() + direct_udp.destination_count(),
+                udp_ports: direct_udp.port_count(),
                 queued_packets: device.incoming.len(),
                 tasks: tasks.len(),
             });
+            if !closed && guard.shedding && !was_shedding {
+                let now_instant = Instant::now();
+                let stale = udp.purge_stale(now_instant, Duration::from_secs(10))
+                    + direct_udp.purge_stale(now_instant, Duration::from_secs(10));
+                if stale > 0 {
+                    drops.evicted.fetch_add(stale as u64, Ordering::Relaxed);
+                    tracing::info!(stale_udp = stale, "memory high; purged stale UDP sessions");
+                }
+            }
             if closed {
                 // Closing the tracked connections misses flows still dialing.
-                let udp_sessions = udp.purge();
+                let udp_sessions = udp.purge() + direct_udp.purge();
+                for (_, packets) in pending_udp.drain() {
+                    direct_udp::recycle_packets(packets);
+                }
+                pending_sources.clear();
                 let tcp_count = tcp_flows.len();
                 for (_, state) in tcp_flows.drain() {
                     state.task.abort();
@@ -1588,6 +2015,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 v4_fragments = Ipv4UdpReassembly::default();
                 reply = None;
                 finished = None;
+                tasks.abort_all();
                 while tasks.try_join_next().is_some() {}
                 TX_POOL.clear();
                 INGRESS_POOL.clear();
@@ -1619,7 +2047,11 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
         phase(Phase::Sessions);
         while let Some(result) = finished.take().or_else(|| tasks.try_join_next()) {
             match result {
-                Ok((flow, generation, result)) => {
+                Ok(TaskDone::Session {
+                    flow,
+                    generation,
+                    result,
+                }) => {
                     if flow.tcp {
                         tcp_active = true;
                         if let Err(error) = result {
@@ -1636,6 +2068,143 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     {
                         refused.insert(flow, Instant::now());
                         refuse(&device, &flow);
+                    }
+                }
+                Ok(TaskDone::UdpRouted { flow, result }) => {
+                    let Some(packets) = pending_udp.remove(&flow) else {
+                        continue;
+                    };
+                    if let Some(count) = pending_sources.get_mut(&flow.source) {
+                        if *count <= 1 {
+                            pending_sources.remove(&flow.source);
+                        } else {
+                            *count -= 1;
+                        }
+                    }
+                    let now_instant = Instant::now();
+                    match result {
+                        Err(error) => {
+                            direct_udp::recycle_packets(packets);
+                            if error.downcast_ref::<crate::Rejected>().is_some() {
+                                refused.insert(flow, now_instant);
+                                refuse(&device, &flow);
+                            } else {
+                                tracing::debug!(source = %flow.source, target = %flow.target, %error, "TUN UDP route failed");
+                            }
+                        }
+                        Ok(direct_udp::ResolvedUdp::Direct { route, remote }) => {
+                            if guard.refuses_new_udp() {
+                                direct_udp::recycle_packets(packets);
+                                drops.refused(udp_table::Refusal::Memory);
+                                if udp.notice(flow, now_instant) {
+                                    refuse(&device, &flow);
+                                }
+                            } else {
+                                match direct_udp.try_reuse_port(
+                                    flow,
+                                    &route,
+                                    remote,
+                                    packets,
+                                    now_instant,
+                                    budget,
+                                    &drops,
+                                ) {
+                                    direct_udp::ReuseResult::Reused => {}
+                                    direct_udp::ReuseResult::NeedNewPort(packets) => {
+                                        let data_used =
+                                            udp.data_sessions() + direct_udp.port_count();
+                                        let total_used = udp.flows.len() + direct_udp.port_count();
+                                        let has_room = if data_used >= udp.data_limit()
+                                            || total_used >= udp.max_sessions()
+                                        {
+                                            if try_evict_global_udp(
+                                                &mut udp,
+                                                &mut direct_udp,
+                                                now_instant,
+                                            ) {
+                                                drops.evicted.fetch_add(1, Ordering::Relaxed);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            true
+                                        };
+                                        if has_room {
+                                            if let Err(error) = direct_udp.open_port(
+                                                &core,
+                                                flow,
+                                                route,
+                                                remote,
+                                                packets,
+                                                now_instant,
+                                                budget,
+                                                &replies,
+                                                &drops,
+                                                &mut tasks,
+                                            ) {
+                                                tracing::debug!(
+                                                    source = %flow.source,
+                                                    target = %flow.target,
+                                                    %error,
+                                                    "direct UDP port bind failed"
+                                                );
+                                            }
+                                        } else {
+                                            direct_udp::recycle_packets(packets);
+                                            drops.refused(udp_table::Refusal::Sessions);
+                                            if udp.notice(flow, now_instant) {
+                                                refuse(&device, &flow);
+                                            }
+                                        }
+                                    }
+                                    direct_udp::ReuseResult::RemoteCollision(packets) => {
+                                        admit_routed_udp_session(
+                                            &core,
+                                            &device,
+                                            &mut udp,
+                                            &mut direct_udp,
+                                            flow,
+                                            route,
+                                            packets,
+                                            guard.refuses_new_udp(),
+                                            now_instant,
+                                            budget,
+                                            &replies,
+                                            &drops,
+                                            &mut tasks,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Ok(direct_udp::ResolvedUdp::Proxy { route }) => {
+                            admit_routed_udp_session(
+                                &core,
+                                &device,
+                                &mut udp,
+                                &mut direct_udp,
+                                flow,
+                                route,
+                                packets,
+                                guard.refuses_new_udp(),
+                                now_instant,
+                                budget,
+                                &replies,
+                                &drops,
+                                &mut tasks,
+                            );
+                        }
+                    }
+                }
+                Ok(TaskDone::DirectPort {
+                    key,
+                    generation,
+                    result,
+                }) => {
+                    direct_udp.port_ended(key, generation);
+                    if let Err(error) = result {
+                        tracing::debug!(source = %key.source, %error, "direct UDP port failed");
                     }
                 }
                 Err(_) => {
@@ -1676,9 +2245,18 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     {
                         INGRESS_POOL.put(bytes);
                     }
-                    if socket.state() == tcp::State::TimeWait {
-                        let since = *state.time_wait_since.get_or_insert_with(Instant::now);
-                        if tcp_pressure || since.elapsed() >= Duration::from_secs(3) {
+                    if matches!(
+                        socket.state(),
+                        tcp::State::TimeWait | tcp::State::Closing | tcp::State::LastAck
+                    ) {
+                        let since = *state.closing_since.get_or_insert_with(Instant::now);
+                        let expired = if socket.state() == tcp::State::TimeWait {
+                            tcp_pressure || since.elapsed() >= Duration::from_secs(3)
+                        } else {
+                            (tcp_pressure && since.elapsed() >= Duration::from_secs(3))
+                                || since.elapsed() >= Duration::from_secs(15)
+                        };
+                        if expired {
                             socket.abort();
                         }
                     }
@@ -1749,7 +2327,11 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
             let Some(next) = reply.take().or_else(|| incoming_replies.try_recv().ok()) else {
                 break;
             };
-            if udp.superseded(&next.flow, next.generation) {
+            let superseded = match next.direct_key {
+                Some(key) => direct_udp.superseded(key, next.generation),
+                None => udp.superseded(&next.flow, next.generation),
+            };
+            if superseded {
                 continue;
             }
             let Ok(permit) = device.outgoing.clone().try_reserve_owned() else {
@@ -1757,6 +2339,11 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 reply = Some(next);
                 break 'replies;
             };
+            let now_instant = Instant::now();
+            match next.direct_key {
+                Some(key) => direct_udp.touch_reply(key, next.generation, now_instant),
+                None => udp.touch_reply(&next.flow, next.generation, now_instant),
+            }
             if let Some(pkt) = build_udp_packet(&next.flow, &next.payload) {
                 let _ = permit.send(pkt);
             }
@@ -2072,7 +2659,8 @@ mod guard_tests {
         let t1 = t0 + Duration::from_secs(20);
         assert!(guard.check_at(&core, usage(budget.close_above), t1, empty_load));
         assert_eq!(core.resolver.cache_entry_count(), 1);
-        assert!(guard.refuses_new_flow());
+        assert!(guard.refuses_new_tcp());
+        assert!(guard.refuses_new_udp());
         let plateau = budget.close_above - 2 * MIB;
         assert!(!guard.check_at(
             &core,
@@ -2080,31 +2668,96 @@ mod guard_tests {
             t1 + CLOSE_COOLDOWN - GUARD_EVERY,
             empty_load,
         ));
-        assert!(guard.refuses_new_flow());
+        assert!(guard.refuses_new_tcp());
+        assert!(guard.refuses_new_udp());
         assert!(!guard.check_at(&core, usage(plateau), t1 + CLOSE_COOLDOWN, empty_load));
         assert!(core.mitm.memory_limited());
         for _ in 0..RECONNECTS_PER_SAMPLE {
-            assert!(!guard.refuses_new_flow());
-            guard.admitted_flow();
+            assert!(!guard.refuses_new_tcp());
+            assert!(guard.refuses_new_udp());
+            guard.admitted_tcp();
         }
-        guard.admitted_flow();
-        assert!(guard.refuses_new_flow());
+        guard.admitted_tcp();
+        assert!(guard.refuses_new_tcp());
+        assert!(guard.refuses_new_udp());
         assert!(!guard.check_at(
             &core,
             usage(plateau),
             t1 + CLOSE_COOLDOWN + GUARD_EVERY,
             empty_load,
         ));
-        assert!(!guard.refuses_new_flow());
+        assert!(!guard.refuses_new_tcp());
+        assert!(guard.refuses_new_udp());
         assert!(!guard.check_at(
             &core,
             usage(budget.close_above - MIB),
             t1 + CLOSE_COOLDOWN + 2 * GUARD_EVERY,
             empty_load,
         ));
-        assert!(guard.refuses_new_flow());
+        assert!(guard.refuses_new_tcp());
+        assert!(guard.refuses_new_udp());
 
         drop(tracker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shedding_always_refuses_udp_while_reserving_reconnect_slots_for_tcp() {
+        let dir = std::env::temp_dir().join(format!("clyntis-guard-udp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = clyntis_config::Config {
+            directory: dir.clone(),
+            internal_host_packet_io: true,
+            ..Default::default()
+        };
+        let core = crate::Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        let empty_load = || Load {
+            tcp_flows: 0,
+            udp_flows: 0,
+            udp_ports: 0,
+            queued_packets: 0,
+            tasks: 0,
+        };
+        let usage = |footprint| {
+            Some(memory::Usage {
+                footprint,
+                heap_used: footprint,
+                heap_reserved: footprint,
+            })
+        };
+        let budget = Budget::HOSTED;
+        let mut guard = Guard::new(budget);
+        let t0 = Instant::now();
+
+        assert!(!guard.refuses_new_tcp());
+        assert!(!guard.refuses_new_udp());
+
+        // Enter shedding with headroom below close_above - 1 MiB so reconnect_slots refills.
+        assert!(!guard.check_at(&core, usage(budget.shed_above), t0, empty_load));
+        assert!(guard.shedding);
+        assert_eq!(guard.reconnect_slots, RECONNECTS_PER_SAMPLE);
+        // Non-DNS UDP is always refused while shedding, even with reconnect_slots > 0.
+        assert!(guard.refuses_new_udp());
+        // TCP gets exclusively up to RECONNECTS_PER_SAMPLE admissions per sample.
+        for _ in 0..RECONNECTS_PER_SAMPLE {
+            assert!(!guard.refuses_new_tcp());
+            assert!(guard.refuses_new_udp());
+            guard.admitted_tcp();
+        }
+        assert!(guard.refuses_new_tcp());
+        assert!(guard.refuses_new_udp());
+
+        // Recovering below shed_above - RECOVER_MARGIN allows both TCP and UDP again.
+        assert!(!guard.check_at(
+            &core,
+            usage(budget.shed_above - RECOVER_MARGIN - 1),
+            t0 + GUARD_EVERY,
+            empty_load,
+        ));
+        assert!(!guard.shedding);
+        assert!(!guard.refuses_new_tcp());
+        assert!(!guard.refuses_new_udp());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2130,6 +2783,13 @@ mod budget_tests {
         // Hijacked DNS flows end quickly in both modes.
         assert_eq!(hosted.dns_idle(), Duration::from_secs(15));
         assert_eq!(Budget::DESKTOP.dns_idle(), Duration::from_secs(15));
+        // Hosted tunnels expire QUIC/443 faster than non-443 UDP; desktop keeps 120s.
+        assert_eq!(hosted.udp_replied_idle(443), Duration::from_secs(30));
+        assert_eq!(hosted.udp_replied_idle(5004), Duration::from_secs(60));
+        assert_eq!(
+            Budget::DESKTOP.udp_replied_idle(443),
+            Duration::from_secs(120)
+        );
     }
 
     #[test]

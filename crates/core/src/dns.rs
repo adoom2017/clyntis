@@ -46,6 +46,11 @@ const OPTIMISTIC_WINDOW: Duration = Duration::from_secs(3600);
 const RDRC_NEGATIVE_TTL: u32 = 15;
 /// Maximum idle pooled connections per server key.
 const MAX_POOLED_CONNS_PER_KEY: usize = 4;
+/// Maximum time an idle pooled DoH/DoT connection may sit before being discarded.
+const POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+/// Short timeout applied when reusing a pooled DoH/DoT connection so a
+/// half-open socket is discarded quickly and retried within the 5s race budget.
+const POOLED_QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How long nameserver-policy servers not yet heard from on this network
 /// answer alone before the plain nameservers are asked too.
 const POLICY_HEAD_START: Duration = Duration::from_millis(500);
@@ -370,6 +375,21 @@ impl FakeMap {
         }
         Some(ip)
     }
+    fn get_by_ip(&mut self, ip: IpAddr) -> Option<String> {
+        let name = self.by_ip.get(&ip)?.clone();
+        if self.order.back().is_none_or(|(last_ip, _)| *last_ip != ip)
+            && let Some((_, stamp)) = self.by_name[usize::from(ip.is_ipv6())].get_mut(name.as_ref())
+        {
+            self.stamp += 1;
+            *stamp = self.stamp;
+            self.order.push_back((ip, self.stamp));
+            let cap = self.capacity.max(64);
+            if self.order.len() > cap + cap / 2 {
+                self.compact();
+            }
+        }
+        Some(name.to_string())
+    }
     fn insert(&mut self, name: Arc<str>, ip: IpAddr) {
         self.stamp += 1;
         self.generation += 1;
@@ -459,7 +479,7 @@ type HandshakeResult = std::result::Result<(), String>;
 type HandshakeSlot = tokio::sync::watch::Receiver<Option<HandshakeResult>>;
 
 struct ConnPoolState<T> {
-    conns: HashMap<String, VecDeque<T>>,
+    conns: HashMap<String, VecDeque<(T, Instant)>>,
     inflight: HashMap<String, HandshakeSlot>,
 }
 
@@ -531,51 +551,126 @@ impl<T> Default for ConnPool<T> {
 }
 
 impl<T> ConnPool<T> {
+    fn pop_fresh_from_queue(
+        queue: &mut VecDeque<(T, Instant)>,
+        now: Instant,
+        expired: &mut Vec<T>,
+    ) -> Option<T> {
+        while let Some((_, pushed_at)) = queue.front() {
+            if now.saturating_duration_since(*pushed_at) > POOL_IDLE_TTL {
+                if let Some((conn, _)) = queue.pop_front() {
+                    expired.push(conn);
+                }
+            } else {
+                break;
+            }
+        }
+        while let Some((conn, pushed_at)) = queue.pop_back() {
+            if now.saturating_duration_since(pushed_at) <= POOL_IDLE_TTL {
+                return Some(conn);
+            }
+            expired.push(conn);
+        }
+        None
+    }
+
     fn pop(&self, key: &str) -> Option<T> {
-        let mut state = self.state.lock().unwrap();
-        state.conns.get_mut(key)?.pop_front()
+        self.pop_at(key, Instant::now())
+    }
+
+    fn pop_at(&self, key: &str, now: Instant) -> Option<T> {
+        let mut expired = Vec::new();
+        let conn = {
+            let mut state = self.state.lock().unwrap();
+            let conn = state
+                .conns
+                .get_mut(key)
+                .and_then(|queue| Self::pop_fresh_from_queue(queue, now, &mut expired));
+            if state.conns.get(key).is_some_and(VecDeque::is_empty) {
+                state.conns.remove(key);
+            }
+            conn
+        };
+        drop(expired);
+        conn
     }
 
     fn push(&self, key: &str, conn: T) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(queue) = state.conns.get_mut(key) {
-            if queue.len() >= MAX_POOLED_CONNS_PER_KEY {
-                queue.pop_front();
-            }
-            queue.push_back(conn);
-        } else {
-            let mut queue = VecDeque::with_capacity(1);
-            queue.push_back(conn);
-            state.conns.insert(key.to_owned(), queue);
-        }
+        self.push_at(key, conn, Instant::now());
     }
 
-    /// Atomically pops an idle pooled connection or claims/joins the per-server
-    /// cold-handshake singleflight slot so concurrent bursts share one TLS handshake.
+    fn push_at(&self, key: &str, conn: T, at: Instant) {
+        let evicted = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(queue) = state.conns.get_mut(key) {
+                let evicted = (queue.len() >= MAX_POOLED_CONNS_PER_KEY)
+                    .then(|| queue.pop_front().map(|(c, _)| c))
+                    .flatten();
+                queue.push_back((conn, at));
+                evicted
+            } else {
+                let mut queue = VecDeque::with_capacity(1);
+                queue.push_back((conn, at));
+                state.conns.insert(key.to_owned(), queue);
+                None
+            }
+        };
+        drop(evicted);
+    }
+
+    /// Atomically pops a non-expired idle pooled connection or claims/joins the
+    /// per-server cold-handshake singleflight slot so concurrent bursts share
+    /// one TLS handshake.
     fn pop_or_enter_handshake(&self, key: &str) -> AcquireConn<T> {
-        let mut state = self.state.lock().unwrap();
-        if let Some(queue) = state.conns.get_mut(key)
-            && let Some(conn) = queue.pop_front()
-        {
-            return AcquireConn::Conn(conn);
-        }
-        if let Some(rx) = state.inflight.get(key) {
-            return AcquireConn::Wait(rx.clone());
-        }
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        let owned = key.to_owned();
-        state.inflight.insert(owned.clone(), rx);
-        AcquireConn::Lead(HandshakeGuard {
-            state: Arc::clone(&self.state),
-            key: Some(owned),
-            tx: Some(tx),
-        })
+        self.pop_or_enter_handshake_at(key, Instant::now())
+    }
+
+    fn pop_or_enter_handshake_at(&self, key: &str, now: Instant) -> AcquireConn<T> {
+        let mut expired = Vec::new();
+        let acquired = {
+            let mut state = self.state.lock().unwrap();
+            let conn = state
+                .conns
+                .get_mut(key)
+                .and_then(|queue| Self::pop_fresh_from_queue(queue, now, &mut expired));
+            if state.conns.get(key).is_some_and(VecDeque::is_empty) {
+                state.conns.remove(key);
+            }
+            if let Some(conn) = conn {
+                AcquireConn::Conn(conn)
+            } else if let Some(rx) = state.inflight.get(key) {
+                AcquireConn::Wait(rx.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                let owned = key.to_owned();
+                state.inflight.insert(owned.clone(), rx);
+                AcquireConn::Lead(HandshakeGuard {
+                    state: Arc::clone(&self.state),
+                    key: Some(owned),
+                    tx: Some(tx),
+                })
+            }
+        };
+        drop(expired);
+        acquired
+    }
+
+    /// Discards idle pooled connections without disturbing in-flight handshakes.
+    fn clear_idle(&self) {
+        let drained: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            state.conns.drain().map(|(_, queue)| queue).collect()
+        };
+        drop(drained);
     }
 
     fn clear(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.conns.clear();
-        state.inflight.clear();
+        let drained: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            state.inflight.clear();
+            state.conns.drain().map(|(_, queue)| queue).collect()
+        };
+        drop(drained);
     }
 
     #[cfg(test)]
@@ -852,12 +947,7 @@ impl Resolver {
         if !self.is_fake_ip(ip) {
             return None;
         }
-        self.fake
-            .lock()
-            .unwrap()
-            .by_ip
-            .get(&ip)
-            .map(|name| name.to_string())
+        self.fake.lock().unwrap().get_by_ip(ip)
     }
     /// An address from the fake-IP pool with no domain behind it, e.g. one a
     /// client cached before the core restarted. Dialing it can only time out.
@@ -979,6 +1069,12 @@ impl Resolver {
         self.reachable.lock().unwrap().clear();
         self.doh_pool.clear();
         self.dot_pool.clear();
+    }
+    /// Clears idle pooled DoH and DoT connections without wiping DNS cache or
+    /// Fake-IP mappings (e.g. on wake from sleep).
+    pub fn clear_idle_pools(&self) {
+        self.doh_pool.clear_idle();
+        self.dot_pool.clear_idle();
     }
     #[cfg(test)]
     pub(crate) fn seed_test_cache_entry(&self) {
@@ -1551,36 +1647,59 @@ impl Resolver {
         let keep_alive = !close && !conn.sender.is_closed();
         Ok((msg, keep_alive))
     }
-    async fn query_doh(&self, server: &str, request: &Message) -> Result<Message> {
-        let uri: http::Uri = server.parse()?;
-        let wire = request.to_vec()?;
-        // Note: `clyntis-core` depends on `hyper` with `http1` only (no `h2`),
-        // so DoH uses HTTP/1.1 keep-alive connections with per-server cold
-        // handshake singleflight to coalesce concurrent A/AAAA bursts.
-        loop {
-            match self.doh_pool.pop_or_enter_handshake(server) {
+    async fn query_doh_with<F, Fut>(
+        pool: &ConnPool<DohConn>,
+        server: &str,
+        uri: &http::Uri,
+        wire: &[u8],
+        request: &Message,
+        pooled_timeout: Duration,
+        mut connect: F,
+    ) -> Result<Message>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<DohConn>>,
+    {
+        let mut pooled_attempts = 0usize;
+        let mut allow_pooled = true;
+        while allow_pooled && pooled_attempts < MAX_POOLED_CONNS_PER_KEY {
+            match pool.pop_or_enter_handshake(server) {
                 AcquireConn::Conn(mut conn) => {
-                    if let Ok((msg, keep_alive)) =
-                        Self::send_doh_on(&mut conn, &uri, &wire, request).await
+                    pooled_attempts += 1;
+                    match tokio::time::timeout(
+                        pooled_timeout,
+                        Self::send_doh_on(&mut conn, uri, wire, request),
+                    )
+                    .await
                     {
-                        if keep_alive {
-                            self.doh_pool.push(server, conn);
+                        Ok(Ok((msg, keep_alive))) => {
+                            if keep_alive {
+                                pool.push(server, conn);
+                            }
+                            return Ok(msg);
                         }
-                        return Ok(msg);
+                        Ok(Err(_)) => {
+                            // Fast failure on a stale pooled socket; drop and try next.
+                        }
+                        Err(_) => {
+                            // Half-open/hung pooled socket timed out; drop it and dial fresh
+                            // immediately without draining other potentially dead entries.
+                            allow_pooled = false;
+                        }
                     }
                 }
                 AcquireConn::Lead(guard) => {
-                    let (_, mut conn) = match self.connect_doh(server).await {
-                        Ok(res) => res,
+                    let mut conn = match connect().await {
+                        Ok(conn) => conn,
                         Err(err) => {
                             guard.finish_err(&err);
                             return Err(err);
                         }
                     };
-                    match Self::send_doh_on(&mut conn, &uri, &wire, request).await {
+                    match Self::send_doh_on(&mut conn, uri, wire, request).await {
                         Ok((msg, keep_alive)) => {
                             if keep_alive {
-                                self.doh_pool.push(server, conn);
+                                pool.push(server, conn);
                             }
                             guard.finish_ok();
                             return Ok(msg);
@@ -1604,6 +1723,29 @@ impl Resolver {
                 },
             }
         }
+        let mut conn = connect().await?;
+        let (msg, keep_alive) = Self::send_doh_on(&mut conn, uri, wire, request).await?;
+        if keep_alive {
+            pool.push(server, conn);
+        }
+        Ok(msg)
+    }
+    async fn query_doh(&self, server: &str, request: &Message) -> Result<Message> {
+        let uri: http::Uri = server.parse()?;
+        let wire = request.to_vec()?;
+        // Note: `clyntis-core` depends on `hyper` with `http1` only (no `h2`),
+        // so DoH uses HTTP/1.1 keep-alive connections with per-server cold
+        // handshake singleflight to coalesce concurrent A/AAAA bursts.
+        Self::query_doh_with(
+            &self.doh_pool,
+            server,
+            &uri,
+            &wire,
+            request,
+            POOLED_QUERY_TIMEOUT,
+            || async { self.connect_doh(server).await.map(|(_, conn)| conn) },
+        )
+        .await
     }
     async fn connect_dot(&self, raw: &str) -> Result<clyntis_protocol::BoxStream> {
         let target = parse_server(raw, 853)?;
@@ -1622,17 +1764,51 @@ impl Resolver {
             )
             .await
     }
-    async fn query_dot(&self, server: &str, raw: &str, request: &Message) -> Result<Message> {
-        if let Some(mut stream) = self.dot_pool.pop(server)
-            && let Ok(response) = Self::exchange_stream_ref(&mut stream, request).await
-        {
-            self.dot_pool.push(server, stream);
-            return Ok(response);
+    async fn query_dot_with<F, Fut>(
+        pool: &ConnPool<clyntis_protocol::BoxStream>,
+        server: &str,
+        request: &Message,
+        pooled_timeout: Duration,
+        connect: F,
+    ) -> Result<Message>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<clyntis_protocol::BoxStream>>,
+    {
+        let mut pooled_attempts = 0usize;
+        while pooled_attempts < MAX_POOLED_CONNS_PER_KEY {
+            let Some(mut stream) = pool.pop(server) else {
+                break;
+            };
+            pooled_attempts += 1;
+            match tokio::time::timeout(
+                pooled_timeout,
+                Self::exchange_stream_ref(&mut stream, request),
+            )
+            .await
+            {
+                Ok(Ok(response)) => {
+                    pool.push(server, stream);
+                    return Ok(response);
+                }
+                Ok(Err(_)) => {}
+                Err(_) => break,
+            }
         }
-        let mut stream = self.connect_dot(raw).await?;
+        let mut stream = connect().await?;
         let response = Self::exchange_stream_ref(&mut stream, request).await?;
-        self.dot_pool.push(server, stream);
+        pool.push(server, stream);
         Ok(response)
+    }
+    async fn query_dot(&self, server: &str, raw: &str, request: &Message) -> Result<Message> {
+        Self::query_dot_with(
+            &self.dot_pool,
+            server,
+            request,
+            POOLED_QUERY_TIMEOUT,
+            || self.connect_dot(raw),
+        )
+        .await
     }
     async fn query_upstream(&self, server: &str, request: &Message) -> Result<Message> {
         if server.starts_with("https://") {

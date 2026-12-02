@@ -185,6 +185,13 @@ pub(crate) struct RouteDecision {
     pub(crate) rule: String,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct UdpRoute {
+    pub(crate) decision: RouteDecision,
+    pub(crate) route_target: Target,
+    pub(crate) destination: Target,
+}
+
 /// A route decision with what led to it: the address IP rules saw and the
 /// index of the matching rule.
 #[derive(Clone)]
@@ -760,8 +767,13 @@ impl Core {
         }
         if self.config.profile.store_fake_ip || self.config.profile.store_selected {
             let core = self.clone();
+            let save_every = if self.config.internal_host_packet_io {
+                Duration::from_secs(180)
+            } else {
+                Duration::from_secs(30)
+            };
             tasks.spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                let mut interval = tokio::time::interval(save_every);
                 loop {
                     tokio::select! {
                         _ = core.stop.cancelled() => break,
@@ -1397,6 +1409,9 @@ impl Core {
         Duration::from_millis(now_ms.saturating_sub(last_ms))
     }
     fn evict_idle_hysteria2(&self) {
+        self.evict_idle_hysteria2_within(HYSTERIA2_IDLE_TIMEOUT);
+    }
+    fn evict_idle_hysteria2_within(&self, idle_timeout: Duration) {
         let epoch = *self.network_epoch.borrow();
         let slots: Vec<Hysteria2Slot> = self.hysteria2.lock().unwrap().values().cloned().collect();
         for slot in slots {
@@ -1405,7 +1420,7 @@ impl Core {
             {
                 let stale = entry.epoch != epoch || !entry.client.is_alive();
                 let idle = entry.active.load(Ordering::Acquire) == 0
-                    && entry.last_used.elapsed() >= HYSTERIA2_IDLE_TIMEOUT;
+                    && entry.last_used.elapsed() >= idle_timeout;
                 if (stale || idle)
                     && let Some(removed) = guard.take()
                 {
@@ -1926,6 +1941,58 @@ impl Core {
         .await??;
         Ok((stream, decision))
     }
+    pub(crate) fn bind_direct_udp(
+        &self,
+        bind: SocketAddr,
+        dest: Option<SocketAddr>,
+    ) -> Result<tokio::net::UdpSocket> {
+        clyntis_platform::udp_bind_for(bind, dest, &*self.hooks)
+    }
+    fn udp_global_id(&self, source: &str) -> [u8; 8] {
+        let mut digest = Sha256::new();
+        digest.update(self.xudp_key);
+        digest.update(source.as_bytes());
+        let digest = digest.finalize();
+        let mut global_id = [0; 8];
+        global_id.copy_from_slice(&digest[..8]);
+        global_id
+    }
+    /// Evaluates routing, Fake-IP restoration, QUIC SNI sniffing, adblock, and
+    /// MITM QUIC blocking for a UDP flow. Logs and records rejected flows and
+    /// returns `Err(Rejected(decision).into())` when refused.
+    pub(crate) async fn route_udp(
+        &self,
+        target: &Target,
+        source: Option<&str>,
+        initial_payload: Option<&[u8]>,
+    ) -> Result<UdpRoute> {
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => bail!("core stopped"),
+            result = tokio::time::timeout(
+                Duration::from_secs(20),
+                self.route_udp_inner(target, source, initial_payload),
+            ) => result?,
+        }
+    }
+    /// Opens a tracked UDP session for an already-evaluated [`UdpRoute`],
+    /// avoiding duplicate rule/adblock evaluation when a caller handles
+    /// `DIRECT` separately and delegates proxy routes here.
+    pub(crate) async fn datagram_for_routed(
+        self: &Arc<Self>,
+        route: UdpRoute,
+        source: Option<&str>,
+    ) -> Result<Arc<dyn Datagram>> {
+        let global_id = source.map(|s| self.udp_global_id(s));
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => bail!("core stopped"),
+            result = tokio::time::timeout(
+                Duration::from_secs(20),
+                self.datagram_open_inner(route, global_id, source),
+            ) => result?,
+        }
+    }
     pub async fn datagram(self: &Arc<Self>, target: &Target) -> Result<Arc<dyn Datagram>> {
         self.datagram_with_global_id(target, None, None, None).await
     }
@@ -1942,38 +2009,26 @@ impl Core {
         target: &Target,
         source: &str,
     ) -> Result<Arc<dyn Datagram>> {
-        let mut digest = Sha256::new();
-        digest.update(self.xudp_key);
-        digest.update(source.as_bytes());
-        let digest = digest.finalize();
-        let mut global_id = [0; 8];
-        global_id.copy_from_slice(&digest[..8]);
+        let global_id = self.udp_global_id(source);
         self.datagram_with_global_id(target, Some(global_id), Some(source), None)
             .await
     }
-    #[allow(dead_code)]
     pub(crate) async fn datagram_for_source_with_initial(
         self: &Arc<Self>,
         target: &Target,
         source: &str,
         initial_payload: &[u8],
     ) -> Result<Arc<dyn Datagram>> {
-        let mut digest = Sha256::new();
-        digest.update(self.xudp_key);
-        digest.update(source.as_bytes());
-        let digest = digest.finalize();
-        let mut global_id = [0; 8];
-        global_id.copy_from_slice(&digest[..8]);
+        let global_id = self.udp_global_id(source);
         self.datagram_with_global_id(target, Some(global_id), Some(source), Some(initial_payload))
             .await
     }
-    async fn datagram_with_global_id(
-        self: &Arc<Self>,
+    async fn route_udp_inner(
+        &self,
         target: &Target,
-        global_id: Option<[u8; 8]>,
         source: Option<&str>,
         initial_payload: Option<&[u8]>,
-    ) -> Result<Arc<dyn Datagram>> {
+    ) -> Result<UdpRoute> {
         self.note_dial();
         let target = self.restore_target(target);
         self.refuse_stale_fake(&target)?;
@@ -1987,49 +2042,93 @@ impl Core {
             dialed_ip = Some(ip);
             route_target.host = sni;
         }
+        let source = source.map(|source| {
+            source
+                .split_once(':')
+                .map(|(_, value)| value)
+                .unwrap_or(source)
+        });
+        let mut decision = self
+            .trace_route(&route_target, dialed_ip, "udp", true)
+            .await?
+            .decision;
+        // QUIC fallback for MITM is an explicit policy; preserve prior
+        // REJECT decisions (adblock, module reject, user rules).
+        if decision.node != "REJECT"
+            && route_target.port == 443
+            && self.mitm.blocks_quic(&route_target.host)
+        {
+            decision = RouteDecision {
+                node: "REJECT".into(),
+                group: "REJECT".into(),
+                rule: "MITM(QUIC)".into(),
+            };
+        }
+        if decision.node == "REJECT" {
+            if let Some(source) = source {
+                Self::log_connection("UDP", source, &route_target, &decision);
+            }
+            self.requests
+                .rejected("udp", source.unwrap_or_default(), &route_target, &decision);
+            // Typed so the TUN can answer the app with an ICMP error.
+            return Err(Rejected(decision).into());
+        }
+        let destination = if dialed_ip.is_some()
+            && self
+                .config
+                .sniffer
+                .sniff
+                .get("QUIC")
+                .is_some_and(|s| s.override_destination)
+        {
+            route_target.clone()
+        } else {
+            target
+        };
+        Ok(UdpRoute {
+            decision,
+            route_target,
+            destination,
+        })
+    }
+    async fn datagram_open_inner(
+        self: &Arc<Self>,
+        route: UdpRoute,
+        global_id: Option<[u8; 8]>,
+        source: Option<&str>,
+    ) -> Result<Arc<dyn Datagram>> {
+        let source = source.map(|source| {
+            source
+                .split_once(':')
+                .map(|(_, value)| value)
+                .unwrap_or(source)
+        });
+        let inner = self
+            .datagram_inner(&route.destination, &route.decision.node, global_id)
+            .await?;
+        if let Some(source) = source {
+            Self::log_connection("UDP", source, &route.route_target, &route.decision);
+        }
+        let routed = Routed::new(&route.decision, source.unwrap_or_default());
+        Ok(Arc::new(traffic::PacketSession {
+            inner,
+            tracker: traffic::Tracker::new(self.clone(), route.route_target, routed, "udp")?,
+        }))
+    }
+    async fn datagram_with_global_id(
+        self: &Arc<Self>,
+        target: &Target,
+        global_id: Option<[u8; 8]>,
+        source: Option<&str>,
+        initial_payload: Option<&[u8]>,
+    ) -> Result<Arc<dyn Datagram>> {
         tokio::select! {
             biased;
-            _=self.stop.cancelled()=>bail!("core stopped"),
-            result=tokio::time::timeout(Duration::from_secs(20),async {
-                let source=source.map(|source|source.split_once(':').map(|(_,value)|value).unwrap_or(source));
-                let mut decision=self.trace_route(&route_target,dialed_ip,"udp",true).await?.decision;
-                // QUIC fallback for MITM is an explicit policy; preserve prior
-                // REJECT decisions (adblock, module reject, user rules).
-                if decision.node != "REJECT"
-                    && route_target.port == 443
-                    && self.mitm.blocks_quic(&route_target.host)
-                {
-                    decision=RouteDecision{node:"REJECT".into(),group:"REJECT".into(),rule:"MITM(QUIC)".into()};
-                }
-                if decision.node=="REJECT" {
-                    if let Some(source)=source {
-                        Self::log_connection("UDP",source,&route_target,&decision);
-                    }
-                    self.requests.rejected("udp",source.unwrap_or_default(),&route_target,&decision);
-                    // Typed so the TUN can answer the app with an ICMP error.
-                    return Err(Rejected(decision).into());
-                }
-                let destination = if dialed_ip.is_some()
-                    && self
-                        .config
-                        .sniffer
-                        .sniff
-                        .get("QUIC")
-                        .is_some_and(|s| s.override_destination)
-                {
-                    &route_target
-                } else {
-                    &target
-                };
-                let inner=self.datagram_inner(destination,&decision.node,global_id).await?;
-                if let Some(source)=source {
-                    Self::log_connection("UDP",source,&route_target,&decision);
-                }
-                let routed=Routed::new(&decision,source.unwrap_or_default());
-                Ok::<Arc<dyn Datagram>,anyhow::Error>(Arc::new(traffic::PacketSession {
-                    inner,tracker:traffic::Tracker::new(self.clone(),route_target,routed,"udp")?
-                }))
-            })=>result?,
+            _ = self.stop.cancelled() => bail!("core stopped"),
+            result = tokio::time::timeout(Duration::from_secs(20), async {
+                let route = self.route_udp_inner(target, source, initial_payload).await?;
+                self.datagram_open_inner(route, global_id, source).await
+            }) => result?,
         }
     }
     async fn datagram_inner(
@@ -2068,7 +2167,6 @@ impl Core {
             return Ok(Arc::new(DirectUdp {
                 socket,
                 target: target.clone(),
-                scratch: std::sync::Mutex::default(),
             }));
         }
         let proxy = self
@@ -2495,8 +2593,17 @@ impl Core {
         self.close_connections();
         // Multiplexed transports outlive the cancelled connections: new
         // streams on them would stall until the dead link timed out (30 s
-        // for Hysteria2, TCP keepalive for gRPC).
+        // for Hysteria2, TCP keepalive for gRPC/XUDP).
         clyntis_protocol::grpc::reset_pool();
+        let xudp_muxes: Vec<_> = {
+            let mut pool = self.xudp_pool.lock().await;
+            pool.drain()
+                .filter_map(|(_, weak)| weak.upgrade())
+                .collect()
+        };
+        for mux in xudp_muxes {
+            mux.close();
+        }
         let slots: Vec<Hysteria2Slot> = self.hysteria2.lock().unwrap().values().cloned().collect();
         for slot in slots {
             // A slot being dialed holds its lock and is getting a fresh
@@ -2516,6 +2623,17 @@ impl Core {
         for node in nodes {
             node.network_changed();
         }
+    }
+    /// Clears idle/stale DNS and proxy connection pools after the device wakes
+    /// from sleep without closing active connections (such as background audio
+    /// TCP streams).
+    pub async fn wake_idle_pools(&self) {
+        self.resolver.clear_idle_pools();
+        self.evict_idle_hysteria2_within(Duration::ZERO);
+        // Drop pooled references so new UDP/gRPC streams dial fresh sockets
+        // without terminating any live sessions still holding their transport.
+        self.xudp_pool.lock().await.clear();
+        clyntis_protocol::grpc::reset_pool();
     }
     pub async fn probe(&self, name: &str, url: &str, timeout: Duration) -> Result<u64> {
         let result = self.probe_once(name, url, timeout).await;
@@ -2590,22 +2708,25 @@ impl Core {
         Ok(elapsed)
     }
 }
+thread_local! {
+    static UDP_RECV_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 fn try_recv_datagram(
     socket: &tokio::net::UdpSocket,
     target: &Target,
-    scratch: &std::sync::Mutex<Vec<u8>>,
 ) -> std::io::Result<(Target, Vec<u8>)> {
-    let mut buf = scratch.lock().unwrap_or_else(|e| e.into_inner());
-    if buf.len() < 65535 {
-        buf.resize(65535, 0);
-    }
-    let n = socket.try_recv(&mut buf)?;
-    Ok((target.clone(), buf[..n].to_vec()))
+    UDP_RECV_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < 65535 {
+            buf.resize(65535, 0);
+        }
+        let n = socket.try_recv(&mut buf)?;
+        Ok((target.clone(), buf[..n].to_vec()))
+    })
 }
 struct DirectUdp {
     socket: tokio::net::UdpSocket,
     target: Target,
-    scratch: std::sync::Mutex<Vec<u8>>,
 }
 #[async_trait]
 impl Datagram for DirectUdp {
@@ -2617,15 +2738,71 @@ impl Datagram for DirectUdp {
     async fn recv(&self) -> Result<(Target, Vec<u8>)> {
         // Copy out exactly the datagram: a truncated 64 KiB Vec keeps its full
         // capacity while queued for the TUN, which multiplied memory under
-        // QUIC-heavy direct traffic. Reusing a heap scratch buffer avoids both
-        // per-packet allocations and a 64 KiB stack frame on iOS NE threads.
+        // QUIC-heavy direct traffic. Reusing a thread-local scratch buffer avoids
+        // per-packet and per-session 64 KiB allocations as well as a 64 KiB
+        // stack frame on iOS NE threads.
         loop {
             self.socket.readable().await?;
-            match try_recv_datagram(&self.socket, &self.target, &self.scratch) {
+            match try_recv_datagram(&self.socket, &self.target) {
                 Ok(datagram) => return Ok(datagram),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn network_changed_closes_and_clears_pooled_xudp_multiplexers() {
+        let core = Core::new(Config::default(), Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        let (local, _peer) = tokio::io::duplex(4096);
+        let mux = clyntis_protocol::xudp::Multiplexer::new(Box::new(local));
+        let target = Target::new("1.1.1.1", 53).unwrap();
+        let session = mux.session(target.clone(), None).unwrap();
+        {
+            let mut pool = core.xudp_pool.lock().await;
+            pool.insert("vless-node".into(), Arc::downgrade(&mux));
+        }
+        assert!(mux.is_alive());
+
+        core.network_changed().await;
+
+        assert!(core.xudp_pool.lock().await.is_empty());
+        assert!(!mux.is_alive());
+        assert!(session.send(&target, b"after-change").await.is_err());
+        assert!(session.recv().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wake_idle_pools_preserves_active_connections_and_live_xudp_sessions() {
+        let core = Core::new(Config::default(), Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        core.resolver.seed_test_cache_entry();
+
+        let target = Target::new("music.example", 443).unwrap();
+        let tracker =
+            traffic::Tracker::new(core.clone(), target, Routed::from("DIRECT"), "tcp").unwrap();
+        let cancel = tracker.cancel();
+
+        let (local, _peer) = tokio::io::duplex(4096);
+        let mux = clyntis_protocol::xudp::Multiplexer::new(Box::new(local));
+        {
+            let mut pool = core.xudp_pool.lock().await;
+            pool.insert("vless-node".into(), Arc::downgrade(&mux));
+        }
+
+        core.wake_idle_pools().await;
+
+        // Active TCP connections and DNS cache survive wake; xudp_pool is cleared
+        // without closing live multiplexers still owned by active sessions.
+        assert!(!cancel.is_cancelled());
+        assert_eq!(core.connection_count(), 1);
+        assert_eq!(core.resolver.cache_entry_count(), 1);
+        assert!(core.xudp_pool.lock().await.is_empty());
+        assert!(mux.is_alive());
+        drop(tracker);
     }
 }

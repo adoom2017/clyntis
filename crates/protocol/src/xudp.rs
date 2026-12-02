@@ -134,6 +134,11 @@ impl Multiplexer {
         self.shared.alive.load(Ordering::Acquire)
     }
 
+    pub fn close(&self) {
+        self.reader.abort();
+        fail_multiplexer(&self.shared, "XUDP multiplexer closed");
+    }
+
     pub fn session(
         self: &Arc<Self>,
         target: Target,
@@ -974,5 +979,23 @@ mod tests {
         }
         assert!(flushes.load(Ordering::SeqCst) >= 1);
         assert!(!written.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn multiplexer_close_aborts_reader_and_fails_active_sessions() {
+        let (local, _peer) = tokio::io::duplex(4096);
+        let mux = Multiplexer::new(Box::new(local));
+        let target = Target::new("1.1.1.1", 53).unwrap();
+        let session = mux.session(target.clone(), None).unwrap();
+        assert!(mux.is_alive());
+
+        mux.close();
+        assert!(!mux.is_alive());
+        assert!(mux.session(target.clone(), None).is_err());
+        assert!(session.send(&target, b"after-close").await.is_err());
+        let err = session.recv().await.unwrap_err();
+        assert!(err.to_string().contains("closed"), "{err:#}");
+        // Calling close a second time is idempotent.
+        mux.close();
     }
 }

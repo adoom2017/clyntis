@@ -307,6 +307,7 @@ enum Command {
 struct NetworkUpdate {
     info: Option<NetworkInfo>,
     reconnect: bool,
+    wake: bool,
 }
 
 struct NetworkUpdates {
@@ -318,7 +319,7 @@ struct NetworkUpdates {
 impl NetworkUpdates {
     fn has_pending(&self) -> bool {
         let pending = self.pending.lock().unwrap();
-        pending.info.is_some() || pending.reconnect
+        pending.info.is_some() || pending.reconnect || pending.wake
     }
 
     fn submit(&self, info: Option<NetworkInfo>, reconnect: bool) {
@@ -331,16 +332,27 @@ impl NetworkUpdates {
         self.ready.notify_one();
     }
 
+    fn submit_wake(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.wake = true;
+        drop(pending);
+        self.ready.notify_one();
+    }
+
     async fn apply(&self, core: &Core, progress: &PacketProgress) {
         // Take the pending update before touching the core. A slow application
         // must never hold up the host submitting the next path.
-        let NetworkUpdate { info, reconnect } = std::mem::take(&mut *self.pending.lock().unwrap());
-        if info.is_none() && !reconnect {
+        let NetworkUpdate {
+            info,
+            reconnect,
+            wake,
+        } = std::mem::take(&mut *self.pending.lock().unwrap());
+        if info.is_none() && !reconnect && !wake {
             return;
         }
         let started = progress.elapsed_ms();
         self.applying_since_ms.store(started, Ordering::Relaxed);
-        tracing::info!(reconnect, "applying host network update");
+        tracing::info!(reconnect, wake, "applying host network update");
         if let Some(info) = info
             && let Err(error) = core.set_network(info)
         {
@@ -348,6 +360,8 @@ impl NetworkUpdates {
         }
         if reconnect {
             core.network_changed().await;
+        } else if wake {
+            core.wake_idle_pools().await;
         }
         self.applying_since_ms.store(u64::MAX, Ordering::Relaxed);
         tracing::info!(
@@ -618,6 +632,13 @@ impl Handle {
         check_lifecycle()?;
         ensure!(!self.core.stop.is_cancelled(), "core is stopped");
         self.network.submit(info, reconnect);
+        Ok(())
+    }
+    /// Queues idle-pool cleanup after host wake-from-sleep and returns at once.
+    pub(crate) fn wake(&self) -> Result<()> {
+        check_lifecycle()?;
+        ensure!(!self.core.stop.is_cancelled(), "core is stopped");
+        self.network.submit_wake();
         Ok(())
     }
     #[cfg(target_os = "android")]

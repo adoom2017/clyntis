@@ -106,11 +106,83 @@ impl Core {
                 vec![]
             },
         };
-        crate::resources::atomic_write(
-            &self.config.directory.join(".meta-profile.json"),
-            &serde_json::to_vec(&saved)?,
-        )?;
+        atomic_write_json(&self.config.directory.join(".meta-profile.json"), &saved)?;
         *last = Some((saved.selection, generation));
         Ok(())
+    }
+}
+
+fn atomic_write_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        use std::io::Write;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        let mut writer = std::io::BufWriter::with_capacity(16 * 1024, file);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+        let file = writer
+            .into_inner()
+            .map_err(|err| anyhow::Error::from(err.into_error()))?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_profile_save_roundtrips_without_leaving_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("clyntis-profile-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = clyntis_config::Config::parse(
+            b"proxy-groups:\n  - {name: Proxy, type: select, proxies: [DIRECT, REJECT]}\nrules: ['MATCH,Proxy']\n",
+        )
+        .unwrap();
+        config.directory = dir.clone();
+        config.profile.store_selected = true;
+        config.profile.store_fake_ip = true;
+
+        let core = Core::new(
+            config.clone(),
+            std::sync::Arc::new(clyntis_platform::DefaultHooks),
+        )
+        .unwrap();
+        let fake_ip = core.resolver.fake_address("stream.example", false).unwrap();
+        core.select("Proxy", "REJECT").unwrap();
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![".meta-profile.json"]);
+
+        let reloaded =
+            Core::new(config, std::sync::Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        reloaded.load_profile().unwrap();
+        assert_eq!(
+            reloaded.selections().get("Proxy").map(String::as_str),
+            Some("REJECT")
+        );
+        assert_eq!(
+            reloaded.resolver.original(fake_ip).as_deref(),
+            Some("stream.example")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

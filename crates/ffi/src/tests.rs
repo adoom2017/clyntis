@@ -1880,3 +1880,35 @@ fn bounded_destroy_returns_ok_normally_and_fences_callbacks_on_timeout() {
     assert!(hooks.protect_socket(&sock).is_err());
     assert_eq!(callback_count.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn wake_v1_queues_async_idle_pool_cleanup_and_rejects_stopped_or_unknown_handles() {
+    // Unknown handle fails with META_ERROR.
+    assert_eq!(meta_wake_v1(0), ERROR);
+    assert_eq!(meta_wake_v1(u64::MAX), ERROR);
+
+    let id = create(b"mode: rule\nrules: ['MATCH,DIRECT']\n", std::ptr::null());
+    assert_eq!(meta_start_v1(id), OK);
+
+    // Non-blocking wake succeeds repeatedly on a running core.
+    for _ in 0..5 {
+        assert_eq!(meta_wake_v1(id), OK);
+    }
+
+    // Core remains running and responsive after wake.
+    let mut len = 0usize;
+    let mut buf = vec![0u8; 256];
+    assert_eq!(
+        unsafe { meta_status_v1(id, buf.as_mut_ptr(), buf.len(), &mut len) },
+        OK
+    );
+    let status: serde_json::Value = serde_json::from_slice(&buf[..len]).unwrap();
+    assert_eq!(status["stopped"], false);
+
+    // Stopped handle fails with META_ERROR.
+    assert_eq!(meta_stop_v1(id), OK);
+    assert_eq!(meta_wake_v1(id), ERROR);
+
+    assert_eq!(meta_destroy_v1(id), OK);
+    assert_eq!(meta_wake_v1(id), ERROR);
+}

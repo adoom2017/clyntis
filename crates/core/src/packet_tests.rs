@@ -726,6 +726,422 @@ async fn a_udp_burst_opening_a_flow_gets_every_reply() {
     .expect("datagrams of the burst or their replies were dropped");
 }
 
+#[tokio::test]
+async fn non_unicast_udp_targets_are_ignored_without_creating_sessions() {
+    assert!(is_non_unicast_udp_target("224.0.0.251".parse().unwrap()));
+    assert!(is_non_unicast_udp_target(
+        "239.255.255.250".parse().unwrap()
+    ));
+    assert!(is_non_unicast_udp_target(
+        "255.255.255.255".parse().unwrap()
+    ));
+    assert!(is_non_unicast_udp_target("0.0.0.0".parse().unwrap()));
+    assert!(is_non_unicast_udp_target("ff02::fb".parse().unwrap()));
+    assert!(!is_non_unicast_udp_target("1.1.1.1".parse().unwrap()));
+    assert!(!is_non_unicast_udp_target(
+        "2606:4700::1111".parse().unwrap()
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (device, host_io) = pair();
+        let mut config = CoreConfig::default();
+        config.tun.enable = true;
+        let core = Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        let running = core.start_with_packets(Some(device)).await.unwrap();
+        let app = [10, 0, 0, 2];
+        host_io
+            .send(&udp_datagram(
+                (app, 5353),
+                ([224, 0, 0, 251], 5353),
+                b"mdns",
+            ))
+            .await
+            .unwrap();
+        host_io
+            .send(&udp_datagram(
+                (app, 1900),
+                ([239, 255, 255, 250], 1900),
+                b"ssdp",
+            ))
+            .await
+            .unwrap();
+        host_io
+            .send(&udp_datagram(
+                (app, 60000),
+                ([255, 255, 255, 255], 60000),
+                b"bcast",
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(core.connection_count(), 0);
+        running.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreplied_udp_session_expires_faster_than_replied_session() {
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    let core = Core::new(
+        CoreConfig::default(),
+        Arc::new(clyntis_platform::DefaultHooks),
+    )
+    .unwrap();
+    let flow = Flow {
+        source: "10.0.0.2:41000".parse().unwrap(),
+        target: IpEndpoint::new(sink_addr.ip().into(), sink_addr.port()),
+        tcp: false,
+    };
+    let (input, receiver) = mpsc::channel(4);
+    let (output, _replies) = mpsc::channel(4);
+    let drops = Arc::new(Drops::default());
+    let session = tokio::spawn(udp_session_with_hijack(
+        core.clone(),
+        flow,
+        1,
+        false,
+        Some(b"probe".to_vec()),
+        receiver,
+        output,
+        drops,
+    ));
+    tokio::time::advance(Duration::from_secs(19)).await;
+    tokio::task::yield_now().await;
+    assert!(!session.is_finished());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    session.await.unwrap().unwrap();
+    drop(input);
+}
+
+#[tokio::test]
+async fn downlink_only_udp_session_stays_alive_past_udp_idle() {
+    BUDGET.set(Some(Budget {
+        udp_idle: Duration::from_millis(250),
+        udp_unreplied_idle: Duration::from_millis(80),
+        trace_above: 0,
+        shed_above: 0,
+        close_above: 0,
+        ..Budget::DESKTOP
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let (ping_tx, mut ping_rx) = mpsc::channel::<SocketAddr>(1);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (n, peer) = echo.recv_from(&mut buf).await.unwrap();
+            let _ = ping_tx.send(peer).await;
+            let _ = echo.send_to(&buf[..n], peer).await;
+            // Keep sending downlink packets every 100ms without any new uplink
+            // (total 400ms > 250ms udp_idle).
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = echo.send_to(b"downlink", peer).await;
+            }
+        });
+        let core = Core::new(
+            CoreConfig::default(),
+            Arc::new(clyntis_platform::DefaultHooks),
+        )
+        .unwrap();
+        let flow = Flow {
+            source: "10.0.0.2:41001".parse().unwrap(),
+            target: IpEndpoint::new(echo_addr.ip().into(), echo_addr.port()),
+            tcp: false,
+        };
+        let (_input, receiver) = mpsc::channel(4);
+        let (output, mut replies) = mpsc::channel(16);
+        let drops = Arc::new(Drops::default());
+        let session = tokio::spawn(udp_session_with_hijack(
+            core.clone(),
+            flow,
+            1,
+            false,
+            Some(b"hello".to_vec()),
+            receiver,
+            output,
+            drops,
+        ));
+        let _ = ping_rx.recv().await.unwrap();
+        assert_eq!(replies.recv().await.unwrap().payload, b"hello");
+        for _ in 0..4 {
+            let reply = replies.recv().await.unwrap();
+            assert_eq!(reply.payload, b"downlink");
+        }
+        assert!(
+            !session.is_finished(),
+            "downlink-active UDP session expired despite replies"
+        );
+        core.stop.cancel();
+        session.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+    BUDGET.set(None);
+}
+
+#[tokio::test]
+async fn direct_udp_multiplexes_targets_from_one_source_port_restores_fake_ip_and_rejects_blocked()
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (device, host_io) = pair();
+        let mut config = CoreConfig::default();
+        config.tun.enable = true;
+        config.hosts.insert(
+            "fake-direct.test".into(),
+            clyntis_config::Strings::One("127.0.0.1".into()),
+        );
+        config.rules = vec![
+            "DOMAIN,blocked-direct.test,REJECT".into(),
+            "DST-PORT,4444,REJECT".into(),
+            "MATCH,DIRECT".into(),
+        ];
+        let core = Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        let running = core.start_with_packets(Some(device)).await.unwrap();
+
+        let observed_peers = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut echo_ports = Vec::new();
+        for _ in 0..9 {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            echo_ports.push(sock.local_addr().unwrap().port());
+            let peers = observed_peers.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1500];
+                while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                    peers.lock().unwrap().insert(peer);
+                    let _ = sock.send_to(&buf[..n], peer).await;
+                }
+            });
+        }
+
+        let app = [10, 0, 0, 2];
+        let src_port = 54321u16;
+        let mut expected_bytes = 0u64;
+
+        // 8 distinct literal UDP targets from the SAME source port share 1 OS socket & 1 Tracker.
+        for (idx, &port) in echo_ports[..8].iter().enumerate() {
+            let payload = format!("peer-{idx}");
+            expected_bytes += payload.len() as u64;
+            host_io
+                .send(&udp_datagram(
+                    (app, src_port),
+                    ([127, 0, 0, 1], port),
+                    payload.as_bytes(),
+                ))
+                .await
+                .unwrap();
+            let reply = wait_for(&host_io, |pkt| {
+                let Ok(ip) = Ipv4Packet::new_checked(pkt) else {
+                    return false;
+                };
+                if ip.next_header() != IpProtocol::Udp {
+                    return false;
+                }
+                let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
+                    return false;
+                };
+                udp.src_port() == port && udp.dst_port() == src_port
+            })
+            .await;
+            assert_eq!(udp_reply_to(&reply, src_port).unwrap(), payload.as_bytes());
+        }
+        assert_eq!(
+            observed_peers.lock().unwrap().len(),
+            1,
+            "all direct targets from one source port must share one OS UDP socket"
+        );
+        assert_eq!(
+            core.connection_count(),
+            1,
+            "multiplexed direct targets must share one traffic::Tracker"
+        );
+
+        // Fake-IP target routed to DIRECT reuses the same OS socket and rewrites the reply source back to the Fake-IP.
+        let mut query = hickory_proto::op::Message::new();
+        query.set_id(99).add_query(hickory_proto::op::Query::query(
+            hickory_proto::rr::Name::from_ascii("fake-direct.test").unwrap(),
+            hickory_proto::rr::RecordType::A,
+        ));
+        host_io
+            .send(&udp_datagram(
+                (app, 55000),
+                ([8, 8, 8, 8], 53),
+                &query.to_vec().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let dns_pkt = wait_for(&host_io, |p| udp_reply_to(p, 55000).is_some()).await;
+        let dns_msg =
+            hickory_proto::op::Message::from_vec(&udp_reply_to(&dns_pkt, 55000).unwrap()).unwrap();
+        let hickory_proto::rr::RData::A(fake_ip) = dns_msg.answers()[0].data() else {
+            panic!("expected Fake-IP A answer");
+        };
+        let fake_octets = fake_ip.0.octets();
+        let fake_port = echo_ports[8];
+        let fake_payload = b"via-fake-ip";
+        expected_bytes += fake_payload.len() as u64;
+        host_io
+            .send(&udp_datagram(
+                (app, src_port),
+                (fake_octets, fake_port),
+                fake_payload,
+            ))
+            .await
+            .unwrap();
+        let fake_reply = wait_for(&host_io, |pkt| {
+            let Ok(ip) = Ipv4Packet::new_checked(pkt) else {
+                return false;
+            };
+            if ip.next_header() != IpProtocol::Udp || ip.src_addr().octets() != fake_octets {
+                return false;
+            }
+            let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
+                return false;
+            };
+            udp.src_port() == fake_port && udp.dst_port() == src_port
+        })
+        .await;
+        assert_eq!(
+            udp_reply_to(&fake_reply, src_port).unwrap(),
+            fake_payload.to_vec()
+        );
+        assert_eq!(
+            observed_peers.lock().unwrap().len(),
+            1,
+            "Fake-IP direct target must reuse the same per-source OS socket"
+        );
+        assert_eq!(core.connection_count(), 1);
+
+        // REJECT rule from the same source port still returns ICMP Port Unreachable.
+        host_io
+            .send(&udp_datagram(
+                (app, src_port),
+                ([203, 0, 113, 9], 4444),
+                b"blocked",
+            ))
+            .await
+            .unwrap();
+        wait_for(&host_io, |p| unreachable_for(p, src_port)).await;
+
+        assert_eq!(
+            core.upload.load(std::sync::atomic::Ordering::Relaxed),
+            expected_bytes
+        );
+        assert_eq!(
+            core.download.load(std::sync::atomic::Ordering::Relaxed),
+            expected_bytes
+        );
+        running.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_udp_session_expires_quic_faster_than_non_quic() {
+    BUDGET.set(Some(Budget {
+        udp_idle: Duration::from_secs(60),
+        udp_quic_idle: Duration::from_secs(30),
+        udp_unreplied_idle: Duration::from_secs(15),
+        trace_above: 0,
+        shed_above: 0,
+        close_above: 0,
+        ..Budget::HOSTED
+    }));
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        while let Ok((n, peer)) = echo.recv_from(&mut buf).await {
+            let _ = echo.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    let core = Core::new(
+        CoreConfig::default(),
+        Arc::new(clyntis_platform::DefaultHooks),
+    )
+    .unwrap();
+    let target = Target::new(echo_addr.ip().to_string(), echo_addr.port()).unwrap();
+    let quic_session_io = core.datagram(&target).await.unwrap();
+    let voip_session_io = core.datagram(&target).await.unwrap();
+
+    let quic_flow = Flow {
+        source: "10.0.0.2:42000".parse().unwrap(),
+        target: "203.0.113.1:443".parse().unwrap(),
+        tcp: false,
+    };
+    let voip_flow = Flow {
+        source: "10.0.0.2:42001".parse().unwrap(),
+        target: "203.0.113.1:5004".parse().unwrap(),
+        tcp: false,
+    };
+    let (_q_tx, q_rx) = mpsc::channel(4);
+    let (_v_tx, v_rx) = mpsc::channel(4);
+    let (q_out, mut q_replies) = mpsc::channel(4);
+    let (v_out, mut v_replies) = mpsc::channel(4);
+    let drops = Arc::new(Drops::default());
+
+    let mut q_init = VecDeque::new();
+    q_init.push_back(b"q".to_vec());
+    let mut v_init = VecDeque::new();
+    v_init.push_back(b"v".to_vec());
+
+    let quic_task = tokio::spawn(run_udp_datagram_session(
+        core.clone(),
+        quic_flow,
+        1,
+        quic_session_io,
+        target.clone(),
+        q_init,
+        q_rx,
+        q_out,
+        drops.clone(),
+    ));
+    let voip_task = tokio::spawn(run_udp_datagram_session(
+        core.clone(),
+        voip_flow,
+        2,
+        voip_session_io,
+        target,
+        v_init,
+        v_rx,
+        v_out,
+        drops,
+    ));
+
+    // Both receive replies so they transition from unreplied (15s) to replied idle limits.
+    assert_eq!(q_replies.recv().await.unwrap().payload, b"q");
+    assert_eq!(v_replies.recv().await.unwrap().payload, b"v");
+
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        quic_task.is_finished(),
+        "hosted QUIC/443 session must expire after udp_quic_idle (30s)"
+    );
+    assert!(
+        !voip_task.is_finished(),
+        "hosted non-443 UDP session must stay alive past 30s"
+    );
+
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        voip_task.is_finished(),
+        "hosted non-443 UDP session must expire after udp_idle (60s)"
+    );
+
+    quic_task.await.unwrap().unwrap();
+    voip_task.await.unwrap().unwrap();
+    echo_task.abort();
+    BUDGET.set(None);
+}
+
 /// TUN benchmarks, ignored by default. Run with
 /// `cargo test --release -p clyntis-core tun_bench -- --ignored --nocapture --test-threads 1`.
 mod tun_bench {
@@ -934,5 +1350,134 @@ mod tun_bench {
             used.as_secs_f64() / wall.elapsed().as_secs_f64() * 100.0
         );
         running.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admit_routed_udp_enforces_per_source_before_global_eviction() {
+        let core = Core::new(
+            CoreConfig::parse(b"rules: ['MATCH,DIRECT']\n").unwrap(),
+            Arc::new(clyntis_platform::DefaultHooks),
+        )
+        .unwrap();
+        let (outgoing, _outgoing_rx) = mpsc::channel(8);
+        let device = PacketDevice {
+            incoming: VecDeque::new(),
+            outgoing,
+            mtu: 1500,
+        };
+        let (replies, _replies_rx) = mpsc::channel(8);
+        let budget = Budget::HOSTED;
+        let t0 = Instant::now();
+        let now = t0 + udp_table::QUIC_IDLE_EVICT_AFTER;
+        let source_a = IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 40001);
+        let source_b = IpEndpoint::new(IpAddress::v4(10, 0, 0, 3), 40002);
+        let route_for = |ip: [u8; 4], port: u16| crate::UdpRoute {
+            decision: crate::RouteDecision {
+                node: "Proxy".into(),
+                group: "Proxy".into(),
+                rule: "MATCH".into(),
+            },
+            route_target: Target::new(std::net::Ipv4Addr::from(ip).to_string(), port).unwrap(),
+            destination: Target::new(std::net::Ipv4Addr::from(ip).to_string(), port).unwrap(),
+        };
+        let udp_flow = |source: IpEndpoint, ip: [u8; 4], port: u16| Flow {
+            source,
+            target: IpEndpoint::new(IpAddress::v4(ip[0], ip[1], ip[2], ip[3]), port),
+            tcp: false,
+        };
+
+        // Case 1: Heavy source_a is at max_per_source with all-fresh replied flows
+        // while the global table is full and source_b has an evictable idle QUIC flow.
+        // source_a must be refused without evicting source_b's flow.
+        let mut udp = UdpTable::new(udp_table::DNS_RESERVE + 3, 2);
+        let mut direct_udp = direct_udp::DirectUdpTable::new(16);
+        let drops = Arc::new(Drops::default());
+        let mut tasks = JoinSet::new();
+
+        for port in [8001, 8002] {
+            let f = udp_flow(source_a, [203, 0, 113, 1], port);
+            let (tx, _rx) = mpsc::channel(4);
+            let g = udp.insert(f, false, t0, tx, |_| tasks.spawn(std::future::pending()));
+            udp.touch_reply(&f, g, now);
+        }
+        let b_idle = udp_flow(source_b, [203, 0, 113, 2], 443);
+        let (tx, _rx) = mpsc::channel(4);
+        let g_b = udp.insert(b_idle, false, t0, tx, |_| {
+            tasks.spawn(std::future::pending())
+        });
+        udp.touch_reply(&b_idle, g_b, t0);
+
+        let a_blocked = udp_flow(source_a, [203, 0, 113, 1], 8003);
+        let mut packets = VecDeque::new();
+        packets.push_back(b"blocked".to_vec());
+        admit_routed_udp_session(
+            &core,
+            &device,
+            &mut udp,
+            &mut direct_udp,
+            a_blocked,
+            route_for([203, 0, 113, 1], 8003),
+            packets,
+            false,
+            now,
+            budget,
+            &replies,
+            &drops,
+            &mut tasks,
+        );
+        assert_eq!(drops.evicted.load(Ordering::Relaxed), 0);
+        assert_eq!(drops.sessions.load(Ordering::Relaxed), 1);
+        assert!(udp.flows.contains_key(&b_idle));
+        assert!(!udp.flows.contains_key(&a_blocked));
+        tasks.abort_all();
+        while tasks.try_join_next().is_some() {}
+
+        // Case 2: Heavy source_a has an unreplied flow of its own while the global
+        // table is full and source_b has an evictable idle QUIC flow.
+        // Only source_a's own unreplied flow is evicted (no double eviction).
+        let mut udp = UdpTable::new(udp_table::DNS_RESERVE + 3, 2);
+        let drops = Arc::new(Drops::default());
+        let a_fresh = udp_flow(source_a, [203, 0, 113, 1], 8001);
+        let a_unreplied = udp_flow(source_a, [203, 0, 113, 1], 8002);
+        let (tx, _rx) = mpsc::channel(4);
+        let g_fresh = udp.insert(a_fresh, false, t0, tx, |_| {
+            tasks.spawn(std::future::pending())
+        });
+        udp.touch_reply(&a_fresh, g_fresh, now);
+        let (tx, _rx) = mpsc::channel(4);
+        udp.insert(a_unreplied, false, t0, tx, |_| {
+            tasks.spawn(std::future::pending())
+        });
+        let (tx, _rx) = mpsc::channel(4);
+        let g_b = udp.insert(b_idle, false, t0, tx, |_| {
+            tasks.spawn(std::future::pending())
+        });
+        udp.touch_reply(&b_idle, g_b, t0);
+
+        let a_new = udp_flow(source_a, [203, 0, 113, 1], 8004);
+        let mut packets = VecDeque::new();
+        packets.push_back(b"ok".to_vec());
+        admit_routed_udp_session(
+            &core,
+            &device,
+            &mut udp,
+            &mut direct_udp,
+            a_new,
+            route_for([203, 0, 113, 1], 8004),
+            packets,
+            false,
+            now,
+            budget,
+            &replies,
+            &drops,
+            &mut tasks,
+        );
+        assert_eq!(drops.evicted.load(Ordering::Relaxed), 1);
+        assert_eq!(drops.sessions.load(Ordering::Relaxed), 0);
+        assert!(!udp.flows.contains_key(&a_unreplied));
+        assert!(udp.flows.contains_key(&b_idle));
+        assert!(udp.flows.contains_key(&a_new));
+        tasks.abort_all();
+        while tasks.try_join_next().is_some() {}
     }
 }

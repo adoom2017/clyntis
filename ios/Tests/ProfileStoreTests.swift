@@ -259,4 +259,19 @@ final class ProfileStoreTests: XCTestCase {
         XCTAssertEqual((snapshot["selections"] as? [String: String])?["Route"], "REJECT")
         XCTAssertEqual(snapshot["stopped"] as? Bool, false)
     }
+
+    func testWakeClearsIdlePoolsOnRunningSessionAndFailsAfterClose() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = Data("rules: ['MATCH,DIRECT']\n".utf8)
+        try await Task.detached {
+            let session = try CoreSession(configuration: source, directory: root)
+            defer { session.close() }
+            try session.start()
+            try session.wake()
+            session.close()
+            XCTAssertThrowsError(try session.wake())
+        }.value
+    }
 }

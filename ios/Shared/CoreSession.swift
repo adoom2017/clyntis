@@ -39,6 +39,7 @@ final class CoreSession {
     deinit { _ = close() }
     func start() throws { try Self.check(meta_start_v1(try currentHandle())) }
     func networkChanged() throws { try Self.check(meta_network_changed_v1(try currentHandle())) }
+    func wake() throws { try Self.check(meta_wake_v1(try currentHandle())) }
     /// Queues the network policy update and any egress reconnect together.
     func reportNetwork(_ json: Data, reconnect: Bool) throws {
         let handle = try currentHandle()

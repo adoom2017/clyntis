@@ -180,6 +180,10 @@ int32_t meta_close_connections_v1(meta_handle handle);
  * relays and paths in the background; changes in quick succession are
  * handled together). Fails only for an unknown or stopped core. */
 int32_t meta_network_changed_v1(meta_handle handle);
+/* The host woke from sleep. Returns at once (the core clears idle DNS/proxy
+ * connection pools in the background without closing active TCP streams).
+ * Fails only for an unknown or stopped core. */
+int32_t meta_wake_v1(meta_handle handle);
 /* What the host knows of the device network, as UTF-8 JSON:
  * {"type":"wifi"|"cellular"|"wired","ssid":"...","addresses":["192.168.2.7"],
  * "gateways":["192.168.2.1"]}, every field optional. The configuration's
