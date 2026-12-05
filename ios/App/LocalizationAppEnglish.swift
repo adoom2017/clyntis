@@ -192,6 +192,7 @@ let appEnglishText: [String: String] = [
     "规则": "Rule",
     "全局": "Global",
     "自定义规则": "Custom rules",
+    "全局网络判断": "Global network conditions",
     "跟随配置": "Follows the profile",
     "已修改": "Changed",
     "已开启": "On",

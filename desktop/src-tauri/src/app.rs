@@ -373,6 +373,7 @@ impl Desktop {
         let allow = |s: &Settings| s.overrides.adblock.as_ref().map(|a| a.allow.clone());
         let allow_changed = allow(&settings) != allow(&previous);
         let runtime_changed = settings.capture != previous.capture
+            || settings.network_yaml != previous.network_yaml
             || settings.mixed_port != previous.mixed_port
             || settings.allow_lan != previous.allow_lan
             || settings.auto_dns != previous.auto_dns
@@ -455,7 +456,7 @@ impl Desktop {
         let mut allow = if let Some(allow) = &op.yaml_adblock_allow {
             allow.clone()
         } else if let Some((profile, _)) = &op.active {
-            profiles::validate(&profile.yaml)?.adblock.allow
+            self.store.validate_source(&profile.yaml)?.adblock.allow
         } else {
             Vec::new()
         };
@@ -526,7 +527,12 @@ impl Desktop {
         let (targets, skipped) = match &profile {
             Some(profile) => (
                 clyntis_config::custom::targets(&profile.yaml)?,
-                clyntis_config::custom::apply(&profile.yaml, &rules)?.skipped,
+                clyntis_config::custom::apply_with_networks(
+                    &profile.yaml,
+                    &rules,
+                    &self.store.settings()?.network_yaml,
+                )?
+                .skipped,
             ),
             None => (vec!["DIRECT".into(), "REJECT".into()], vec![]),
         };
@@ -570,7 +576,9 @@ impl Desktop {
             .as_deref()
             .with_context(|| tr!("该配置不是订阅", "This profile is not a subscription"))?;
         let before = (profile.yaml.clone(), profile.pending.clone());
-        let downloaded = profiles::download(url, profile.password.as_deref()).await;
+        let downloaded = profiles::download_source(url)
+            .await
+            .and_then(|source| profiles::subscription_yaml(&source, profile.password.as_deref()));
         // Re-read under the operation lock, so a concurrent edit/delete is never overwritten.
         let _op = self.operation.lock().await;
         let mut profile = self.store.get(id)?;
@@ -583,7 +591,10 @@ impl Desktop {
             )
         );
         profile.last_checked = clyntis_desktop_model::now();
-        match downloaded {
+        match downloaded.and_then(|yaml| {
+            self.store.validate_source(&yaml)?;
+            Ok(yaml)
+        }) {
             Ok(yaml) => {
                 profile.pending = (yaml != profile.yaml).then_some(yaml);
                 profile.last_error = None;
@@ -614,7 +625,7 @@ impl Desktop {
                 .clone()
                 .with_context(|| tr!("没有待应用更新", "No pending update"))?
         };
-        profiles::validate(&yaml)?;
+        self.store.validate_source(&yaml)?;
         let old = profile.yaml.clone();
         profile.yaml = yaml;
         profile.previous = Some(old);
@@ -921,7 +932,6 @@ pub async fn publish_encrypted(
 }
 #[tauri::command]
 pub async fn save_profile(state: State<'_, Desktop>, id: Uuid, yaml: String) -> Reply<()> {
-    profiles::validate(&yaml).map_err(error)?;
     let _guard = state.operation.lock().await;
     let mut profile = state.store.get(id).map_err(error)?;
     profile.pending = Some(yaml);

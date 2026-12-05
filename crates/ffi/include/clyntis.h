@@ -59,10 +59,18 @@ int32_t meta_decrypt_config_v1(const uint8_t *config, size_t length,
 int32_t meta_encrypt_config_v1(const uint8_t *config, size_t length,
     const uint8_t *password, size_t password_length,
     uint8_t *buffer, size_t capacity, size_t *output_length);
+/* As above, resolving source references against the optional global network YAML.
+ * Defaults are used only for validation, never included in the output. */
+int32_t meta_decrypt_config_v2(const uint8_t *config, size_t length,
+    const uint8_t *password, size_t password_length, const uint8_t *network_yaml, size_t network_length,
+    uint8_t *buffer, size_t capacity, size_t *output_length);
+int32_t meta_encrypt_config_v2(const uint8_t *config, size_t length,
+    const uint8_t *password, size_t password_length, const uint8_t *network_yaml, size_t network_length,
+    uint8_t *buffer, size_t capacity, size_t *output_length);
 /* Custom rules: user rules outside any profile, matched before its own.
  * validate: syntax of one UTF-8 rule line (MATCH refused).
  * targets: JSON array of names usable as a rule target in config.
- * apply: rules is a JSON array of strings; writes JSON
+ * apply: rules is a JSON array of strings or {"rules":[...],"networkYaml":"..."}; writes JSON
  *   {"yaml":"...","skipped":[{"rule":"...","reason":"..."}]} with the usable
  *   rules prepended; rules whose target/provider the profile lacks are skipped.
  * targets/apply follow the caller-buffer/size-query contract. */

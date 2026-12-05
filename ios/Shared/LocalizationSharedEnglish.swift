@@ -10,6 +10,7 @@ let sharedEnglishText: [String: String] = [
     "无法读取内核结果。": "Cannot read the core's result.",
     "内核结果变化过快，请重试。": "The core's result changed too quickly; try again.",
     "自定义规则不能超过 {maximum} 条。": "No more than {maximum} custom rules.",
+    "全局网络判断配置不能超过 1 MB。": "Global network conditions cannot exceed 1 MiB.",
     "第 {index} 条规则「{rule}」：{localizedDescription}": "Rule {index} “{rule}”: {localizedDescription}",
     "无法访问共享配置，请检查 App Group 签名配置。": "Cannot access shared profiles; check the App Group signing configuration.",
     "配置索引与目录不一致。": "The profile index does not match the folder.",

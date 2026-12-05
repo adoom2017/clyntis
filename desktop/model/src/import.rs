@@ -77,8 +77,9 @@ fn known_fields<T: DeserializeOwned>(
     }
 }
 
-fn valid(value: &Value) -> bool {
-    serde_yaml::to_string(value).is_ok_and(|yaml| crate::profiles::validate(&yaml).is_ok())
+fn valid(value: &Value, networks: &HashSet<String>) -> bool {
+    serde_yaml::to_string(value)
+        .is_ok_and(|yaml| crate::profiles::validate_with_networks(&yaml, networks).is_ok())
 }
 
 // Try complete subtrees first so mutually dependent options remain together.
@@ -88,6 +89,7 @@ fn settings(
     accepted: &mut Value,
     path: &mut Vec<Value>,
     warnings: &mut Vec<ImportWarning>,
+    networks: &HashSet<String>,
 ) {
     let mut trial = accepted.clone();
     let mut slot = &mut trial;
@@ -95,7 +97,7 @@ fn settings(
         slot = &mut slot[key.clone()];
     }
     *slot = value.clone();
-    if valid(&trial) {
+    if valid(&trial, networks) {
         *accepted = trial;
         return;
     }
@@ -110,7 +112,7 @@ fn settings(
                     slot = &mut slot[key.clone()];
                 }
                 *slot = child.clone();
-                if valid(&trial) {
+                if valid(&trial, networks) {
                     *accepted = trial;
                 } else {
                     deferred.push((key, child));
@@ -120,7 +122,7 @@ fn settings(
             // Retry after sibling settings (e.g. controller secret) are present.
             for (key, child) in deferred {
                 path.push(key.clone());
-                settings(child, accepted, path, warnings);
+                settings(child, accepted, path, warnings, networks);
                 path.pop();
             }
         }
@@ -140,7 +142,7 @@ fn settings(
                 let mut candidate = kept.clone();
                 candidate.push(item.clone());
                 *slot = Value::Sequence(candidate.clone());
-                if valid(&trial) {
+                if valid(&trial, networks) {
                     *accepted = trial;
                     kept = candidate;
                 } else {
@@ -167,6 +169,13 @@ fn settings(
 }
 
 pub fn compatible_yaml(yaml: &str) -> Result<(String, Vec<ImportWarning>)> {
+    compatible_with_networks(yaml, &HashSet::new())
+}
+
+pub(crate) fn compatible_with_networks(
+    yaml: &str,
+    networks: &HashSet<String>,
+) -> Result<(String, Vec<ImportWarning>)> {
     ensure!(
         yaml.len() <= crate::CONFIG_LIMIT,
         "{}",
@@ -178,7 +187,7 @@ pub fn compatible_yaml(yaml: &str) -> Result<(String, Vec<ImportWarning>)> {
         .as_mapping()
         .with_context(|| tr!("配置必须是 YAML 对象", "The profile must be a YAML mapping"))?
         .clone();
-    if crate::profiles::validate(yaml).is_ok() {
+    if crate::profiles::validate_with_networks(yaml, networks).is_ok() {
         return Ok((yaml.into(), vec![]));
     }
     let mut warnings = vec![];
@@ -191,8 +200,21 @@ pub fn compatible_yaml(yaml: &str) -> Result<(String, Vec<ImportWarning>)> {
     // such as an external controller and its secret as one complete subtree.
     let _ = known_fields::<Config>(&mut source, "", &mut warnings);
     let mut output = Value::Mapping(Mapping::new());
-    settings(&source, &mut output, &mut vec![], &mut warnings);
-    let mut config = Config::parse(serde_yaml::to_string(&output)?.as_bytes())?;
+    settings(&source, &mut output, &mut vec![], &mut warnings, networks);
+    let mut config =
+        crate::profiles::validate_with_networks(&serde_yaml::to_string(&output)?, networks)?;
+    // Do not silently discard a DNS policy because its selector is misspelled.
+    if let Some(entries) = source.get("network-overrides").and_then(Value::as_sequence) {
+        for (i, entry) in entries.iter().enumerate() {
+            if let Some(selector) = entry.get("network").and_then(Value::as_str) {
+                let name = selector.strip_prefix('!').unwrap_or(selector);
+                ensure!(
+                    config.networks.contains_key(name) || networks.contains(name),
+                    "network-overrides[{i}].network: no network named {name:?} in networks"
+                );
+            }
+        }
+    }
     let base = config.clone();
     let mut names: HashSet<String> = ["DIRECT", "REJECT", "GLOBAL"].map(String::from).into();
     let mut kept = vec![];
@@ -218,7 +240,9 @@ pub fn compatible_yaml(yaml: &str) -> Result<(String, Vec<ImportWarning>)> {
         if !matches!(
             proxy.kind,
             ProxyKind::Vless | ProxyKind::Hysteria2 | ProxyKind::Tailscale
-        ) || trial.validate().is_err()
+        ) || trial
+            .validate_with_external_networks(|n| networks.contains(n))
+            .is_err()
             || !names.insert(proxy.name.clone())
         {
             warn(
@@ -403,7 +427,7 @@ pub fn compatible_yaml(yaml: &str) -> Result<(String, Vec<ImportWarning>)> {
         output["rules"] = Value::Sequence(kept);
     }
     let yaml = serde_yaml::to_string(&output)?;
-    crate::profiles::validate(&yaml)
+    crate::profiles::validate_with_networks(&yaml, networks)
         .with_context(|| tr!("无法生成兼容配置", "Cannot produce a compatible profile"))?;
     Ok((yaml, warnings))
 }

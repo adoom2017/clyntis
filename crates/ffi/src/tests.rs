@@ -659,6 +659,52 @@ fn custom_rules_validate_list_targets_and_apply() {
         clyntis_config::Config::parse(applied["yaml"].as_str().unwrap().as_bytes()).unwrap();
     assert_eq!(merged.rules, ["DOMAIN,ads.test,REJECT", "MATCH,Auto"]);
     assert_eq!(applied["skipped"][0]["rule"], "DOMAIN,x.test,Gone");
+
+    let with_networks = br#"{"rules":["NETWORK-NAME,home,DIRECT","NETWORK-NAME,missing,DIRECT"],"networkYaml":"networks:\n  home:\n    ssid: SDC\n"}"#;
+    assert_eq!(
+        unsafe {
+            meta_custom_rules_apply_v1(
+                config.as_ptr(),
+                config.len(),
+                with_networks.as_ptr(),
+                with_networks.len(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut length,
+            )
+        },
+        OK
+    );
+    let applied: serde_json::Value = serde_json::from_slice(&buffer[..length]).unwrap();
+    let merged =
+        clyntis_config::Config::parse(applied["yaml"].as_str().unwrap().as_bytes()).unwrap();
+    assert!(merged.networks.contains_key("home"));
+    assert_eq!(merged.rules, ["NETWORK-NAME,home,DIRECT", "MATCH,Auto"]);
+    assert_eq!(applied["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!(applied["skipped"][0]["rule"], "NETWORK-NAME,missing,DIRECT");
+
+    for (input, expected) in [
+        (r#"{"networkYaml":"networks: {home: {ssid: SDC}}"}"#, OK),
+        (r#"{"network_yaml":"networks: {home: {ssid: SDC}}"}"#, ERROR),
+        (r#"{"rules":[],"networkYAML":""}"#, ERROR),
+        (r#"{"rule":[]}"#, ERROR),
+    ] {
+        assert_eq!(
+            unsafe {
+                meta_custom_rules_apply_v1(
+                    config.as_ptr(),
+                    config.len(),
+                    input.as_ptr(),
+                    input.len(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut length,
+                )
+            },
+            expected,
+            "{input}"
+        );
+    }
 }
 
 #[test]

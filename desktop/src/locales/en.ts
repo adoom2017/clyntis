@@ -279,6 +279,10 @@ export const en: Record<string, string> = {
   暂无连接: "No connections",
   "{count} 个连接": "{count} connections",
   自定义规则: "Custom rules",
+  全局网络判断: "Global network conditions",
+  "网络判断 YAML": "Network conditions YAML",
+  "仅填写 networks 与 network-overrides，对所有配置生效；配置中已定义的同名网络与条件优先。":
+    "Enter only networks and network-overrides. Applies to every profile; definitions in a profile keep priority.",
   规则类型: "Rule type",
   规则值: "Rule value",
   目标: "Target",

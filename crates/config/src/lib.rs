@@ -514,6 +514,14 @@ impl Config {
         self.validate()
     }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_with_external_networks(bytes, |_| false)
+    }
+    /// Validate a source profile before the app supplies its global network definitions.
+    /// The returned configuration contains only networks defined by the profile.
+    pub fn parse_with_external_networks(
+        bytes: &[u8],
+        external: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
         ensure!(
             bytes.len() <= 16 * 1024 * 1024,
             "configuration exceeds 16 MiB"
@@ -543,10 +551,13 @@ impl Config {
             cfg.log_level.clone_from(&cfg.log.log_level);
         }
         auto::apply_defaults_from_presence(&mut cfg, &presence);
-        cfg.validate()?;
+        cfg.validate_with_external_networks(external)?;
         Ok(cfg)
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_external_networks(|_| false)
+    }
+    pub fn validate_with_external_networks(&self, external: impl Fn(&str) -> bool) -> Result<()> {
         self.adblock.validate()?;
         self.rewrite.validate()?;
         ensure!(
@@ -844,7 +855,7 @@ impl Config {
             );
             let mut unknown = None;
             rule.matcher.networks(&mut |network| {
-                if !self.networks.contains_key(&network.name) {
+                if !self.networks.contains_key(&network.name) && !external(&network.name) {
                     unknown = Some(network.name.clone());
                 }
             });
@@ -930,7 +941,7 @@ impl Config {
         for (index, entry) in self.network_overrides.iter().enumerate() {
             let (name, _) = entry.target();
             ensure!(
-                self.networks.contains_key(name),
+                self.networks.contains_key(name) || external(name),
                 "network-overrides[{index}].network: no network named {name:?} in networks"
             );
             for value in entry.nameserver_policy.values() {

@@ -191,6 +191,35 @@ pub unsafe extern "C" fn meta_decrypt_config_v1(
     capacity: usize,
     length: *mut usize,
 ) -> i32 {
+    unsafe {
+        meta_decrypt_config_v2(
+            data,
+            len,
+            password,
+            password_len,
+            std::ptr::null(),
+            0,
+            buffer,
+            capacity,
+            length,
+        )
+    }
+}
+
+/// # Safety
+/// Same as v1; the additional optional input contains global network YAML.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn meta_decrypt_config_v2(
+    data: *const u8,
+    len: usize,
+    password: *const u8,
+    password_len: usize,
+    network_yaml: *const u8,
+    network_len: usize,
+    buffer: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
     boundary(|| {
         ensure!(!length.is_null(), "output length is required");
         unsafe { *length = 0 };
@@ -211,9 +240,13 @@ pub unsafe extern "C" fn meta_decrypt_config_v1(
             "decrypted configuration is empty or exceeds 16 MiB"
         );
         // The legacy format has no authentication tag. Never expose unvalidated plaintext.
-        clyntis_config::Config::parse(&plaintext).map_err(|_| {
-            anyhow::anyhow!("cannot decrypt configuration: check password and format")
-        })?;
+        let networks = clyntis_config::custom::network_names(std::str::from_utf8(unsafe {
+            input(network_yaml, network_len)?
+        })?)?;
+        clyntis_config::Config::parse_with_external_networks(&plaintext, |n| networks.contains(n))
+            .map_err(|_| {
+                anyhow::anyhow!("cannot decrypt configuration: check password and format")
+            })?;
         unsafe { output(&plaintext, buffer, capacity, length) }
     })
 }
@@ -230,6 +263,35 @@ pub unsafe extern "C" fn meta_encrypt_config_v1(
     capacity: usize,
     length: *mut usize,
 ) -> i32 {
+    unsafe {
+        meta_encrypt_config_v2(
+            data,
+            len,
+            password,
+            password_len,
+            std::ptr::null(),
+            0,
+            buffer,
+            capacity,
+            length,
+        )
+    }
+}
+
+/// # Safety
+/// Same as v1; the additional optional input contains global network YAML.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn meta_encrypt_config_v2(
+    data: *const u8,
+    len: usize,
+    password: *const u8,
+    password_len: usize,
+    network_yaml: *const u8,
+    network_len: usize,
+    buffer: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
     boundary(|| {
         ensure!(!length.is_null(), "output length is required");
         unsafe { *length = 0 };
@@ -238,7 +300,10 @@ pub unsafe extern "C" fn meta_encrypt_config_v1(
         let password = std::str::from_utf8(unsafe { input(password, password_len)? })?;
         ensure!(!password.is_empty(), "password is required");
         // Refuse to produce an export that could never be imported again.
-        clyntis_config::Config::parse(plaintext)?;
+        let networks = clyntis_config::custom::network_names(std::str::from_utf8(unsafe {
+            input(network_yaml, network_len)?
+        })?)?;
+        clyntis_config::Config::parse_with_external_networks(plaintext, |n| networks.contains(n))?;
         let encoded = clyntis_config::crypto::encrypt(plaintext, password)?;
         unsafe { output(encoded.as_bytes(), buffer, capacity, length) }
     })
@@ -309,7 +374,7 @@ pub unsafe extern "C" fn meta_custom_rule_targets_v1(
     })
 }
 
-/// Prepend custom rules (`rules`: JSON array of strings) to `config`. Writes
+/// Apply custom rules (a JSON array or an object with `rules` and `networkYaml`) to `config`. Writes
 /// JSON `{"yaml": "...", "skipped": [{"rule": "...", "reason": "..."}]}`;
 /// rules the profile cannot use are skipped rather than failing it.
 ///
@@ -332,8 +397,26 @@ pub unsafe extern "C" fn meta_custom_rules_apply_v1(
         unsafe {
             cached_output(key, CONFIG_LIMIT, buffer, capacity, length, || {
                 let yaml = std::str::from_utf8(yaml_bytes)?;
-                let rules: Vec<String> = serde_json::from_slice(rules_bytes)?;
-                let applied = clyntis_config::custom::apply(yaml, &rules)?;
+                #[derive(serde::Deserialize)]
+                #[serde(untagged, deny_unknown_fields)]
+                enum Input {
+                    Rules(Vec<String>),
+                    WithNetworks {
+                        #[serde(default)]
+                        rules: Vec<String>,
+                        #[serde(default, rename = "networkYaml")]
+                        network_yaml: String,
+                    },
+                }
+                let (rules, network_yaml) = match serde_json::from_slice(rules_bytes)? {
+                    Input::Rules(rules) => (rules, String::new()),
+                    Input::WithNetworks {
+                        rules,
+                        network_yaml,
+                    } => (rules, network_yaml),
+                };
+                let applied =
+                    clyntis_config::custom::apply_with_networks(yaml, &rules, &network_yaml)?;
                 let value = serde_json::json!({"yaml": applied.yaml, "skipped": applied.skipped});
                 Ok(serde_json::to_vec(&value)?)
             })

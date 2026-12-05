@@ -2,7 +2,7 @@
 //! profile's own rules, so they take priority over it on every platform.
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
-use serde_yaml::Value;
+use serde_yaml::{Mapping, Value};
 use std::collections::HashSet;
 
 /// At most this many custom rules; each is a single rule line.
@@ -71,6 +71,73 @@ pub fn targets(yaml: &str) -> Result<Vec<String>> {
 /// target or rule provider the profile lacks is skipped with a reason, so a
 /// rule written for one profile never prevents another from starting.
 pub fn apply(yaml: &str, rules: &[String]) -> Result<Applied> {
+    apply_with_networks(yaml, rules, "")
+}
+
+/// An independent, validated fragment from the app, never written to the subscription.
+pub fn network_fragment(text: &str) -> Result<Mapping> {
+    if text.trim().is_empty() {
+        return Ok(Mapping::new());
+    }
+    let fragment = match serde_yaml::from_str::<Value>(text)? {
+        Value::Null => return Ok(Mapping::new()),
+        Value::Mapping(fragment) => fragment,
+        _ => bail!("network conditions must be a YAML mapping"),
+    };
+    ensure!(
+        fragment
+            .keys()
+            .all(|key| matches!(key.as_str(), Some("networks" | "network-overrides"))),
+        "only networks and network-overrides are accepted"
+    );
+    crate::Config::parse(text.as_bytes())?;
+    Ok(fragment)
+}
+
+/// Known external references when validating a source document without modifying it.
+pub fn network_names(text: &str) -> Result<HashSet<String>> {
+    let fragment = network_fragment(text)?;
+    Ok(fragment
+        .get("networks")
+        .and_then(Value::as_mapping)
+        .into_iter()
+        .flat_map(|networks| networks.keys())
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect())
+}
+
+fn merge_networks(profile: &mut Mapping, mut fragment: Mapping) -> Result<()> {
+    if let Some(Value::Mapping(networks)) = fragment.remove("networks") {
+        let existing = profile
+            .entry("networks".into())
+            .or_insert_with(|| Value::Mapping(Mapping::new()))
+            .as_mapping_mut()
+            .context("networks must be a mapping")?;
+        for (name, conditions) in networks {
+            existing.entry(name).or_insert(conditions);
+        }
+    }
+    if let Some(Value::Sequence(overrides)) = fragment.remove("network-overrides") {
+        let existing = profile
+            .entry("network-overrides".into())
+            .or_insert_with(|| Value::Sequence(vec![]))
+            .as_sequence_mut()
+            .context("network-overrides must be a list")?;
+        let profile_selectors: HashSet<String> = existing
+            .iter()
+            .filter_map(|entry| entry.get("network")?.as_str().map(str::to_owned))
+            .collect();
+        existing.extend(overrides.into_iter().filter(|entry| {
+            entry
+                .get("network")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !profile_selectors.contains(name))
+        }));
+    }
+    Ok(())
+}
+
+pub fn apply_with_networks(yaml: &str, rules: &[String], network_yaml: &str) -> Result<Applied> {
     ensure!(
         rules.len() <= MAX_RULES,
         "no more than {MAX_RULES} custom rules"
@@ -84,6 +151,10 @@ pub fn apply(yaml: &str, rules: &[String]) -> Result<Applied> {
     let map = document
         .as_mapping_mut()
         .context("the profile must be a YAML mapping")?;
+    let fragment = network_fragment(network_yaml)?;
+    if !fragment.is_empty() {
+        merge_networks(map, fragment)?;
+    }
     let providers: HashSet<String> = map
         .get("rule-providers")
         .and_then(Value::as_mapping)
@@ -107,6 +178,20 @@ pub fn apply(yaml: &str, rules: &[String]) -> Result<Applied> {
             continue;
         }
         let parsed = crate::rule::Rule::parse(rule)?;
+        let mut missing_network = None;
+        parsed.matcher.networks(&mut |network| {
+            if map
+                .get("networks")
+                .and_then(|networks| networks.get(network.name.as_str()))
+                .is_none()
+            {
+                missing_network = Some(network.name.clone());
+            }
+        });
+        if let Some(name) = missing_network {
+            skipped.push(skip(format!("the profile has no network named {name:?}")));
+            continue;
+        }
         if !names.contains(&parsed.target) {
             skipped.push(skip(format!(
                 "the profile has no proxy or group \"{}\"",
@@ -211,6 +296,79 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn network_defaults_preserve_profile_priority_and_auto_routing() {
+        let defaults = r#"
+networks:
+  home: {ssid: SDC, subnet: 192.168.2.0/24}
+network-overrides:
+  - network: home
+    nameserver-policy: {'*.example.test': 192.168.2.50}
+    hosts: {pi5: 192.168.2.99}
+  - network: '!home'
+    hosts: {nas.example.test: 192.168.2.181}
+"#;
+        let auto = "proxies: [{name: ts, type: tailscale}]";
+        let rule = "NETWORK-NAME,home,DIRECT".to_owned();
+        let with_defaults =
+            apply_with_networks(auto, std::slice::from_ref(&rule), defaults).unwrap();
+        assert!(with_defaults.skipped.is_empty());
+        let cfg = crate::Config::parse(with_defaults.yaml.as_bytes()).unwrap();
+        assert_eq!(cfg.network_overrides.len(), 2);
+        assert_eq!(
+            cfg.network_overrides[0].hosts["pi5"].values(),
+            ["192.168.2.99"]
+        );
+        assert_eq!(
+            cfg.network_overrides[0].nameserver_policy["*.example.test"].values(),
+            ["192.168.2.50"]
+        );
+        assert_eq!(cfg.rules[0], rule);
+        assert_eq!(cfg.rules.last().unwrap(), "MATCH,DIRECT");
+
+        let manual = "networks: {office: {type: wired}, home: {ssid: Profile}}\nnetwork-overrides: [{network: home, hosts: {pi5: 10.0.0.5}}]\nrules: ['MATCH,REJECT']";
+        let applied = apply_with_networks(manual, &[], defaults).unwrap();
+        let cfg = crate::Config::parse(applied.yaml.as_bytes()).unwrap();
+        assert!(cfg.networks.contains_key("office"));
+        assert_eq!(
+            cfg.networks["home"].ssid.as_ref().unwrap().values(),
+            ["Profile"]
+        );
+        assert!(cfg.networks["home"].subnet.is_none());
+        assert_eq!(cfg.network_overrides[0].hosts["pi5"].values(), ["10.0.0.5"]);
+        assert_eq!(cfg.network_overrides[1].network, "!home");
+        assert_eq!(cfg.network_overrides.len(), 2);
+        assert_eq!(cfg.rules, ["MATCH,REJECT"]);
+    }
+
+    #[test]
+    fn network_defaults_reject_invalid_input() {
+        for text in [
+            "rules: []",
+            "networks: {home: {subnet: bad}}",
+            "network-overrides: [{network: missing}]",
+        ] {
+            assert!(network_fragment(text).is_err(), "{text}");
+        }
+        assert!(network_fragment("").unwrap().is_empty());
+        assert!(network_fragment("# home\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn network_name_rules_skip_when_undefined_and_keep_when_global() {
+        let profile = "proxies: [{name: ts, type: tailscale}]";
+        let rule = "NETWORK-NAME,missing,DIRECT".to_owned();
+        let skipped = apply_with_networks(profile, std::slice::from_ref(&rule), "").unwrap();
+        assert_eq!(skipped.skipped.len(), 1);
+        assert!(skipped.skipped[0].reason.contains("missing"));
+
+        let defaults = "networks:\n  missing:\n    type: wifi\n";
+        let kept = apply_with_networks(profile, std::slice::from_ref(&rule), defaults).unwrap();
+        assert!(kept.skipped.is_empty());
+        let cfg = crate::Config::parse(kept.yaml.as_bytes()).unwrap();
+        assert_eq!(cfg.rules[0], rule);
     }
 
     #[test]

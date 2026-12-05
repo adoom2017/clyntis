@@ -363,6 +363,18 @@ are rejected when the profile loads.
 
 ### `network-overrides`
 
+Desktop and iOS also accept a reusable YAML fragment under **Custom rules →
+Global network conditions**. Paste the top-level `networks` and
+`network-overrides` there once. The app stores it separately from subscriptions
+and applies it to every profile, including auto-routed profiles. Network names
+already defined in the profile keep their entire definition. Profile overrides
+stay first; global entries are appended only for selectors the profile omits
+(`home` and `!home` are separate selectors). Clearing the fragment removes
+these defaults. A profile may reference a globally defined name in its own
+overrides or `NETWORK-NAME` rules without declaring it again. These references
+are checked on import and update; the global definitions are not written into
+the subscription. Reconnect an active iOS tunnel after saving.
+
 A list of entries, each with a `network` and any of `hosts` and
 `nameserver-policy` (same syntax as the global `hosts` and
 `dns.nameserver-policy`). `network: '!home'` applies on any network except

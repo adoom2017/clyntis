@@ -332,7 +332,7 @@ final class AppModel {
     private func add(name: String, configuration: Data, in store: ProfileStore) async throws {
         let profile = try await Task.detached {
             try store.add(name: name, configuration: configuration) { bytes, _ in
-                try CoreSession.validate(configuration: bytes)
+                try CustomRules.validateSource(bytes)
             }
         }.value
         profiles = try store.profiles()
@@ -596,7 +596,7 @@ final class AppModel {
     func skippedCustomRules() -> [String: String] {
         guard let store, let selected, !customRules.isEmpty,
               let configuration = try? store.configuration(for: selected.id),
-              let (_, skipped) = try? CoreSession.applyRules(customRules, to: configuration) else { return [:] }
+              let (_, skipped) = try? CustomRules.applied(to: configuration) else { return [:] }
         return Dictionary(skipped.map { ($0.rule, $0.reason) }, uniquingKeysWith: { first, _ in first })
     }
 
@@ -623,7 +623,7 @@ final class AppModel {
         let data = Data(text.utf8)
         try await Task.detached {
             _ = try store.replaceConfiguration(profile.id, with: data) { bytes, _ in
-                try CoreSession.validate(configuration: bytes)
+                try CustomRules.validateSource(bytes)
             }
         }.value
         Diagnostics.app.info("profile \(profile.id.uuidString): configuration edited (\(data.count) bytes)")
@@ -644,7 +644,7 @@ final class AppModel {
         try await Task.detached {
             let plaintext = try RemoteConfigImporter.plaintext(body, password: password)
             _ = try store.replaceConfiguration(profile.id, with: plaintext) { bytes, _ in
-                try CoreSession.validate(configuration: bytes)
+                try CustomRules.validateSource(bytes)
             }
         }.value
         Diagnostics.app.info("profile \(profile.id.uuidString): updated from \(url.host ?? "link") (\(body.count) bytes)")

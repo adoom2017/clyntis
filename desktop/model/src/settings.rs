@@ -26,6 +26,7 @@ pub struct Settings {
     pub auto_connect: bool,
     pub auto_check_updates: bool,
     pub subscription_interval_hours: u16,
+    pub network_yaml: String,
     /// Values chosen here replace the profile's own (log level, IPv6, sniffing).
     pub overrides: clyntis_config::overrides::Overrides,
 }
@@ -43,12 +44,21 @@ impl Default for Settings {
             auto_connect: false,
             auto_check_updates: true,
             subscription_interval_hours: 24,
+            network_yaml: String::new(),
             overrides: Default::default(),
         }
     }
 }
 impl Settings {
     pub fn validate(&self) -> Result<()> {
+        self.validate_fields()?;
+        clyntis_config::custom::network_fragment(&self.network_yaml)?;
+        Ok(())
+    }
+    pub(crate) fn network_names(&self) -> Result<std::collections::HashSet<String>> {
+        clyntis_config::custom::network_names(&self.network_yaml)
+    }
+    pub(crate) fn validate_fields(&self) -> Result<()> {
         ensure!(
             self.mixed_port >= 1024,
             "{}",

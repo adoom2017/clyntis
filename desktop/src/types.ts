@@ -10,6 +10,7 @@ export type Status =
   | "recovering"
   | "failed";
 export interface Settings {
+  networkYaml?: string;
   capture: Capture;
   mixedPort: number;
   allowLan: boolean;

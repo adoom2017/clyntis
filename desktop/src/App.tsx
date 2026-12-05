@@ -373,7 +373,13 @@ export default function App() {
             />
           )}
           {page === "rules" && (
-            <RulesPage busy={disabled} running={running} confirm={setModal} />
+            <RulesPage
+              busy={disabled}
+              running={running}
+              confirm={setModal}
+              settings={state.settings}
+              refresh={refresh}
+            />
           )}
           {page === "connections" && (
             <ConnectionPage running={running} perform={perform} />

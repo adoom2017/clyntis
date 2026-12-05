@@ -101,6 +101,52 @@ final class ProfileStoreTests: XCTestCase {
         try CoreSession(configuration: merged, directory: root).close()
     }
 
+    func testNetworkDefaultsPersistAcrossProfilesAndFailedEdits() throws {
+        let previous = try CustomRules.networkYaml()
+        defer { try? CustomRules.saveNetworkYaml(previous) }
+        let fragment = "networks: {home: {ssid: SDC}}"
+        try CustomRules.saveNetworkYaml(fragment)
+        XCTAssertThrowsError(try CustomRules.saveNetworkYaml("rules: []"))
+        XCTAssertEqual(try CustomRules.networkYaml(), fragment)
+        for (yaml, expected) in [("rules: ['MATCH,DIRECT']", "SDC"), ("networks: {home: {ssid: Other}}", "Other")] {
+            let (applied, _) = try CustomRules.applied(to: Data(yaml.utf8))
+            XCTAssertTrue(String(decoding: applied, as: UTF8.self).contains("ssid: " + expected))
+        }
+        try CustomRules.saveNetworkYaml("# commented out\n")
+        try CustomRules.saveNetworkYaml("   \n")
+        XCTAssertEqual(try CustomRules.networkYaml(), "")
+    }
+
+    func testSubscriptionCanReferenceGlobalNetworkWithoutStoringIt() throws {
+        let previous = try CustomRules.networkYaml()
+        defer { try? CustomRules.saveNetworkYaml(previous) }
+        try CustomRules.saveNetworkYaml("networks: {home: {ssid: SDC}}")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try ProfileStore(root: root)
+        let source = "# keep comment\nnetwork-overrides: [{network: '!home', hosts: {pi5: 192.168.2.99}}]\nrules: ['NETWORK-NAME,home,DIRECT', 'MATCH,DIRECT']"
+        let bytes = Data(source.utf8)
+        let encrypted = try ConfigCrypto.encrypt(bytes, password: "test-password")
+        XCTAssertEqual(try ConfigCrypto.decrypt(encrypted, password: "test-password"), bytes)
+        let profile = try store.add(name: "Test", configuration: bytes) { data, _ in
+            try CustomRules.validateSource(data)
+        }
+        XCTAssertEqual(try store.configuration(for: profile.id), bytes)
+        let bad = Data(source.replacingOccurrences(of: "home", with: "office").utf8)
+        XCTAssertThrowsError(try store.replaceConfiguration(profile.id, with: bad) { data, _ in
+            try CustomRules.validateSource(data)
+        })
+        XCTAssertEqual(try store.configuration(for: profile.id), bytes)
+        let replacement = Data((source + "\n# refreshed\n").utf8)
+        _ = try store.replaceConfiguration(profile.id, with: replacement) { data, _ in
+            try CustomRules.validateSource(data)
+        }
+        XCTAssertEqual(try store.configuration(for: profile.id), replacement)
+        try CustomRules.saveNetworkYaml("")
+        XCTAssertThrowsError(try CustomRules.validateSource(replacement))
+        XCTAssertThrowsError(try ConfigCrypto.decrypt(encrypted, password: "test-password"))
+    }
+
     func testTunnelReadsWhetherTheProfileEnablesIPv6() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

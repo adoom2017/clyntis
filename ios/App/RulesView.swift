@@ -33,11 +33,24 @@ struct RulesView: View {
     @Bindable var model: AppModel
     @State private var adding = false
     @State private var bulk = false
+    @State private var editingNetworks = false
+    @State private var networkYaml = ""
     @State private var failure: String?
     @State private var skipped: [String: String] = [:]
 
     var body: some View {
         List {
+            Section {
+                Button {
+                    do {
+                        networkYaml = try CustomRules.networkYaml()
+                        failure = nil
+                        editingNetworks = true
+                    } catch { failure = error.localizedDescription }
+                } label: {
+                    Label(L("全局网络判断"), systemImage: "network")
+                }
+            }
             RouteTestSection(model: model)
             DnsLeakSection(model: model)
             if model.customRules.isEmpty {
@@ -66,6 +79,10 @@ struct RulesView: View {
                 Section {
                     Button(L("重新连接以生效")) { Task { await model.reconnect() } }
                         .disabled(model.busy)
+                } footer: {
+                    if model.customRules.isEmpty {
+                        Text(L("已连接：修改后需要重新连接才会生效。"))
+                    }
                 }
             }
             if let failure { Section { Text(failure).foregroundStyle(.red) } }
@@ -87,8 +104,18 @@ struct RulesView: View {
             }
         }
         .sheet(isPresented: $bulk) {
-            BulkRulesView(rules: model.customRules) { rules in
+            RuleTextEditor(title: L("批量编辑"), initial: model.customRules.joined(separator: "\n"),
+                           hint: L("每行一条，格式为「类型,值,目标」，越靠前优先级越高。")) { text in
+                let rules = text.split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty && !$0.hasPrefix("#") }
                 try model.saveCustomRules(rules)
+                refresh()
+            }
+        }
+        .sheet(isPresented: $editingNetworks) {
+            RuleTextEditor(title: L("全局网络判断"), initial: networkYaml, hint: "networks · network-overrides", yaml: true) { text in
+                try CustomRules.saveNetworkYaml(text)
                 refresh()
             }
         }
@@ -409,9 +436,12 @@ private struct AddRuleView: View {
     }
 }
 
-private struct BulkRulesView: View {
-    let rules: [String]
-    let save: ([String]) throws -> Void
+private struct RuleTextEditor: View {
+    let title: String
+    let initial: String
+    let hint: String
+    var yaml = false
+    let save: (String) throws -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var failure: String?
@@ -423,29 +453,31 @@ private struct BulkRulesView: View {
                     Text(failure).font(.footnote).foregroundStyle(.red)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 }
-                TextEditor(text: $text)
-                    .font(.system(.footnote, design: .monospaced))
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .padding(.horizontal, 8)
-                Text(L("每行一条，格式为「类型,值,目标」，越靠前优先级越高。"))
+                if yaml {
+                    YAMLTextView(text: $text)
+                        .padding(.horizontal, 8)
+                } else {
+                    TextEditor(text: $text)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .padding(.horizontal, 8)
+                }
+                Text(hint)
                     .font(.caption).foregroundStyle(.secondary).padding(12)
             }
-            .navigationTitle(L("批量编辑")).navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button(L("取消")) { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L("保存")) {
-                        let lines = text.split(whereSeparator: \.isNewline)
-                            .map { $0.trimmingCharacters(in: .whitespaces) }
-                            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
                         do {
-                            try save(lines)
+                            try save(text)
                             dismiss()
                         } catch { failure = error.localizedDescription }
                     }
                 }
             }
-            .onAppear { text = rules.joined(separator: "\n") }
+            .onAppear { text = initial }
         }
     }
 }

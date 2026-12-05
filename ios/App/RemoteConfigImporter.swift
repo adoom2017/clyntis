@@ -94,7 +94,7 @@ enum RemoteConfigImporter {
         do {
             let profile = try store.add(name: name.isEmpty ? L("远程配置") : name, configuration: plaintext,
                                         source: link?.absoluteString, encrypted: encrypted) { bytes, _ in
-                try CoreSession.validate(configuration: bytes)
+                try CustomRules.validateSource(bytes)
                 try Task.checkCancellation()
             }
             if Task.isCancelled {

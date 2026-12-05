@@ -10,11 +10,13 @@ import {
   ChevronUp,
   ChevronDown,
   PencilLine,
+  Network,
 } from "lucide-react";
 import { t } from "../i18n";
 import {
   type CustomRules,
   type RouteTest,
+  type Settings,
   ruleTypes,
   splitRule,
 } from "../types";
@@ -25,10 +27,14 @@ export function RulesPage({
   busy,
   running,
   confirm,
+  settings,
+  refresh,
 }: {
   busy: boolean;
   running: boolean;
   confirm: (modal: ReactNode) => void;
+  settings: Settings;
+  refresh: () => Promise<unknown>;
 }) {
   const [data, setData] = useState<CustomRules | null>(null);
   const [type, setType] = useState(ruleTypes[0].type);
@@ -36,6 +42,8 @@ export function RulesPage({
   const [target, setTarget] = useState("");
   const [noResolve, setNoResolve] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [networkDraft, setNetworkDraft] = useState<string | null>(null);
+  const [networkError, setNetworkError] = useState("");
   const [failure, setFailure] = useState<string | null>(null);
   useEffect(() => {
     void invoke<CustomRules>("custom_rules")
@@ -154,6 +162,17 @@ export function RulesPage({
         <button
           className="button secondary"
           disabled={disabled}
+          onClick={() => {
+            setNetworkDraft(settings.networkYaml ?? "");
+            setNetworkError("");
+          }}
+        >
+          <Network size={16} />
+          {t("全局网络判断")}
+        </button>
+        <button
+          className="button secondary"
+          disabled={disabled}
           onClick={() =>
             confirm(
               <BulkRules
@@ -259,6 +278,72 @@ export function RulesPage({
       <h3 className="settings-heading spaced">{t("诊断")}</h3>
       <RouteTester running={running} customRules={data.rules} />
       <DnsLeakPanel running={running} rules={data.rules} />
+      {networkDraft !== null && (
+        <Modal
+          title={t("全局网络判断")}
+          onClose={() => {
+            if (!saving) setNetworkDraft(null);
+          }}
+          wide
+        >
+          <p className="small muted">
+            {t(
+              "仅填写 networks 与 network-overrides，对所有配置生效；配置中已定义的同名网络与条件优先。",
+            )}
+          </p>
+          <textarea
+            className="yaml-editor"
+            aria-label={t("网络判断 YAML")}
+            value={networkDraft}
+            onChange={(e) => setNetworkDraft(e.target.value)}
+            placeholder={
+              "networks:\n  home:\n    subnet: 192.168.2.0/24\nnetwork-overrides:\n  - network: home\n    hosts:\n      pi5: 192.168.2.99"
+            }
+            spellCheck={false}
+            disabled={saving}
+          />
+          {networkError && (
+            <p className="inline-error" role="alert">
+              {networkError}
+            </p>
+          )}
+          <div className="modal-actions">
+            <button
+              className="button secondary"
+              disabled={saving}
+              onClick={() => setNetworkDraft(null)}
+            >
+              {t("取消")}
+            </button>
+            <button
+              className="button primary"
+              disabled={saving || networkDraft === (settings.networkYaml ?? "")}
+              onClick={async () => {
+                setSaving(true);
+                setNetworkError("");
+                try {
+                  await invoke("save_settings", {
+                    settings: { ...settings, networkYaml: networkDraft },
+                  });
+                  const [, next] = await Promise.all([
+                    refresh(),
+                    invoke<CustomRules>("custom_rules"),
+                  ]);
+                  setData(next);
+                  setNetworkDraft(null);
+                } catch (error) {
+                  setNetworkError(String(error));
+                } finally {
+                  setSaving(false);
+                }
+              }}
+            >
+              {saving && <LoaderCircle className="spin" size={16} />}
+              {t("保存")}
+            </button>
+          </div>
+        </Modal>
+      )}
     </>
   );
 }

@@ -389,6 +389,26 @@ describe("desktop workflows", () => {
       }),
     );
   });
+  it("saves global network YAML independently of profile rules", async () => {
+    const view = { rules: [], targets: ["DIRECT"], skipped: [], profile: null };
+    invoke.mockImplementation(async (command) =>
+      command === "custom_rules" ? view : structuredClone(initial),
+    );
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "规则" }));
+    fireEvent.click(await screen.findByRole("button", { name: "全局网络判断" }));
+    const networkYaml = "networks:\n  home:\n    ssid: SDC\n";
+    fireEvent.change(screen.getByLabelText("网络判断 YAML"), { target: { value: networkYaml } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("save_settings", {
+        settings: expect.objectContaining({ networkYaml }),
+      }),
+    );
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("snapshot", { includeLogs: false }),
+    );
+  });
   it("tests routes and DNS leaks on the rules page", async () => {
     const view = {
       rules: ["DOMAIN-SUFFIX,example.com,Proxy"],

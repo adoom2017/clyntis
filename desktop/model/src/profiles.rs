@@ -5,6 +5,7 @@ use clyntis_config::{Config, ProxyKind};
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 use std::{
+    collections::HashSet,
     fs,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
@@ -216,7 +217,24 @@ impl Store {
         })
     }
     pub fn save(&self, profile: &Profile) -> Result<()> {
-        validate(&profile.yaml)?;
+        // A missing or unreadable record gets no exemption from validation.
+        let old = self.get(profile.id).ok();
+        // An unchanged source may have lost a global definition. Allow a pending
+        // repair or a refresh error to be saved without accepting new invalid YAML.
+        if old.as_ref().is_none_or(|p| p.yaml != profile.yaml) {
+            self.validate_source(&profile.yaml)?;
+        }
+        if let Some(pending) = &profile.pending
+            && old.as_ref().and_then(|p| p.pending.as_ref()) != Some(pending)
+        {
+            self.validate_source(pending)?;
+        }
+        self.write_profile(profile)
+    }
+    pub fn validate_source(&self, yaml: &str) -> Result<Config> {
+        validate_with_networks(yaml, &self.settings()?.network_names()?)
+    }
+    fn write_profile(&self, profile: &Profile) -> Result<()> {
         atomic_write(
             &self.directory(profile.id).join("profile.json"),
             &serde_json::to_vec(profile)?,
@@ -239,7 +257,7 @@ impl Store {
                 "The profile name must be 1–256 bytes"
             )
         );
-        let config = validate(&yaml)?;
+        let config = self.validate_source(&yaml)?;
         if let Some(url) = &url {
             subscription_url(url)?;
         }
@@ -259,7 +277,7 @@ impl Store {
             password,
             publish: None,
         };
-        self.save(&profile)?;
+        self.write_profile(&profile)?;
         private_dir(&self.runtime_dir(profile.id))?;
         Ok(profile)
     }
@@ -274,7 +292,7 @@ impl Store {
         if !path.exists() {
             return Ok(Settings::default());
         }
-        let settings: Settings = serde_json::from_slice(&read_limited(&path, 65536)?)
+        let settings: Settings = serde_json::from_slice(&read_limited(&path, 1024 * 1024)?)
             .with_context(|| {
                 tr!(
                     "设置文件不是有效的 JSON：{}",
@@ -282,15 +300,14 @@ impl Store {
                     path.display()
                 )
             })?;
-        settings.validate()?;
+        settings.validate_fields()?;
         Ok(settings)
     }
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
         settings.validate()?;
-        atomic_write(
-            &self.root.join("settings.json"),
-            &serde_json::to_vec(settings)?,
-        )
+        let bytes = serde_json::to_vec(settings)?;
+        ensure!(bytes.len() <= 1024 * 1024, "settings exceed 1 MiB");
+        atomic_write(&self.root.join("settings.json"), &bytes)
     }
     /// The HTTPS decryption CA (certificate and key, PEM), kept apart from
     /// the settings so the key never reaches the window.
@@ -396,8 +413,9 @@ impl Store {
                 source
             }
         };
-        let (yaml, warnings) = crate::import::compatible_yaml(&yaml)?;
-        let config = validate(&yaml)?;
+        let networks = self.settings()?.network_names()?;
+        let (yaml, warnings) = crate::import::compatible_with_networks(&yaml, &networks)?;
+        let config = validate_with_networks(&yaml, &networks)?;
         let source = path
             .parent()
             .with_context(|| tr!("无法读取配置目录", "Cannot read the profile directory"))?
@@ -452,7 +470,8 @@ impl Store {
         password: Option<String>,
     ) -> Result<ImportResult> {
         let yaml = subscription_yaml(source, password.as_deref())?;
-        let (yaml, warnings) = crate::import::compatible_yaml(&yaml)?;
+        let networks = self.settings()?.network_names()?;
+        let (yaml, warnings) = crate::import::compatible_with_networks(&yaml, &networks)?;
         let profile = self.create(name, yaml, Some(url), password)?;
         Ok(ImportResult {
             profile: profile.summary(),
@@ -726,13 +745,18 @@ pub fn safe_relative(path: &str) -> Result<PathBuf> {
 }
 
 pub fn validate(yaml: &str) -> Result<Config> {
+    validate_with_networks(yaml, &HashSet::new())
+}
+
+pub(crate) fn validate_with_networks(yaml: &str, networks: &HashSet<String>) -> Result<Config> {
     ensure!(
         yaml.len() <= CONFIG_LIMIT,
         "{}",
         tr!("配置超过 24 MiB", "The profile exceeds 24 MiB")
     );
-    let config = Config::parse(yaml.as_bytes())
-        .with_context(|| tr!("配置校验失败", "Profile validation failed"))?;
+    let config =
+        Config::parse_with_external_networks(yaml.as_bytes(), |name| networks.contains(name))
+            .with_context(|| tr!("配置校验失败", "Profile validation failed"))?;
     let unsupported: Vec<_> = config
         .proxies
         .iter()
@@ -770,9 +794,11 @@ pub fn runtime_yaml(
     secret: &str,
     custom: &[String],
 ) -> Result<String> {
-    validate(&profile.yaml)?;
-    settings.validate()?;
-    let yaml = clyntis_config::custom::apply(&profile.yaml, custom)?.yaml;
+    validate_with_networks(&profile.yaml, &settings.network_names()?)?;
+    settings.validate_fields()?;
+    let yaml =
+        clyntis_config::custom::apply_with_networks(&profile.yaml, custom, &settings.network_yaml)?
+            .yaml;
     let mut document: Value = serde_yaml::from_str(&yaml)?;
     let map = document
         .as_mapping_mut()
@@ -842,12 +868,6 @@ pub fn subscription_url(url: &str) -> Result<reqwest::Url> {
         )
     );
     Ok(url)
-}
-
-pub async fn download(url: &str, password: Option<&str>) -> Result<String> {
-    let yaml = subscription_yaml(&download_source(url).await?, password)?;
-    validate(&yaml)?;
-    Ok(yaml)
 }
 
 pub async fn download_source(url: &str) -> Result<String> {
@@ -1028,6 +1048,126 @@ mod tests {
         let config = validate(&yaml).unwrap();
         assert_eq!(config.rules, ["DOMAIN,a.test,REJECT", "MATCH,DIRECT"]);
     }
+    #[test]
+    fn source_network_references_survive_import_update_and_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("store")).unwrap();
+        let settings = Settings {
+            network_yaml: "networks: {home: {ssid: SDC}}".into(),
+            ..Settings::default()
+        };
+        store.save_settings(&settings).unwrap();
+        let raw = "# keep me\nnetwork-overrides: [{network: '!home', hosts: {pi5: 192.168.2.99}}]\nrules: ['NETWORK-NAME,home,DIRECT', 'MATCH,REJECT']\n";
+        let path = dir.path().join("source.yaml");
+        fs::write(&path, raw).unwrap();
+        let file = store.import_file(&path, None).unwrap();
+        assert!(file.warnings.is_empty());
+        assert_eq!(store.get(file.profile.id).unwrap().yaml, raw);
+
+        let url = "https://example.com/sub";
+        let imported = store
+            .import_subscription("test".into(), raw, url.into(), None)
+            .unwrap();
+        assert!(imported.warnings.is_empty());
+        let mut profile = store.get(imported.profile.id).unwrap();
+        assert_eq!(profile.yaml, raw);
+        let runtime = validate(&runtime_yaml(&profile, &settings, "secret", &[]).unwrap()).unwrap();
+        assert!(runtime.networks.contains_key("home"));
+        assert_eq!(runtime.network_overrides[0].network, "!home");
+        assert_eq!(runtime.rules[0], "NETWORK-NAME,home,DIRECT");
+        let mixed =
+            format!("unsupported-option: true\n{raw}proxies: [{{name: ts, type: tailscale}}]\n");
+        let recovered = store
+            .import_subscription("mixed".into(), &mixed, url.into(), None)
+            .unwrap();
+        assert_eq!(recovered.warnings.len(), 1);
+        let repaired = store.get(recovered.profile.id).unwrap().yaml;
+        let cfg = store.validate_source(&repaired).unwrap();
+        assert!(cfg.networks.is_empty());
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.network_overrides.len(), 1);
+        assert_eq!(cfg.rules, runtime.rules);
+
+        let unknown = raw.replace("home", "office");
+        assert!(store.validate_source(&unknown).is_err());
+        assert!(
+            store
+                .import_subscription(
+                    "unknown".into(),
+                    "network-overrides: [{network: '!office'}]",
+                    url.into(),
+                    None
+                )
+                .is_err()
+        );
+        profile.pending = Some(unknown);
+        assert!(store.save(&profile).is_err());
+        assert!(store.get(profile.id).unwrap().pending.is_none());
+        store.save_settings(&Settings::default()).unwrap();
+        assert!(runtime_yaml(&profile, &store.settings().unwrap(), "secret", &[]).is_err());
+        profile.pending = Some(format!("networks: {{home: {{ssid: Local}}}}\n{raw}"));
+        store.save(&profile).unwrap();
+        assert_eq!(store.get(profile.id).unwrap().yaml, raw);
+    }
+
+    #[test]
+    fn invalid_network_defaults_are_rejected_before_writing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let bad = Settings {
+            network_yaml: "rules: []".into(),
+            ..Settings::default()
+        };
+        assert!(store.save_settings(&bad).is_err());
+        assert!(store.settings().unwrap().network_yaml.is_empty());
+    }
+
+    #[test]
+    fn network_defaults_survive_subscription_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().into()).unwrap();
+        let settings = Settings {
+            network_yaml: "networks: {home: {ssid: SDC}}".into(),
+            ..Settings::default()
+        };
+        store.save_settings(&settings).unwrap();
+        let mut profile = store
+            .create(
+                "sub".into(),
+                YAML.into(),
+                Some("https://example.test/sub".into()),
+                None,
+            )
+            .unwrap();
+        for (source, ssid) in [
+            (YAML.to_owned(), "SDC"),
+            (
+                format!("networks: {{home: {{ssid: Updated}}}}\n{YAML}"),
+                "Updated",
+            ),
+            (YAML.to_owned(), "SDC"),
+        ] {
+            profile.yaml = source.clone();
+            store.save(&profile).unwrap();
+            let yaml = runtime_yaml(
+                &store.get(profile.id).unwrap(),
+                &store.settings().unwrap(),
+                "secret",
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                validate(&yaml).unwrap().networks["home"]
+                    .ssid
+                    .as_ref()
+                    .unwrap()
+                    .values(),
+                [ssid]
+            );
+            assert_eq!(store.get(profile.id).unwrap().yaml, source);
+        }
+    }
+
     #[test]
     fn app_settings_override_the_profile() {
         let dir = tempfile::tempdir().unwrap();

@@ -796,10 +796,16 @@ fn proxy_to_uri(proxy: &Proxy) -> Result<Option<String>> {
     }
 }
 
+// Node tools operate on the source document and never change network references.
+// The app resolves those references against its defaults when saving or launching.
+fn parse_node_source(yaml: &str) -> Result<Config> {
+    Config::parse_with_external_networks(yaml.as_bytes(), |_| true)
+}
+
 /// Exports VLESS and Hysteria2 nodes from a YAML configuration as share links,
 /// optionally encrypted in Clyntis v2 Base64 format when `password` is given.
 pub fn export_links(yaml: &str, password: Option<&str>) -> Result<NodesExport> {
-    let cfg = Config::parse(yaml.as_bytes())?;
+    let cfg = parse_node_source(yaml)?;
     let mut uris = Vec::new();
     for proxy in &cfg.proxies {
         if let Some(uri) = proxy_to_uri(proxy)? {
@@ -898,7 +904,7 @@ pub fn import_links_with_password(
 /// Inspects an existing profile's YAML to report its nodes and whether it uses
 /// automatic GeoIP/GeoSite routing.
 pub fn inspect_profile(yaml: &str) -> Result<ProfileNodes> {
-    let cfg = Config::parse(yaml.as_bytes())?;
+    let cfg = parse_node_source(yaml)?;
     let doc: Value = serde_yaml::from_str(yaml)?;
     let map = doc
         .as_mapping()
@@ -1015,7 +1021,7 @@ pub fn append_tailscale_node(
     existing_yaml: &str,
     input: &TailscaleNodeInput,
 ) -> Result<NodesImport> {
-    let cfg = Config::parse(existing_yaml.as_bytes())?;
+    let cfg = parse_node_source(existing_yaml)?;
     let mut doc: Value = serde_yaml::from_str(existing_yaml)?;
     let map = doc
         .as_mapping_mut()
@@ -1035,7 +1041,7 @@ pub fn append_tailscale_node(
     existing_seq.push(proxy_val);
 
     let yaml = serde_yaml::to_string(&doc)?;
-    let updated = Config::parse(yaml.as_bytes())?;
+    let updated = parse_node_source(&yaml)?;
     Ok(NodesImport {
         yaml,
         nodes: vec![summary],
@@ -1057,7 +1063,7 @@ pub fn append_links_with_password(
     password: Option<&str>,
 ) -> Result<NodesImport> {
     let decrypted = decrypt_if_needed(text, password)?;
-    let cfg = Config::parse(existing_yaml.as_bytes())?;
+    let cfg = parse_node_source(existing_yaml)?;
     let mut doc: Value = serde_yaml::from_str(existing_yaml)?;
     let map = doc
         .as_mapping_mut()
@@ -1074,7 +1080,7 @@ pub fn append_links_with_password(
     existing_seq.extend(new_values);
 
     let yaml = serde_yaml::to_string(&doc)?;
-    let updated = Config::parse(yaml.as_bytes())?;
+    let updated = parse_node_source(&yaml)?;
     Ok(NodesImport {
         yaml,
         nodes,
@@ -1089,7 +1095,7 @@ pub fn update_nodes(
     remove_names: &[String],
     auto_routing: Option<AutoRouting>,
 ) -> Result<String> {
-    let cfg = Config::parse(existing_yaml.as_bytes())?;
+    let cfg = parse_node_source(existing_yaml)?;
     let mut doc: Value = serde_yaml::from_str(existing_yaml)?;
     let map = doc
         .as_mapping_mut()
@@ -1143,7 +1149,7 @@ pub fn update_nodes(
     }
 
     let yaml = serde_yaml::to_string(&doc)?;
-    Config::parse(yaml.as_bytes())?;
+    parse_node_source(&yaml)?;
     Ok(yaml)
 }
 
@@ -1192,6 +1198,22 @@ mod tests {
         let cfg = Config::parse(res.yaml.as_bytes()).unwrap();
         assert_eq!(cfg.auto_routing, AutoRouting::Blacklist);
         assert_eq!(cfg.rules.last().map(String::as_str), Some("MATCH,DIRECT"));
+    }
+
+    #[test]
+    fn node_operations_preserve_external_network_references() {
+        let base = import_links(VLESS_REALITY, AutoRouting::Whitelist).unwrap();
+        let source = format!("{}network-overrides: [{{network: '!home'}}]\n", base.yaml);
+        assert!(Config::parse(source.as_bytes()).is_err());
+        assert_eq!(inspect_profile(&source).unwrap().nodes.len(), 1);
+        assert!(export_links(&source, None).is_ok());
+        let updated = append_links_with_password(&source, VLESS_WS, None).unwrap();
+        let yaml = update_nodes(&updated.yaml, &["US Node".into()], None).unwrap();
+        let config =
+            Config::parse_with_external_networks(yaml.as_bytes(), |n| n == "home").unwrap();
+        assert!(config.networks.is_empty());
+        assert_eq!(config.network_overrides[0].network, "!home");
+        assert_eq!(config.proxies.len(), 1);
     }
 
     #[test]

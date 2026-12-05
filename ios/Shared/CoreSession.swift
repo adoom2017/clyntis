@@ -312,12 +312,16 @@ final class CoreSession {
     }
 
     /// The configuration with the usable custom rules first, and the rules it cannot use.
-    static func applyRules(_ rules: [String], to configuration: Data) throws -> (Data, [SkippedRule]) {
+    static func applyRules(_ rules: [String], to configuration: Data, networkYaml: String = "") throws -> (Data, [SkippedRule]) {
         struct Applied: Decodable {
             let yaml: String
             let skipped: [SkippedRule]
         }
-        let json = try JSONEncoder().encode(rules)
+        struct Input: Encodable {
+            let rules: [String]
+            let networkYaml: String
+        }
+        let json = try JSONEncoder().encode(Input(rules: rules, networkYaml: networkYaml))
         let data = try configuration.withUnsafeBytes { config in
             try json.withUnsafeBytes { rules in
                 // The merged configuration can be as large as the profile (16 MiB).
