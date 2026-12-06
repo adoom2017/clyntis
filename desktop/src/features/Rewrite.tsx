@@ -197,10 +197,10 @@ function RecentHitsList({
         {filtered.length === 0 ? (
           <div className="hit-item muted">{t("暂无命中记录")}</div>
         ) : (
-          filtered.map((hit, index) => (
+          filtered.map((hit) => (
             <div
               className="hit-item"
-              key={`${hit.time}-${hit.module}-${hit.url}-${index}`}
+              key={`${hit.module}-${hit.action}-${hit.url}`}
             >
               <span
                 className={`action-badge ${
@@ -218,6 +218,9 @@ function RecentHitsList({
                   {hit.action}
                 </div>
               </div>
+              {(hit.count ?? 1) > 1 && (
+                <span className="peer-path">×{hit.count}</span>
+              )}
               <button
                 className="text-button"
                 onClick={() => onCopy(hit.url)}
@@ -273,7 +276,10 @@ export function RewritePanel({
 
   const rejectCount =
     status.rejects ??
-    status.recent.filter((hit) => isRejectAction(hit.action)).length;
+    status.recent.reduce(
+      (sum, hit) => sum + (isRejectAction(hit.action) ? (hit.count ?? 1) : 0),
+      0,
+    );
   const rewriteCount =
     status.rewrites ?? Math.max(0, status.total - rejectCount);
   const rejectRules =
@@ -379,10 +385,10 @@ export function RewritePanel({
             </p>
           )}
           {quickHits.length > 0
-            ? quickHits.map((hit, index) => (
+            ? quickHits.map((hit) => (
                 <div
                   className="quick-hit-row"
-                  key={`${hit.time}-${hit.url}-${index}`}
+                  key={`${hit.module}-${hit.action}-${hit.url}`}
                   onClick={() => copyUrl(hit.url)}
                   title={hit.url}
                 >
@@ -395,6 +401,7 @@ export function RewritePanel({
                   </span>
                   <span className="quick-hit-url mono">{hit.url}</span>
                   <span className="quick-hit-meta">
+                    {(hit.count ?? 1) > 1 ? `×${hit.count} · ` : ""}
                     {moduleLabel(hit.module)} · {formatHitTime(hit.time)}
                   </span>
                 </div>

@@ -17,6 +17,7 @@ struct AdblockStatus: Decodable, Equatable {
         let time: Double
         let domain: String
         let via: String
+        let count: Int?
     }
     let enabled: Bool
     let entries: Int
@@ -192,6 +193,12 @@ struct AdblockView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
+                        if let count = item.count, count > 1 {
+                            Text("×\(count)")
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
                         allowButton(item.domain)
                     }
                     .swipeActions { Button(L("放行")) { allow(item.domain) }.tint(.green) }

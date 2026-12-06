@@ -73,7 +73,13 @@ export interface RewriteStatus {
     error?: string;
     updateError?: string;
   }[];
-  recent: { time: number; url: string; action: string; module: string }[];
+  recent: {
+    time: number;
+    url: string;
+    action: string;
+    module: string;
+    count?: number;
+  }[];
 }
 /** HTTPS decryption; the CA itself is kept by the backend. */
 export interface MitmSettings {
@@ -205,7 +211,12 @@ export interface AdblockStatus {
     error: string | null;
   }[];
   top: { domain: string; count: number }[];
-  recent: { time: number; domain: string; via: "dns" | "connection" }[];
+  recent: {
+    time: number;
+    domain: string;
+    via: "dns" | "connection";
+    count?: number;
+  }[];
 }
 export interface ProfileSummary {
   id: string;

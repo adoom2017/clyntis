@@ -2230,6 +2230,7 @@ struct Hit {
     url: String,
     action: String,
     module: String,
+    count: u64,
 }
 
 /// Counters since the core started.
@@ -2261,16 +2262,29 @@ impl Stats {
                 modules.insert(module.to_owned(), 1);
             }
         }
+        let url: String = url.chars().take(300).collect();
+        let time = crate::requests::now_ms() / 1000;
         let mut recent = self.recent.lock().unwrap();
-        if recent.len() == RECENT {
-            recent.pop_back();
+        if let Some(pos) = recent
+            .iter()
+            .position(|hit| hit.url == url && hit.action == action && hit.module == module)
+        {
+            let mut hit = recent.remove(pos).unwrap();
+            hit.time = time;
+            hit.count += 1;
+            recent.push_front(hit);
+        } else {
+            if recent.len() == RECENT {
+                recent.pop_back();
+            }
+            recent.push_front(Hit {
+                time,
+                url,
+                action,
+                module: module.to_owned(),
+                count: 1,
+            });
         }
-        recent.push_front(Hit {
-            time: crate::requests::now_ms() / 1000,
-            url: url.chars().take(300).collect(),
-            action,
-            module: module.to_owned(),
-        });
     }
     pub(crate) fn snapshot(&self) -> Value {
         json!({
@@ -2432,6 +2446,25 @@ http-response-jq ^https://a\.test/feed 'del(.list[].ad, .banner)'
         assert_eq!(snapshot["hits"]["test"], 3);
         assert_eq!(snapshot["recent"][0]["action"], "header");
         assert_eq!(snapshot["recent"][2]["action"], "module-reject");
+
+        stats.record_action("test", "module-reject", "x.ads.test");
+        stats.record_action("other", "module-reject", "x.ads.test");
+        stats.record_action("test", "reject", "x.ads.test");
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot["total"], 6);
+        assert_eq!(snapshot["rejects"], 5);
+        assert_eq!(snapshot["rewrites"], 1);
+        assert_eq!(snapshot["hits"]["test"], 5);
+        assert_eq!(snapshot["hits"]["other"], 1);
+        let recent = snapshot["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 5);
+        assert_eq!(recent[0]["action"], "reject");
+        assert_eq!(recent[0]["count"], 1);
+        assert_eq!(recent[1]["module"], "other");
+        assert_eq!(recent[1]["count"], 1);
+        assert_eq!(recent[2]["module"], "test");
+        assert_eq!(recent[2]["action"], "module-reject");
+        assert_eq!(recent[2]["count"], 2);
         let hits = rewriter.matching(Phase::Request, "https://a.test/ad?x=1");
         assert_eq!(hits.len(), 2);
         let answer = answer(&rewriter, hits[0], "https://a.test/ad?x=1").unwrap();

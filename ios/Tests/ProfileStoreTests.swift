@@ -251,8 +251,23 @@ final class ProfileStoreTests: XCTestCase {
         XCTAssertEqual(model.adblockSummary, "重新连接后生效")
         model.adblock = AdblockStatus.decode([
             "enabled": true, "entries": 961, "since": 0, "total": 1234, "dns": 1200, "connections": 34,
-            "domains": 20, "lists": [], "top": [], "recent": [],
+            "domains": 20, "lists": [], "top": [], "recent": [
+                ["time": 100, "domain": "ads.test", "via": "dns", "count": 5],
+                ["time": 90, "domain": "legacy.test", "via": "connection"],
+            ],
         ])
+        XCTAssertEqual(model.adblock?.recent.first?.count, 5)
+        XCTAssertNil(model.adblock?.recent.last?.count)
+        let rewrite = try XCTUnwrap(RewriteStatus.decode([
+            "enabled": true, "decrypting": true, "rules": 1, "total": 4,
+            "hostnames": [], "hits": [:], "modules": [],
+            "recent": [
+                ["time": 100, "url": "https://ads.test/a", "action": "reject", "module": "ads", "count": 4],
+                ["time": 90, "url": "https://ads.test/b", "action": "body", "module": "ads"],
+            ],
+        ]))
+        XCTAssertEqual(rewrite.recent?.first?.count, 4)
+        XCTAssertNil(rewrite.recent?.last?.count)
         XCTAssertEqual(model.adblockState, .on)
         XCTAssertEqual(model.adblockSummary, "已拦截 \(1234.formatted()) 次")
     }

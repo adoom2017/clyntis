@@ -147,6 +147,7 @@ pub struct Blocked {
     pub domain: String,
     /// "dns" or "connection".
     pub via: &'static str,
+    pub count: u64,
 }
 
 /// Counters since the core started.
@@ -202,15 +203,27 @@ impl Stats {
                 domains.insert(domain.clone(), 1);
             }
         }
+        let time = now();
         let mut recent = self.recent.lock().unwrap();
-        if recent.len() == RECENT {
-            recent.pop_back();
+        if let Some(pos) = recent
+            .iter()
+            .position(|item| item.domain == domain && item.via == via)
+        {
+            let mut item = recent.remove(pos).unwrap();
+            item.time = time;
+            item.count += 1;
+            recent.push_front(item);
+        } else {
+            if recent.len() == RECENT {
+                recent.pop_back();
+            }
+            recent.push_front(Blocked {
+                time,
+                domain,
+                via,
+                count: 1,
+            });
         }
-        recent.push_front(Blocked {
-            time: now(),
-            domain,
-            via,
-        });
     }
 
     /// One line for the blocks since the last call, most blocked targets
@@ -293,17 +306,28 @@ mod tests {
         stats.record("x.ads.test", "dns");
         stats.record("x.ads.test.", "connection");
         stats.record("y.ads.test", "dns");
+        stats.record("x.ads.test", "dns");
         assert_eq!(
             stats.take_summary(1).as_deref(),
-            Some("blocked 3: x.ads.test ×2 (+1 more)")
+            Some("blocked 4: x.ads.test ×3 (+1 more)")
         );
         assert_eq!(stats.take_summary(1), None);
         let snapshot = stats.snapshot(10);
-        assert_eq!(snapshot["total"], 3);
-        assert_eq!(snapshot["dns"], 2);
+        assert_eq!(snapshot["total"], 4);
+        assert_eq!(snapshot["dns"], 3);
+        assert_eq!(snapshot["connections"], 1);
         assert_eq!(snapshot["top"][0]["domain"], "x.ads.test");
-        assert_eq!(snapshot["top"][0]["count"], 2);
-        assert_eq!(snapshot["recent"][0]["domain"], "y.ads.test");
+        assert_eq!(snapshot["top"][0]["count"], 3);
+        let recent = snapshot["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0]["domain"], "x.ads.test");
+        assert_eq!(recent[0]["via"], "dns");
+        assert_eq!(recent[0]["count"], 2);
+        assert_eq!(recent[1]["domain"], "y.ads.test");
+        assert_eq!(recent[1]["count"], 1);
+        assert_eq!(recent[2]["domain"], "x.ads.test");
+        assert_eq!(recent[2]["via"], "connection");
+        assert_eq!(recent[2]["count"], 1);
     }
 
     #[test]

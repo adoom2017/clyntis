@@ -678,7 +678,22 @@ describe("desktop workflows", () => {
               missing: [],
             },
           ],
-          recent: [],
+          recent: [
+            {
+              time: 1700000000,
+              url: "https://ads.example.com/banner",
+              action: "reject",
+              module: "去广告 (测试版)",
+              count: 12,
+            },
+            {
+              time: 1700000001,
+              url: "https://api.example.com/feed",
+              action: "body",
+              module: "去广告 (测试版)",
+              count: 1,
+            },
+          ],
         };
       if (command === "requests")
         return {
@@ -769,6 +784,8 @@ describe("desktop workflows", () => {
     expect(
       screen.getByText("更新失败，仍在使用缓存：not a rewrite module"),
     ).toBeInTheDocument();
+    expect(screen.getAllByText(/×12/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/×1\b/)).not.toBeInTheDocument();
   });
   it("formats idle and large transfer counters", () => {
     expect(bytes(0)).toBe("0 B");

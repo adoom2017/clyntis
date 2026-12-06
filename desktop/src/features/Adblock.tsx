@@ -170,17 +170,17 @@ function AdblockDetail({
         {status.recent.length === 0 && (
           <div className="peer-row muted">{t("暂无拦截")}</div>
         )}
-        {status.recent.map((item, index) => (
-          <div
-            className="peer-row"
-            key={`${item.time}-${item.domain}-${index}`}
-          >
+        {status.recent.map((item) => (
+          <div className="peer-row" key={`${item.domain}-${item.via}`}>
             <span className="peer-name">
               <strong>{item.domain}</strong>
               <small>
                 {time(item.time)} · {item.via === "dns" ? "DNS" : t("连接")}
               </small>
             </span>
+            {(item.count ?? 1) > 1 && (
+              <span className="peer-path">×{item.count}</span>
+            )}
             <button
               className="text-button"
               onClick={() => onAllow(item.domain)}

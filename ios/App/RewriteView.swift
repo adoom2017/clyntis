@@ -24,6 +24,7 @@ struct RewriteStatus: Decodable, Equatable {
         let url: String
         let action: String
         let module: String
+        let count: Int?
     }
     let enabled: Bool
     let decrypting: Bool
@@ -176,7 +177,7 @@ struct RewriteView: View {
     @ViewBuilder private var statusSection: some View {
         if let status = model.rewrite, status.enabled {
             let recent = status.recent ?? []
-            let rejectCount = status.rejects ?? recent.filter { isRejectRewriteAction($0.action) }.count
+            let rejectCount = status.rejects ?? recent.reduce(0) { $0 + (isRejectRewriteAction($1.action) ? ($1.count ?? 1) : 0) }
             let rewriteCount = status.rewrites ?? max(0, status.total - rejectCount)
             let rejectRules = status.rejectRules ?? status.modules.reduce(0) { $0 + ($1.reject ?? 0) }
             Section {
@@ -227,6 +228,12 @@ struct RewriteView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 Spacer()
+                                if let count = hit.count, count > 1 {
+                                    Text("×\(count)")
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
                                 Text(Date(timeIntervalSince1970: hit.time), format: .dateTime.hour().minute().second())
                                     .font(.caption)
                                     .monospacedDigit()
