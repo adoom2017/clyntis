@@ -433,6 +433,19 @@ async fn exhausted_fake_pools_fail_without_overflow_or_mapping_reuse() {
 }
 
 #[test]
+fn default_fake_ip_pools_skip_tun_slash30_and_slash126_reserved_subnets() {
+    let resolver = Resolver::new(Dns::default(), Arc::new(clyntis_platform::DefaultHooks));
+    assert_eq!(
+        resolver.fake_address("v4.example", false).unwrap(),
+        "198.18.0.4".parse::<IpAddr>().unwrap()
+    );
+    assert_eq!(
+        resolver.fake_address("v6.example", true).unwrap(),
+        "fdfe:dcba:9876::4".parse::<IpAddr>().unwrap()
+    );
+}
+
+#[test]
 fn fake_ip_capacity_evicts_the_least_recently_queried_without_reusing_addresses() {
     let resolver = Resolver::new(
         Dns {

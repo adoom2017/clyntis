@@ -511,7 +511,7 @@ left) logs a warning and keeps listening.
 
 ## TUN and recovery
 
-TUN is disabled unless `tun.enable: true` is set in the configuration. It
+TUN is disabled unless `tun.enable: true` is set in the configuration. `tun.stack` defaults to `mixed` (`system` and `mixed` use the native OS-kernel TCP loopback/NAT stack paired with Clyntis's lightweight userspace UDP engine, with automatic fallback to `gvisor`; `gvisor` and `mips` use the userspace `smoltcp` TCP stack). It
 changes system routes, so run it only on a machine where you have administrator
 or root access. On macOS the capture routes use the nonzero subranges used by
 sing-tun's Darwin `BuildAutoRouteRanges` (IPv4 starts at `1.0.0.0/8`, IPv6 at

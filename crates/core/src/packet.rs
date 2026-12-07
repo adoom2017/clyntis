@@ -10,7 +10,7 @@ use crate::{
     memory::{self, MIB},
 };
 use anyhow::{Result, ensure};
-use clyntis_platform::PacketIo;
+use clyntis_platform::{PacketIo, TrySendPacket};
 use clyntis_protocol::Target;
 #[cfg(test)]
 use smoltcp::socket::udp;
@@ -70,8 +70,8 @@ pub(crate) enum Phase {
 /// tunnel keeps smaller buffers and fewer flows, dropping new flows at the cap
 /// (clients retry) rather than being terminated.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Budget {
-    max_tcp: usize,
+pub(crate) struct Budget {
+    pub(crate) max_tcp: usize,
     max_udp: usize,
     max_udp_per_source: usize,
     max_ports: usize,
@@ -118,7 +118,7 @@ impl Budget {
         close_above: 0,
     };
     /// Holds DNS answers (EDNS, 4 KiB) and bursts of QUIC datagrams at MTU 1280.
-    const HOSTED: Self = Self {
+    pub(crate) const HOSTED: Self = Self {
         max_tcp: 256,
         max_udp: 256,
         max_udp_per_source: 64,
@@ -448,10 +448,10 @@ impl Guard {
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-struct Flow {
-    source: IpEndpoint,
-    target: IpEndpoint,
-    tcp: bool,
+pub(crate) struct Flow {
+    pub(crate) source: IpEndpoint,
+    pub(crate) target: IpEndpoint,
+    pub(crate) tcp: bool,
 }
 struct TcpFlow {
     handle: SocketHandle,
@@ -478,6 +478,12 @@ enum TaskDone {
         generation: u64,
         result: Result<()>,
     },
+    SystemTcp {
+        ipv6: bool,
+        nat_port: u16,
+        flow: Flow,
+        result: Result<()>,
+    },
     UdpRouted {
         flow: Flow,
         result: Result<direct_udp::ResolvedUdp>,
@@ -495,16 +501,16 @@ const TX_POOL_MAX_BUFFERS: usize = 64;
 const TX_POOL_DEFAULT_CAP: usize = 2048;
 const TX_POOL_MAX_CAP: usize = 4096;
 
-struct TxPool(std::sync::Mutex<Vec<Vec<u8>>>);
+pub(crate) struct TxPool(std::sync::Mutex<Vec<Vec<u8>>>);
 
-static TX_POOL: TxPool = TxPool::new();
+pub(crate) static TX_POOL: TxPool = TxPool::new();
 
 impl TxPool {
     const fn new() -> Self {
         Self(std::sync::Mutex::new(Vec::new()))
     }
 
-    fn take(&self, len: usize) -> Vec<u8> {
+    pub(crate) fn take(&self, len: usize) -> Vec<u8> {
         let mut buf = self
             .0
             .lock()
@@ -516,7 +522,7 @@ impl TxPool {
         buf
     }
 
-    fn put(&self, mut buf: Vec<u8>) {
+    pub(crate) fn put(&self, mut buf: Vec<u8>) {
         if buf.capacity() == 0 || buf.capacity() > TX_POOL_MAX_CAP {
             return;
         }
@@ -559,7 +565,7 @@ impl IngressPool {
         buf
     }
 
-    fn put(&self, mut buf: Vec<u8>) {
+    pub(crate) fn put(&self, mut buf: Vec<u8>) {
         if buf.capacity() == 0 || buf.capacity() > INGRESS_POOL_MAX_CAP {
             return;
         }
@@ -1054,7 +1060,7 @@ fn port_unreachable(flow: &Flow) -> Option<Vec<u8>> {
         _ => None,
     }
 }
-fn write_ipv4_header(
+pub(crate) fn write_ipv4_header(
     header: &mut [u8],
     source: [u8; 4],
     target: [u8; 4],
@@ -1068,7 +1074,7 @@ fn write_ipv4_header(
     let sum = checksum(&header[..20], 0);
     header[10..12].copy_from_slice(&sum.to_be_bytes());
 }
-fn write_ipv6_header(
+pub(crate) fn write_ipv6_header(
     header: &mut [u8],
     source: [u8; 16],
     target: [u8; 16],
@@ -1088,13 +1094,13 @@ fn ipv4_header(source: [u8; 4], target: [u8; 4], protocol: u8, payload: usize) -
     write_ipv4_header(&mut header, source, target, protocol, payload);
     header
 }
-fn partial_sum(data: &[u8]) -> u32 {
+pub(crate) fn partial_sum(data: &[u8]) -> u32 {
     data.chunks(2)
         .map(|pair| u16::from_be_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]) as u32)
         .sum()
 }
 /// The Internet checksum of `data`, continuing a partial sum.
-fn checksum(data: &[u8], initial: u32) -> u16 {
+pub(crate) fn checksum(data: &[u8], initial: u32) -> u16 {
     let mut sum = initial + partial_sum(data);
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -1157,12 +1163,15 @@ impl DnsHijack {
         })
     }
 }
-async fn tcp_session(
+async fn tcp_session<S>(
     core: Arc<Core>,
     flow: Flow,
     hijack: bool,
-    mut stream: ChannelStream,
-) -> Result<()> {
+    mut stream: S,
+) -> Result<()>
+where
+    S: clyntis_protocol::IoStream + 'static,
+{
     if hijack {
         let serve = async {
             for _ in 0..100 {
@@ -1581,10 +1590,57 @@ fn admit_routed_udp_session(
     }
 }
 
+async fn send_one(io: &dyn PacketIo, packet: Vec<u8>) -> Result<()> {
+    match io.try_send_owned(packet)? {
+        TrySendPacket::Sent(Some(buf)) => TX_POOL.put(buf),
+        TrySendPacket::Sent(None) => {}
+        TrySendPacket::Full(packet) => {
+            if let Some(buf) = tokio::time::timeout(Duration::from_secs(5), io.send_owned(packet)).await?? {
+                TX_POOL.put(buf);
+            }
+        }
+        TrySendPacket::Closed(buf) => {
+            TX_POOL.put(buf);
+            anyhow::bail!("packet channel closed");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
     let budget = Budget::for_config(&core.config);
+    let want_system_tcp = matches!(core.config.tun.stack.as_str(), "mixed" | "system");
+    let mut system_tcp = if want_system_tcp {
+        if let Some(addrs) = io.system_tun_addrs() {
+            match crate::tcp_nat::SystemTcp::bind(addrs, core.config.ipv6, budget).await {
+                Ok(sys) => {
+                    tracing::info!(
+                        stack = %core.config.tun.stack,
+                        ipv4_port = sys.port_v4(),
+                        ipv6_port = sys.port_v6(),
+                        "TUN system TCP stack active"
+                    );
+                    Some(sys)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        stack = %core.config.tun.stack,
+                        "cannot bind TUN system TCP listener; falling back to smoltcp stack"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let congestion = congestion_control(core.config.tun.congestion_controller.as_deref());
-    if let Some(name @ ("bbr" | "bbr3")) = core.config.tun.congestion_controller.as_deref() {
+    if system_tcp.is_none()
+        && let Some(name @ ("bbr" | "bbr3")) = core.config.tun.congestion_controller.as_deref()
+    {
         tracing::warn!(
             controller = name,
             "TUN congestion controller is not available in the smoltcp stack; using none"
@@ -1603,10 +1659,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
         let mut ident = uuid::Uuid::new_v4().as_u128() as u32;
         while let Some(packet) = outgoing.recv().await {
             if packet.len() <= mtu || packet.first().is_none_or(|b| b >> 4 != 6) {
-                let res =
-                    tokio::time::timeout(Duration::from_secs(5), writer_io.send(&packet)).await;
-                TX_POOL.put(packet);
-                res??;
+                send_one(&*writer_io, packet).await?;
                 continue;
             }
             ident = ident.wrapping_add(1);
@@ -1617,13 +1670,9 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     continue;
                 }
             };
-            let send = async {
-                for frame in frames {
-                    writer_io.send(&frame).await?;
-                }
-                Ok::<(), anyhow::Error>(())
-            };
-            tokio::time::timeout(Duration::from_secs(5), send).await??;
+            for frame in frames {
+                send_one(&*writer_io, frame).await?;
+            }
         }
         Ok::<(), anyhow::Error>(())
     }));
@@ -1676,7 +1725,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
     let room = device.outgoing.clone();
     let mut reply: Option<Reply> = None;
     let mut finished = None;
-    let mut packet = vec![0; 65535];
+    let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(32);
     let mut ipv6_dropped: u64 = 0;
     let mut fragments = ipv6::Reassembly::default();
     let mut v4_fragments = Ipv4UdpReassembly::default();
@@ -1690,6 +1739,8 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
     let hosted = budget.max_tcp == Budget::HOSTED.max_tcp;
     let incoming_cap = if hosted { 64 } else { 256 };
     let mut retired: Vec<SocketHandle> = Vec::new();
+    let mut accept_warned = crate::inbound::Throttle::new();
+    let mut accept_backoff_until: Option<Instant> = None;
     let phase = |phase: Phase| core.packet_phase.store(phase as u32, Ordering::Relaxed);
     phase(Phase::Waiting);
     let mut turns = 0u64;
@@ -1702,26 +1753,205 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
             biased;
             _ = core.stop.cancelled() => break,
             result = &mut writer => { result??; break; },
-            result = io.recv(&mut packet), if device.incoming.len() < incoming_cap => {
-                phase(Phase::Ingress);
-                let n = result?;
-                ensure!(n <= packet.len(), "PacketIo returned invalid length");
-                if n == 0 { continue; }
-                if !core.config.ipv6 && packet[0] >> 4 == 6 {
-                    // Hosts should keep IPv6 out of the TUN when it is disabled;
-                    // make a misrouted host visible instead of silently stalling.
-                    ipv6_dropped += 1;
-                    if ipv6_dropped == 1 {
-                        tracing::warn!("TUN received IPv6 although ipv6 is disabled; dropping IPv6 packets");
-                    } else if ipv6_dropped.is_multiple_of(1000) {
-                        tracing::debug!(dropped = ipv6_dropped, "IPv6 packets dropped because ipv6 is disabled");
-                    }
-                    continue;
+            accepted_v4 = async {
+                match system_tcp.as_ref() {
+                    Some(sys) => sys.listener_v4().accept().await,
+                    None => std::future::pending().await,
                 }
-                let Some(packet) = fragments.accept(&packet[..n], Instant::now().into()) else { continue; };
-                let Some(packet) = v4_fragments.accept(&packet, Instant::now().into()) else { continue; };
+            }, if system_tcp.is_some()
+                && accept_backoff_until.is_none_or(|until| Instant::now() >= until) =>
+            {
+                match accepted_v4 {
+                    Ok((stream, peer)) => {
+                        accept_backoff_until = None;
+                        if let Some(sys) = system_tcp.as_mut()
+                            && let Some((nat_port, flow)) =
+                                sys.accept_v4(&stream, peer, Instant::now())
+                        {
+                            let core = core.clone();
+                            let dns = dns_hijack.matches(flow.target, true);
+                            tasks.spawn(async move {
+                                let result = tcp_session(core, flow, dns, stream).await;
+                                TaskDone::SystemTcp {
+                                    ipv6: false,
+                                    nat_port,
+                                    flow,
+                                    result,
+                                }
+                            });
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        tracing::debug!(%error, "transient TUN system TCP accept error");
+                    }
+                    Err(error) => {
+                        if accept_warned.ready() {
+                            tracing::warn!(%error, "cannot accept TUN system TCP connection; listener keeps running");
+                        } else {
+                            tracing::debug!(%error, "cannot accept TUN system TCP connection");
+                        }
+                        accept_backoff_until = Some(Instant::now() + Duration::from_millis(100));
+                    }
+                }
+            },
+            accepted_v6 = async {
+                match system_tcp.as_ref().and_then(|s| s.listener_v6()) {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            }, if system_tcp.as_ref().is_some_and(|s| s.listener_v6().is_some())
+                && accept_backoff_until.is_none_or(|until| Instant::now() >= until) =>
+            {
+                match accepted_v6 {
+                    Ok((stream, peer)) => {
+                        accept_backoff_until = None;
+                        if let Some(sys) = system_tcp.as_mut()
+                            && let Some((nat_port, flow)) =
+                                sys.accept_v6(&stream, peer, Instant::now())
+                        {
+                            let core = core.clone();
+                            let dns = dns_hijack.matches(flow.target, true);
+                            tasks.spawn(async move {
+                                let result = tcp_session(core, flow, dns, stream).await;
+                                TaskDone::SystemTcp {
+                                    ipv6: true,
+                                    nat_port,
+                                    flow,
+                                    result,
+                                }
+                            });
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        tracing::debug!(%error, "transient TUN system TCP accept error");
+                    }
+                    Err(error) => {
+                        if accept_warned.ready() {
+                            tracing::warn!(%error, "cannot accept TUN system TCP connection; listener keeps running");
+                        } else {
+                            tracing::debug!(%error, "cannot accept TUN system TCP connection");
+                        }
+                        accept_backoff_until = Some(Instant::now() + Duration::from_millis(100));
+                    }
+                }
+            },
+            result = io.recv_many(
+                &mut rx_batch,
+                room.capacity().saturating_sub(device.incoming.len()).min(32),
+                mtu,
+            ), if device.incoming.len() < incoming_cap && room.capacity() > device.incoming.len() => {
+                phase(Phase::Ingress);
+                result?;
+                for mut raw in rx_batch.drain(..) {
+                    if raw.is_empty() {
+                        io.recycle_recv_buffer(raw);
+                        continue;
+                    }
+                    if !core.config.ipv6 && raw[0] >> 4 == 6 {
+                        // Hosts should keep IPv6 out of the TUN when it is disabled;
+                        // make a misrouted host visible instead of silently stalling.
+                        ipv6_dropped += 1;
+                        if ipv6_dropped == 1 {
+                            tracing::warn!("TUN received IPv6 although ipv6 is disabled; dropping IPv6 packets");
+                        } else if ipv6_dropped.is_multiple_of(1000) {
+                            tracing::debug!(dropped = ipv6_dropped, "IPv6 packets dropped because ipv6 is disabled");
+                        }
+                        io.recycle_recv_buffer(raw);
+                        continue;
+                    }
+                    match fragments.accept(&raw, Instant::now().into()) {
+                        None => {
+                            io.recycle_recv_buffer(raw);
+                            continue;
+                        }
+                        Some(std::borrow::Cow::Owned(reassembled)) => {
+                            io.recycle_recv_buffer(raw);
+                            raw = reassembled;
+                        }
+                        Some(std::borrow::Cow::Borrowed(_)) => {}
+                    }
+                    match v4_fragments.accept(&raw, Instant::now().into()) {
+                        None => {
+                            io.recycle_recv_buffer(raw);
+                            continue;
+                        }
+                        Some(std::borrow::Cow::Owned(reassembled)) => {
+                            io.recycle_recv_buffer(raw);
+                            raw = reassembled;
+                        }
+                        Some(std::borrow::Cow::Borrowed(_)) => {}
+                    }
+                    if let Some(sys) = system_tcp.as_mut() {
+                        use crate::tcp_nat::PacketAction;
+                        match sys.process_packet(&mut raw, guard.refuses_new_tcp(), Instant::now()) {
+                            PacketAction::NewSynRewritten => {
+                                guard.admitted_tcp();
+                                if let Err(
+                                    mpsc::error::TrySendError::Full(pkt)
+                                    | mpsc::error::TrySendError::Closed(pkt),
+                                ) = device.outgoing.try_send(raw)
+                                {
+                                    io.recycle_recv_buffer(pkt);
+                                }
+                                continue;
+                            }
+                            PacketAction::ForwardRewritten => {
+                                if let Err(
+                                    mpsc::error::TrySendError::Full(pkt)
+                                    | mpsc::error::TrySendError::Closed(pkt),
+                                ) = device.outgoing.try_send(raw)
+                                {
+                                    io.recycle_recv_buffer(pkt);
+                                }
+                                continue;
+                            }
+                            PacketAction::RefusedSyn(rst) => {
+                                tcp_refused += 1;
+                                if let Err(
+                                    mpsc::error::TrySendError::Full(pkt)
+                                    | mpsc::error::TrySendError::Closed(pkt),
+                                ) = device.outgoing.try_send(rst)
+                                {
+                                    TX_POOL.put(pkt);
+                                }
+                                io.recycle_recv_buffer(raw);
+                                continue;
+                            }
+                            PacketAction::SendControl(pkt) => {
+                                if let Err(
+                                    mpsc::error::TrySendError::Full(pkt)
+                                    | mpsc::error::TrySendError::Closed(pkt),
+                                ) = device.outgoing.try_send(pkt)
+                                {
+                                    TX_POOL.put(pkt);
+                                }
+                                io.recycle_recv_buffer(raw);
+                                continue;
+                            }
+                            PacketAction::Drop => {
+                                io.recycle_recv_buffer(raw);
+                                continue;
+                            }
+                            PacketAction::PassThrough => {}
+                        }
+                    }
+                    let packet = &raw[..];
                 let mut forward_to_smoltcp = true;
-                if let Some((flow, syn, udp_payload)) = sniff_packet(&packet) {
+                if let Some((flow, syn, udp_payload)) = sniff_packet(packet) {
                     if !core.config.ipv6 && matches!(flow.target.addr, IpAddress::Ipv6(_)) { continue; }
                     if !flow.tcp {
                         forward_to_smoltcp = false;
@@ -1908,9 +2138,11 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                         }
                     }
                 }
-                if forward_to_smoltcp {
-                    device.incoming.push_back(INGRESS_POOL.take_slice(&packet));
-                    tcp_active = true;
+                    if forward_to_smoltcp {
+                        device.incoming.push_back(INGRESS_POOL.take_slice(packet));
+                        tcp_active = true;
+                    }
+                    io.recycle_recv_buffer(raw);
                 }
             },
             _ = wake.notified() => { tcp_active = true; },
@@ -1929,6 +2161,9 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
             fragments.expire(last_expiry.into());
             v4_fragments.expire(last_expiry.into());
             udp.expire(last_expiry);
+            if let Some(sys) = system_tcp.as_mut() {
+                sys.expire(last_expiry);
+            }
             refused.retain(|_, since| since.elapsed() < REFUSED_FOR);
             if drops_logged.1.elapsed() >= DROPS_LOG_EVERY {
                 let now = drops.snapshot();
@@ -1967,7 +2202,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                         last_dns_error = drops.last_dns_error.lock().unwrap().take().as_deref(),
                         tcp_failed,
                         tcp_refused,
-                        tcp_flows = tcp_flows.len(),
+                        tcp_flows = system_tcp.as_ref().map_or(tcp_flows.len(), |s| s.active_count()),
                         last_tcp_error = last_tcp_error.take().as_deref(),
                         "TUN DNS queries and TCP sessions failed in the last {}s",
                         DROPS_LOG_EVERY.as_secs()
@@ -1981,7 +2216,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
         if guard.due() {
             let was_shedding = guard.shedding;
             let closed = guard.check(&core, memory::usage(), || Load {
-                tcp_flows: tcp_flows.len(),
+                tcp_flows: system_tcp.as_ref().map_or(tcp_flows.len(), |s| s.active_count()),
                 udp_flows: udp.flows.len() + direct_udp.destination_count(),
                 udp_ports: direct_udp.port_count(),
                 queued_packets: device.incoming.len(),
@@ -2003,11 +2238,14 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     direct_udp::recycle_packets(packets);
                 }
                 pending_sources.clear();
-                let tcp_count = tcp_flows.len();
+                let mut tcp_count = tcp_flows.len();
                 for (_, state) in tcp_flows.drain() {
                     state.task.abort();
                     sockets.get_mut::<tcp::Socket>(state.handle).abort();
                     sockets.remove(state.handle);
+                }
+                if let Some(sys) = system_tcp.as_mut() {
+                    tcp_count += sys.clear_all();
                 }
                 tcp_flows.shrink_to_fit();
                 device.incoming = VecDeque::new();
@@ -2047,6 +2285,21 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
         phase(Phase::Sessions);
         while let Some(result) = finished.take().or_else(|| tasks.try_join_next()) {
             match result {
+                Ok(TaskDone::SystemTcp {
+                    ipv6,
+                    nat_port,
+                    flow,
+                    result,
+                }) => {
+                    if let Some(sys) = system_tcp.as_mut() {
+                        sys.session_finished(ipv6, nat_port, Instant::now());
+                    }
+                    if let Err(error) = result {
+                        tracing::debug!(source = %flow.source, target = %flow.target, %error, "TUN TCP session failed");
+                        tcp_failed += 1;
+                        last_tcp_error = Some(format!("{}: {error:#}", flow.target));
+                    }
+                }
                 Ok(TaskDone::Session {
                     flow,
                     generation,
@@ -2358,6 +2611,9 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 Duration::from_micros(delay.total_micros())
             })
             .min(IDLE_WAKE.saturating_sub(last_expiry.elapsed()));
+        if let Some(until) = accept_backoff_until {
+            delay = delay.min(until.saturating_duration_since(Instant::now()));
+        }
         if !device.incoming.is_empty() {
             delay = Duration::ZERO;
         } else if room.capacity() == 0 {

@@ -1,19 +1,88 @@
-use crate::PacketIo;
+use crate::{PacketIo, SystemTunAddrs, TrySendPacket};
 #[cfg(not(target_os = "android"))]
 use anyhow::Context;
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
+use std::net::Ipv4Addr;
+
+const RX_POOL_CAP: usize = 64;
+const RX_BUF_DEFAULT_CAP: usize = 2048;
+const RX_BUF_MAX_CAP: usize = 4096;
 
 pub struct NativeTun {
     device: tun_rs::AsyncDevice,
+    system_addrs: Option<SystemTunAddrs>,
+    rx_scratch: tokio::sync::Mutex<Vec<u8>>,
+    rx_pool: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl NativeTun {
+    fn take_rx_buf(&self, min_len: usize) -> Vec<u8> {
+        let mut buf = self
+            .rx_pool
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(min_len.max(RX_BUF_DEFAULT_CAP)));
+        buf.clear();
+        if buf.capacity() < min_len {
+            buf.reserve(min_len);
+        }
+        buf
+    }
+}
+
+#[cfg(windows)]
+fn ensure_windows_tun_loopback_firewall_rule() {
+    use std::os::windows::process::CommandExt;
+    use std::sync::OnceLock;
+    static APPLIED: OnceLock<()> = OnceLock::new();
+    APPLIED.get_or_init(|| {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let Some(program) = exe.to_str() else {
+            return;
+        };
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=Clyntis TUN Loopback",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let program_arg = format!("program={program}");
+        let res = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                "name=Clyntis TUN Loopback",
+                "dir=in",
+                "action=allow",
+                "protocol=TCP",
+                "localip=198.18.0.1,fdfe:dcba:9876::1",
+                "remoteip=198.18.0.2,fdfe:dcba:9876::2",
+                &program_arg,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Err(error) = res {
+            tracing::debug!(%error, "could not install Windows TUN loopback firewall rule");
+        }
+    });
 }
 
 #[cfg(windows)]
 fn windows_local_discovery_packet(packet: &[u8]) -> bool {
     match packet.first().map(|byte| byte >> 4) {
         Some(4) if packet.len() >= 20 => {
-            let destination =
-                std::net::Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+            let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
             destination.is_multicast() || destination.is_broadcast()
         }
         Some(6) if packet.len() >= 40 => packet[24] == 0xff,
@@ -25,11 +94,15 @@ impl NativeTun {
     #[cfg(not(target_os = "android"))]
     pub fn open(name: &str, mtu: u16, ipv6: bool) -> Result<Self> {
         ensure!((1280..=9000).contains(&mtu), "TUN MTU must be 1280..9000");
+        #[cfg(target_os = "macos")]
+        let v4_peer = Some("198.18.0.2");
+        #[cfg(not(target_os = "macos"))]
+        let v4_peer: Option<&str> = None;
         let mut builder = tun_rs::DeviceBuilder::new()
             .mtu(mtu)
-            .ipv4("198.18.0.1", 32, None);
+            .ipv4("198.18.0.1", 30, v4_peer);
         if ipv6 {
-            builder = builder.ipv6("fdfe:dcba:9876::1", 128);
+            builder = builder.ipv6("fdfe:dcba:9876::1", 126);
         }
         #[cfg(target_os = "macos")]
         if name != "clyntis" {
@@ -43,7 +116,40 @@ impl NativeTun {
         {
             builder = builder.wintun_log(false);
         }
-        Ok(Self { device: builder.build_async().context("cannot open TUN; desktop systems require administrator/root privileges and Windows requires wintun.dll")? })
+        let device = builder.build_async().context("cannot open TUN; desktop systems require administrator/root privileges and Windows requires wintun.dll")?;
+        #[cfg(target_os = "macos")]
+        if ipv6
+            && let Ok(index) = device.if_index()
+            && let Ok(mut manager) = route_manager::RouteManager::new()
+        {
+            let route =
+                route_manager::Route::new("fdfe:dcba:9876::".parse()?, 126).with_if_index(index);
+            if let Err(error) = manager.add(&route) {
+                tracing::debug!(%error, "could not add macOS IPv6 TUN /126 subnet route");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(dev_name) = device.name() {
+            let path = format!("/proc/sys/net/ipv4/conf/{dev_name}/rp_filter");
+            if let Err(error) = std::fs::write(&path, b"0") {
+                tracing::debug!(%path, %error, "could not relax Linux TUN rp_filter");
+            }
+        }
+        #[cfg(windows)]
+        ensure_windows_tun_loopback_firewall_rule();
+        Ok(Self {
+            device,
+            system_addrs: Some(SystemTunAddrs {
+                local_v4: Ipv4Addr::new(198, 18, 0, 1),
+                peer_v4: Ipv4Addr::new(198, 18, 0, 2),
+                local_v6: "fdfe:dcba:9876::1".parse().unwrap(),
+                peer_v6: "fdfe:dcba:9876::2".parse().unwrap(),
+                bind_unspecified: false,
+                loopback_test: false,
+            }),
+            rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65536]),
+            rx_pool: std::sync::Mutex::new(Vec::new()),
+        })
     }
     #[cfg(not(target_os = "android"))]
     pub fn name(&self) -> Result<String> {
@@ -57,11 +163,11 @@ impl NativeTun {
     /// programs see it in `getifaddrs`. It goes with the interface when the
     /// process exits.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn add_alias(&self, address: std::net::Ipv4Addr) -> Result<()> {
+    pub fn add_alias(&self, address: Ipv4Addr) -> Result<()> {
         Ok(self.device.add_address_v4(address, 32u8)?)
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn remove_alias(&self, address: std::net::Ipv4Addr) -> Result<()> {
+    pub fn remove_alias(&self, address: Ipv4Addr) -> Result<()> {
         Ok(self.device.remove_address(address.into())?)
     }
     /// The descriptor must be an exclusively owned, configured layer-3 TUN fd.
@@ -72,6 +178,9 @@ impl NativeTun {
         // tun-rs takes ownership of the descriptor and closes it on drop/error.
         Ok(Self {
             device: unsafe { tun_rs::AsyncDevice::from_fd(fd.into_raw_fd()) }?,
+            system_addrs: None,
+            rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65536]),
+            rx_pool: std::sync::Mutex::new(Vec::new()),
         })
     }
 }
@@ -100,6 +209,65 @@ impl PacketIo for NativeTun {
             "short TUN packet write"
         );
         Ok(())
+    }
+    fn system_tun_addrs(&self) -> Option<SystemTunAddrs> {
+        self.system_addrs
+    }
+    async fn recv_many(
+        &self,
+        out: &mut Vec<Vec<u8>>,
+        max_packets: usize,
+        _mtu_hint: usize,
+    ) -> Result<()> {
+        let limit = max_packets.max(1);
+        let mut scratch = self.rx_scratch.lock().await;
+        let first = self.recv(&mut scratch).await?;
+        let mut buf = self.take_rx_buf(first);
+        buf.extend_from_slice(&scratch[..first]);
+        out.push(buf);
+        while out.len() < limit {
+            match self.device.try_recv(&mut scratch) {
+                Ok(n) => {
+                    #[cfg(windows)]
+                    if windows_local_discovery_packet(&scratch[..n]) {
+                        continue;
+                    }
+                    let mut buf = self.take_rx_buf(n);
+                    buf.extend_from_slice(&scratch[..n]);
+                    out.push(buf);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+    fn recycle_recv_buffer(&self, mut buf: Vec<u8>) {
+        if buf.capacity() > RX_BUF_MAX_CAP {
+            return;
+        }
+        let mut pool = self.rx_pool.lock().unwrap();
+        if pool.len() < RX_POOL_CAP {
+            buf.clear();
+            pool.push(buf);
+        }
+    }
+    fn try_send_owned(&self, packet: Vec<u8>) -> Result<TrySendPacket> {
+        match self.device.try_send(&packet) {
+            Ok(n) => {
+                ensure!(n == packet.len(), "short TUN packet write");
+                Ok(TrySendPacket::Sent(Some(packet)))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                Ok(TrySendPacket::Full(packet))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+    async fn send_owned(&self, packet: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        self.send(&packet).await?;
+        Ok(Some(packet))
     }
 }
 

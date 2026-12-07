@@ -1480,4 +1480,383 @@ mod tun_bench {
         tasks.abort_all();
         while tasks.try_join_next().is_some() {}
     }
+
+    struct KernelLoopbackPacketIo {
+        to_core: mpsc::Sender<Vec<u8>>,
+        from_client: Mutex<mpsc::Receiver<Vec<u8>>>,
+        to_client: mpsc::Sender<Vec<u8>>,
+        kernel_in: mpsc::Sender<Vec<u8>>,
+        _bridge: tokio_util::task::AbortOnDropHandle<()>,
+    }
+
+    impl KernelLoopbackPacketIo {
+        fn new() -> (Arc<Self>, Arc<Packets>) {
+            let (to_core, from_client) = mpsc::channel::<Vec<u8>>(256);
+            let (to_client, client_rx) = mpsc::channel::<Vec<u8>>(256);
+            let (kernel_in, mut kernel_rx) = mpsc::channel::<Vec<u8>>(256);
+            let kernel_to_core = to_core.clone();
+            let bridge = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                let started = Instant::now();
+                let now = || NetInstant::from_millis(started.elapsed().as_millis() as i64);
+                let (bridge_tx, mut bridge_rx) = mpsc::channel::<Vec<u8>>(256);
+                let mut device = PacketDevice {
+                    incoming: VecDeque::new(),
+                    outgoing: bridge_tx,
+                    mtu: 1500,
+                };
+                let mut config = Config::new(HardwareAddress::Ip);
+                config.random_seed = 456;
+                let mut iface = Interface::new(config, &mut device, now());
+                let v4: IpAddress = "198.18.0.1".parse().unwrap();
+                let v6: IpAddress = "fdfe:dcba:9876::1".parse().unwrap();
+                iface.update_ip_addrs(|addrs| {
+                    addrs.push(IpCidr::new(v4, 30)).unwrap();
+                    addrs.push(IpCidr::new(v6, 126)).unwrap();
+                });
+                iface.set_any_ip(true);
+                let mut sockets = SocketSet::new(vec![]);
+                struct BridgeFlow {
+                    handle: SocketHandle,
+                    to_os: Option<mpsc::Sender<Vec<u8>>>,
+                    from_os: mpsc::Receiver<Vec<u8>>,
+                    pending: Option<(Vec<u8>, usize)>,
+                    eof: bool,
+                }
+                let mut flows: HashMap<(IpEndpoint, IpEndpoint), BridgeFlow> = HashMap::new();
+                let mut tick = tokio::time::interval(Duration::from_millis(2));
+                loop {
+                    iface.poll(now(), &mut device, &mut sockets);
+                    while let Ok(pkt) = bridge_rx.try_recv() {
+                        let _ = kernel_to_core.try_send(pkt);
+                    }
+                    let mut remove = Vec::new();
+                    for (key, flow) in &mut flows {
+                        let socket = sockets.get_mut::<tcp::Socket>(flow.handle);
+                        while socket.can_recv() {
+                            let Some(tx) = &flow.to_os else { break };
+                            let Ok(permit) = tx.try_reserve() else { break };
+                            let _ = socket.recv(|bytes| {
+                                let n = bytes.len().min(CHUNK);
+                                permit.send(bytes[..n].to_vec());
+                                (n, ())
+                            });
+                        }
+                        if !socket.may_recv()
+                            && !matches!(socket.state(), tcp::State::Listen | tcp::State::SynReceived)
+                        {
+                            flow.to_os.take();
+                        }
+                        while socket.can_send() {
+                            if flow.pending.is_none() && !flow.eof {
+                                match flow.from_os.try_recv() {
+                                    Ok(bytes) => flow.pending = Some((bytes, 0)),
+                                    Err(mpsc::error::TryRecvError::Disconnected) => flow.eof = true,
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                }
+                            }
+                            let Some((bytes, offset)) = flow.pending.as_mut() else {
+                                if flow.eof {
+                                    socket.close();
+                                }
+                                break;
+                            };
+                            let n = socket.send_slice(&bytes[*offset..]).unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            *offset += n;
+                            if *offset == bytes.len() {
+                                flow.pending = None;
+                            }
+                        }
+                        if matches!(socket.state(), tcp::State::Closed) {
+                            remove.push(*key);
+                        }
+                    }
+                    for key in remove {
+                        if let Some(flow) = flows.remove(&key) {
+                            sockets.remove(flow.handle);
+                        }
+                    }
+                    iface.poll(now(), &mut device, &mut sockets);
+                    while let Ok(pkt) = bridge_rx.try_recv() {
+                        let _ = kernel_to_core.try_send(pkt);
+                    }
+                    tokio::select! {
+                        biased;
+                        maybe = kernel_rx.recv() => {
+                            let Some(pkt) = maybe else { break };
+                            if let Some((flow, syn, _)) = sniff_packet(&pkt)
+                                && flow.tcp
+                                && syn
+                                && !flows.contains_key(&(flow.source, flow.target))
+                            {
+                                let mut socket = tcp::Socket::new(
+                                    tcp::SocketBuffer::new(vec![0; Budget::DESKTOP.tcp_buffer]),
+                                    tcp::SocketBuffer::new(vec![0; Budget::DESKTOP.tcp_buffer]),
+                                );
+                                socket.set_nagle_enabled(false);
+                                socket.listen(flow.target).unwrap();
+                                let handle = sockets.add(socket);
+                                let (to_os_tx, mut to_os_rx) = mpsc::channel::<Vec<u8>>(64);
+                                let (from_os_tx, from_os_rx) = mpsc::channel::<Vec<u8>>(64);
+                                let nat_port = flow.source.port;
+                                let listener_port = flow.target.port;
+                                let v6 = matches!(flow.target.addr, IpAddress::Ipv6(_));
+                                tokio::spawn(async move {
+                                    let sock = if v6 {
+                                        let s = tokio::net::TcpSocket::new_v6().unwrap();
+                                        let _ = s.set_reuseaddr(true);
+                                        s.bind(SocketAddr::new("::1".parse().unwrap(), nat_port))
+                                            .unwrap();
+                                        s.connect(SocketAddr::new("::1".parse().unwrap(), listener_port)).await
+                                    } else {
+                                        let s = tokio::net::TcpSocket::new_v4().unwrap();
+                                        let _ = s.set_reuseaddr(true);
+                                        s.bind(SocketAddr::new("127.0.0.1".parse().unwrap(), nat_port))
+                                            .unwrap();
+                                        s.connect(SocketAddr::new("127.0.0.1".parse().unwrap(), listener_port)).await
+                                    };
+                                    let Ok(stream) = sock else { return };
+                                    let (mut r, mut w) = stream.into_split();
+                                    let write_task = tokio::spawn(async move {
+                                        while let Some(chunk) = to_os_rx.recv().await {
+                                            if w.write_all(&chunk).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        let _ = w.shutdown().await;
+                                    });
+                                    let mut buf = vec![0u8; 8192];
+                                    loop {
+                                        match r.read(&mut buf).await {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => {
+                                                if from_os_tx.send(buf[..n].to_vec()).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    drop(from_os_tx);
+                                    let _ = write_task.await;
+                                });
+                                flows.insert(
+                                    (flow.source, flow.target),
+                                    BridgeFlow {
+                                        handle,
+                                        to_os: Some(to_os_tx),
+                                        from_os: from_os_rx,
+                                        pending: None,
+                                        eof: false,
+                                    },
+                                );
+                            }
+                            device.incoming.push_back(pkt);
+                        }
+                        _ = tick.tick() => {}
+                    }
+                }
+            }));
+            let io = Arc::new(Self {
+                to_core,
+                from_client: Mutex::new(from_client),
+                to_client,
+                kernel_in,
+                _bridge: bridge,
+            });
+            let client_io = Arc::new(Packets {
+                receiver: Mutex::new(client_rx),
+                sender: io.to_core.clone(),
+            });
+            (io, client_io)
+        }
+
+        fn is_kernel_nat_packet(pkt: &[u8]) -> bool {
+            match IpVersion::of_packet(pkt) {
+                Ok(IpVersion::Ipv4) => Ipv4Packet::new_checked(pkt).is_ok_and(|ip| {
+                    ip.src_addr() == std::net::Ipv4Addr::new(198, 18, 0, 2)
+                        && ip.dst_addr() == std::net::Ipv4Addr::new(198, 18, 0, 1)
+                        && ip.next_header() == IpProtocol::Tcp
+                }),
+                Ok(IpVersion::Ipv6) => Ipv6Packet::new_checked(pkt).is_ok_and(|ip| {
+                    ip.src_addr() == "fdfe:dcba:9876::2".parse::<std::net::Ipv6Addr>().unwrap()
+                        && ip.dst_addr()
+                            == "fdfe:dcba:9876::1".parse::<std::net::Ipv6Addr>().unwrap()
+                        && ip.next_header() == IpProtocol::Tcp
+                }),
+                _ => false,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PacketIo for KernelLoopbackPacketIo {
+        async fn recv(&self, packet: &mut [u8]) -> Result<usize> {
+            let bytes = self
+                .from_client
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("client channel closed"))?;
+            ensure!(bytes.len() <= packet.len(), "packet buffer too small");
+            packet[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+        async fn send(&self, packet: &[u8]) -> Result<()> {
+            if Self::is_kernel_nat_packet(packet) {
+                self.kernel_in.send(packet.to_vec()).await?;
+            } else {
+                self.to_client.send(packet.to_vec()).await?;
+            }
+            Ok(())
+        }
+        fn system_tun_addrs(&self) -> Option<clyntis_platform::SystemTunAddrs> {
+            Some(clyntis_platform::SystemTunAddrs {
+                local_v4: std::net::Ipv4Addr::new(198, 18, 0, 1),
+                peer_v4: std::net::Ipv4Addr::new(198, 18, 0, 2),
+                local_v6: "fdfe:dcba:9876::1".parse().unwrap(),
+                peer_v6: "fdfe:dcba:9876::2".parse().unwrap(),
+                bind_unspecified: true,
+                loopback_test: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_stack_tcp_udp_ipv4_ipv6_and_half_close() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for host in ["127.0.0.1", "::1"] {
+                for tcp in [true, false] {
+                    let (device, host_io) = KernelLoopbackPacketIo::new();
+                    let mut config = CoreConfig::default();
+                    config.tun.enable = true;
+                    config.tun.stack = "mixed".into();
+                    let core =
+                        Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+                    let running = core.start_with_packets(Some(device)).await.unwrap();
+                    let payload: Vec<u8> = (0..if tcp { 131072 } else { 4000 })
+                        .map(|n| (n % 251) as u8)
+                        .collect();
+                    let (target, oracle) = if tcp {
+                        let listener = tokio::net::TcpListener::bind(SocketAddr::new(
+                            host.parse().unwrap(),
+                            0,
+                        ))
+                        .await
+                        .unwrap();
+                        let target = listener.local_addr().unwrap();
+                        let n = payload.len();
+                        (
+                            target,
+                            tokio::spawn(async move {
+                                let (mut stream, _) = listener.accept().await.unwrap();
+                                let mut bytes = vec![0; n];
+                                stream.read_exact(&mut bytes).await.unwrap();
+                                stream.write_all(&bytes).await.unwrap();
+                                stream.shutdown().await.unwrap();
+                                assert_eq!(
+                                    stream.read_u8().await.unwrap_err().kind(),
+                                    io::ErrorKind::UnexpectedEof
+                                );
+                            }),
+                        )
+                    } else {
+                        let socket =
+                            tokio::net::UdpSocket::bind(SocketAddr::new(host.parse().unwrap(), 0))
+                                .await
+                                .unwrap();
+                        let target = socket.local_addr().unwrap();
+                        let n = payload.len();
+                        (
+                            target,
+                            tokio::spawn(async move {
+                                let mut bytes = vec![0; n];
+                                let (got, peer) = socket.recv_from(&mut bytes).await.unwrap();
+                                assert_eq!(got, n);
+                                socket.send_to(&bytes[..got], peer).await.unwrap();
+                            }),
+                        )
+                    };
+                    let got = client(host_io, target, payload.clone(), tcp).await;
+                    assert_eq!(got, payload);
+                    oracle.await.unwrap();
+                    running.shutdown().await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_stack_dns_tcp_hijack_answers_without_upstream() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (device, host_io) = KernelLoopbackPacketIo::new();
+            let config = CoreConfig::parse(
+                b"tun: {enable: true, stack: mixed}\ndns:\n  enable: false\n  enhanced-mode: fake-ip\n  nameserver: [127.0.0.1:1]\n",
+            )
+            .unwrap();
+            let core = Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+            let running = core.start_with_packets(Some(device)).await.unwrap();
+
+            let mut message = hickory_proto::op::Message::new();
+            message.set_id(0x4321);
+            message.set_recursion_desired(true);
+            message.add_query(hickory_proto::op::Query::query(
+                hickory_proto::rr::Name::from_ascii("mixed-dns-tcp.example.").unwrap(),
+                hickory_proto::rr::RecordType::A,
+            ));
+            let query = message.to_vec().unwrap();
+            let mut framed = Vec::with_capacity(2 + query.len());
+            framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&query);
+
+            let response = client_stream(
+                host_io,
+                "198.18.0.1:53".parse().unwrap(),
+                framed.clone(),
+                true,
+                framed.len() + 16,
+                None,
+            )
+            .await;
+            let len = u16::from_be_bytes([response[0], response[1]]) as usize;
+            let dns_msg =
+                hickory_proto::op::Message::from_vec(&response[2..2 + len]).unwrap();
+            assert_eq!(dns_msg.id(), 0x4321);
+            assert!(!dns_msg.answers().is_empty());
+            running.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn gvisor_stack_selection_bypasses_system_nat_even_with_system_addrs() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (device, host_io) = KernelLoopbackPacketIo::new();
+            let mut config = CoreConfig::default();
+            config.tun.enable = true;
+            config.tun.stack = "gvisor".into();
+            let core = Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+            let running = core.start_with_packets(Some(device)).await.unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = listener.local_addr().unwrap();
+            let oracle = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 5];
+                stream.read_exact(&mut buf).await.unwrap();
+                stream.write_all(&buf).await.unwrap();
+            });
+            let got = client(host_io, target, b"hello".to_vec(), true).await;
+            assert_eq!(got, b"hello");
+            oracle.await.unwrap();
+            running.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
 }

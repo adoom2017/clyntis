@@ -459,15 +459,15 @@ pub struct Tun {
     pub route_exclude_address: Vec<ipnet::IpNet>,
     pub dns_hijack: Vec<String>,
     /// TCP congestion control for TUN connections: cubic, reno, bbr or bbr3.
-    /// cubic/reno apply to the smoltcp stack; bbr/bbr3 are accepted for mihomo
-    /// compatibility but have no smoltcp implementation. Absent: none.
+    /// `cubic`/`reno` apply to the `gvisor` (`smoltcp`) stack; `mixed`/`system`
+    /// delegates TCP congestion control to the host OS kernel. Absent: none.
     pub congestion_controller: Option<String>,
 }
 impl Default for Tun {
     fn default() -> Self {
         Self {
             enable: false,
-            stack: "gvisor".into(),
+            stack: "mixed".into(),
             device: "clyntis".into(),
             auto_route: true,
             auto_dns: false,
@@ -1321,5 +1321,17 @@ mod tailscale_tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert!(parse("[{port: 65001, to: '127.0.0.1:1'}]").is_ok());
+    }
+
+    #[test]
+    fn tun_stack_defaults_to_mixed_and_accepts_all_supported_stacks() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.tun.stack, "mixed");
+        for stack in ["mixed", "system", "gvisor", "mips"] {
+            let yaml = format!("tun: {{enable: true, stack: {stack}}}\n");
+            let parsed = Config::parse(yaml.as_bytes()).unwrap();
+            assert_eq!(parsed.tun.stack, stack);
+        }
+        assert!(Config::parse(b"tun: {enable: true, stack: unknown}\n").is_err());
     }
 }

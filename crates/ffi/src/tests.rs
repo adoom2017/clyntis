@@ -1958,3 +1958,99 @@ fn wake_v1_queues_async_idle_pool_cleanup_and_rejects_stopped_or_unknown_handles
     assert_eq!(meta_destroy_v1(id), OK);
     assert_eq!(meta_wake_v1(id), ERROR);
 }
+
+#[test]
+fn host_packets_mixed_stack_rewrites_tcp_syn_in_place() {
+    let context = Box::new(Callbacks {
+        id: AtomicU64::new(0),
+        notifications: AtomicUsize::new(0),
+    });
+    let hooks = MetaPlatformV1 {
+        size: std::mem::size_of::<MetaPlatformV1>() as u32,
+        version: 1,
+        context: (&*context as *const Callbacks).cast_mut().cast(),
+        protect_socket: None,
+        packet_ready: Some(ready),
+    };
+    let id = create(b"tun: {enable: true, stack: mixed}\n", &hooks);
+    context.id.store(id, Ordering::Relaxed);
+    assert_eq!(meta_start_v1(id), OK);
+
+    // Build an outbound IPv4 TCP SYN from iOS utun client (198.18.0.2 -> 93.184.216.34:443).
+    let src: std::net::Ipv4Addr = [198, 18, 0, 2].into();
+    let dst: std::net::Ipv4Addr = [93, 184, 216, 34].into();
+    let mut syn = vec![0u8; 40];
+    let ip = Ipv4Repr {
+        src_addr: src,
+        dst_addr: dst,
+        next_header: IpProtocol::Tcp,
+        payload_len: 20,
+        hop_limit: 64,
+    };
+    let mut frame = Ipv4Packet::new_unchecked(&mut syn);
+    ip.emit(&mut frame, &ChecksumCapabilities::default());
+    let tcp_repr = smoltcp::wire::TcpRepr {
+        src_port: 54321,
+        dst_port: 443,
+        control: smoltcp::wire::TcpControl::Syn,
+        seq_number: smoltcp::wire::TcpSeqNumber(1000),
+        ack_number: None,
+        window_len: 65535,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload: &[],
+    };
+    tcp_repr.emit(
+        &mut smoltcp::wire::TcpPacket::new_unchecked(frame.payload_mut()),
+        &src.into(),
+        &dst.into(),
+        &ChecksumCapabilities::default(),
+    );
+
+    let framed = frame_packets(&[syn]);
+    let mut written = 0usize;
+    assert_eq!(
+        unsafe { meta_write_packets_v1(id, framed.as_ptr(), framed.len(), &mut written) },
+        OK
+    );
+    assert_eq!(written, 1);
+
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut read_buf = vec![0u8; 4096];
+    let mut length = 0usize;
+    let mut count = 0usize;
+    loop {
+        assert!(Instant::now() < until, "timed out waiting for rewritten SYN");
+        match unsafe {
+            meta_read_packets_v1(
+                id,
+                read_buf.as_mut_ptr(),
+                read_buf.len(),
+                &mut length,
+                &mut count,
+                8,
+            )
+        } {
+            OK => break,
+            WOULD_BLOCK => std::thread::sleep(Duration::from_millis(1)),
+            status => panic!("unexpected read status: {status}"),
+        }
+    }
+    assert_eq!(count, 1);
+    let pkt_len = u16::from_le_bytes([read_buf[0], read_buf[1]]) as usize;
+    let pkt = &read_buf[2..2 + pkt_len];
+    let rewritten_ip = Ipv4Packet::new_checked(pkt).unwrap();
+    assert!(rewritten_ip.verify_checksum());
+    assert_eq!(rewritten_ip.src_addr(), std::net::Ipv4Addr::new(198, 18, 0, 1));
+    assert_eq!(rewritten_ip.dst_addr(), std::net::Ipv4Addr::new(198, 18, 0, 2));
+    let rewritten_tcp = smoltcp::wire::TcpPacket::new_checked(rewritten_ip.payload()).unwrap();
+    assert!(rewritten_tcp.syn() && !rewritten_tcp.ack());
+    assert!(rewritten_tcp.verify_checksum(
+        &std::net::Ipv4Addr::new(198, 18, 0, 1).into(),
+        &std::net::Ipv4Addr::new(198, 18, 0, 2).into(),
+    ));
+    assert_eq!(meta_destroy_v1(id), OK);
+}

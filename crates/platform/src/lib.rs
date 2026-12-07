@@ -139,11 +139,58 @@ pub fn udp_bind_for(
     Ok(tokio::net::UdpSocket::from_std(socket.into())?)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemTunAddrs {
+    pub local_v4: std::net::Ipv4Addr,
+    pub peer_v4: std::net::Ipv4Addr,
+    pub local_v6: std::net::Ipv6Addr,
+    pub peer_v6: std::net::Ipv6Addr,
+    /// True when local listeners must bind `0.0.0.0` / `[::]` (iOS
+    /// NetworkExtension starts the core before `setTunnelNetworkSettings`
+    /// assigns `198.18.0.2` / `fdfe:dcba:9876::2`, and toggles IPv6 dynamically).
+    pub bind_unspecified: bool,
+    #[doc(hidden)]
+    pub loopback_test: bool,
+}
+
+pub enum TrySendPacket {
+    /// Sent immediately. `Some(buf)` returns the buffer for caller pool
+    /// recycling; `None` means the implementation took ownership of `buf`.
+    Sent(Option<Vec<u8>>),
+    /// Queue or device would block; retry via `send_owned`.
+    Full(Vec<u8>),
+    /// Output closed.
+    Closed(Vec<u8>),
+}
+
 #[async_trait]
 pub trait PacketIo: Send + Sync {
     /// Exactly one raw IP packet, without a Darwin address-family prefix.
     async fn recv(&self, packet: &mut [u8]) -> Result<usize>;
     async fn send(&self, packet: &[u8]) -> Result<()>;
+    fn system_tun_addrs(&self) -> Option<SystemTunAddrs> {
+        None
+    }
+    async fn recv_many(
+        &self,
+        out: &mut Vec<Vec<u8>>,
+        _max_packets: usize,
+        mtu_hint: usize,
+    ) -> Result<()> {
+        let mut buf = vec![0u8; mtu_hint.max(65535)];
+        let n = self.recv(&mut buf).await?;
+        buf.truncate(n);
+        out.push(buf);
+        Ok(())
+    }
+    fn recycle_recv_buffer(&self, _buf: Vec<u8>) {}
+    fn try_send_owned(&self, packet: Vec<u8>) -> Result<TrySendPacket> {
+        Ok(TrySendPacket::Full(packet))
+    }
+    async fn send_owned(&self, packet: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        self.send(&packet).await?;
+        Ok(Some(packet))
+    }
 }
 
 #[cfg(all(test, unix))]

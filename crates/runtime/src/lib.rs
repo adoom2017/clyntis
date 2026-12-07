@@ -447,8 +447,13 @@ pub async fn run(
         config.global_client_fingerprint
     );
     if config.tun.enable {
+        let stack_mode = match config.tun.stack.as_str() {
+            "mixed" | "system" => "native OS TCP + userspace UDP (mixed)",
+            _ => "userspace smoltcp TCP + userspace UDP (gvisor)",
+        };
         eprintln!(
-            "Compatibility: TUN uses the native Rust/smoltcp stack; stack labels do not select a Go gVisor implementation."
+            "TUN stack ({}): {stack_mode}",
+            config.tun.stack
         );
     }
     #[cfg(target_os = "macos")]

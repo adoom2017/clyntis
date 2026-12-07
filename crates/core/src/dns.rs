@@ -440,7 +440,9 @@ impl FakeMap {
     }
     /// The next unmapped address, wrapping around the pool.
     fn allocate(&mut self, net4: ipnet::Ipv4Net, net6: ipnet::Ipv6Net, v6: bool) -> Result<IpAddr> {
-        for _ in 0..=self.by_ip.len() {
+        let tun_v4_net = u32::from(std::net::Ipv4Addr::new(198, 18, 0, 0));
+        let tun_v6_net = u128::from(std::net::Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 0));
+        for _ in 0..=self.by_ip.len() + 4 {
             let ip = if v6 {
                 // Offsets 2..=size-1 (the network and the gateway are reserved).
                 let last = match net6.prefix_len() {
@@ -451,9 +453,12 @@ impl FakeMap {
                 if self.next6 > last {
                     self.next6 = 2;
                 }
-                let ip = std::net::Ipv6Addr::from(u128::from(net6.network()) + self.next6);
+                let addr = std::net::Ipv6Addr::from(u128::from(net6.network()) + self.next6);
                 self.next6 += 1;
-                IpAddr::V6(ip)
+                if net6.prefix_len() <= 124 && (u128::from(addr) & !3) == tun_v6_net {
+                    continue;
+                }
+                IpAddr::V6(addr)
             } else {
                 // Offsets 2..=size-2, also leaving out the broadcast address.
                 let last = (1u64 << (32 - net4.prefix_len())).saturating_sub(2);
@@ -461,12 +466,15 @@ impl FakeMap {
                 if self.next4 > last {
                     self.next4 = 2;
                 }
-                let ip = std::net::Ipv4Addr::from(
+                let addr = std::net::Ipv4Addr::from(
                     u32::try_from(u64::from(u32::from(net4.network())) + self.next4)
                         .context("fake-IP v4 pool exhausted")?,
                 );
                 self.next4 += 1;
-                IpAddr::V4(ip)
+                if net4.prefix_len() <= 28 && (u32::from(addr) & !3) == tun_v4_net {
+                    continue;
+                }
+                IpAddr::V4(addr)
             };
             if !self.by_ip.contains_key(&ip) {
                 return Ok(ip);

@@ -18,6 +18,7 @@ pub fn mitm_check_host() -> &'static str {
 }
 mod ntp;
 mod packet;
+mod tcp_nat;
 mod profile;
 mod resources;
 pub use resources::Freshness;

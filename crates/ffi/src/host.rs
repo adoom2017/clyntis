@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use clyntis_config::network::NetworkInfo;
 use clyntis_core::{Core, Running};
-use clyntis_platform::{PacketIo, PlatformHooks};
+use clyntis_platform::{PacketIo, PlatformHooks, SystemTunAddrs, TrySendPacket};
 use std::{
     cell::Cell,
     ffi::c_void,
@@ -104,7 +104,7 @@ impl PlatformHooks for HostHooks {
         Ok(())
     }
 }
-const PACKET_POOL_CAP: usize = 256;
+const PACKET_POOL_CAP: usize = 512;
 const PACKET_BUF_DEFAULT_CAP: usize = 2048;
 const PACKET_BUF_MAX_CAP: usize = 4096;
 
@@ -198,6 +198,27 @@ impl PacketWake {
         self.0.store(true, Ordering::Release);
     }
 }
+impl HostPackets {
+    fn notify_output(&self) {
+        self.progress
+            .last_output_ms
+            .store(self.progress.elapsed_ms(), Ordering::Relaxed);
+        if !self.wake.queued() {
+            return;
+        }
+        if let Some(notify) = self.hooks.notify {
+            let active = self.hooks.gate.read().unwrap();
+            if *active {
+                let _scope = Scope::enter();
+                // The nonblocking packet reader may be called from this notification.
+                unsafe {
+                    notify(self.hooks.context as *mut c_void);
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl PacketIo for HostPackets {
     async fn recv(&self, packet: &mut [u8]) -> Result<usize> {
@@ -227,23 +248,60 @@ impl PacketIo for HostPackets {
             self.outbound_pool.recycle(err.0);
             anyhow::bail!("packet channel closed");
         }
-        self.progress
-            .last_output_ms
-            .store(self.progress.elapsed_ms(), Ordering::Relaxed);
-        if !self.wake.queued() {
-            return Ok(());
-        }
-        if let Some(notify) = self.hooks.notify {
-            let active = self.hooks.gate.read().unwrap();
-            if *active {
-                let _scope = Scope::enter();
-                // The nonblocking packet reader may be called from this notification.
-                unsafe {
-                    notify(self.hooks.context as *mut c_void);
-                }
+        self.notify_output();
+        Ok(())
+    }
+    fn system_tun_addrs(&self) -> Option<SystemTunAddrs> {
+        Some(SystemTunAddrs {
+            local_v4: std::net::Ipv4Addr::new(198, 18, 0, 2),
+            peer_v4: std::net::Ipv4Addr::new(198, 18, 0, 1),
+            local_v6: "fdfe:dcba:9876::2".parse().unwrap(),
+            peer_v6: "fdfe:dcba:9876::1".parse().unwrap(),
+            bind_unspecified: true,
+            loopback_test: false,
+        })
+    }
+    async fn recv_many(
+        &self,
+        out: &mut Vec<Vec<u8>>,
+        max_packets: usize,
+        _mtu_hint: usize,
+    ) -> Result<()> {
+        let limit = max_packets.max(1);
+        let mut rx = self.input.lock().await;
+        let first = rx.recv().await.context("host packet channel closed")?;
+        out.push(first);
+        while out.len() < limit {
+            match rx.try_recv() {
+                Ok(packet) => out.push(packet),
+                Err(_) => break,
             }
         }
+        self.progress
+            .last_input_ms
+            .store(self.progress.elapsed_ms(), Ordering::Relaxed);
         Ok(())
+    }
+    fn recycle_recv_buffer(&self, buf: Vec<u8>) {
+        self.inbound_pool.recycle(buf);
+    }
+    fn try_send_owned(&self, packet: Vec<u8>) -> Result<TrySendPacket> {
+        match self.output.try_send(packet) {
+            Ok(()) => {
+                self.notify_output();
+                Ok(TrySendPacket::Sent(None))
+            }
+            Err(mpsc::error::TrySendError::Full(pkt)) => Ok(TrySendPacket::Full(pkt)),
+            Err(mpsc::error::TrySendError::Closed(pkt)) => Ok(TrySendPacket::Closed(pkt)),
+        }
+    }
+    async fn send_owned(&self, packet: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        if let Err(err) = self.output.send(packet).await {
+            self.outbound_pool.recycle(err.0);
+            anyhow::bail!("packet channel closed");
+        }
+        self.notify_output();
+        Ok(None)
     }
 }
 pub(crate) struct PacketsOut {
@@ -423,8 +481,9 @@ impl Handle {
         let network_updates = network.clone();
         let (input_sender, input_receiver) = mpsc::channel(256);
         let (output_sender, output_receiver) = mpsc::channel(256);
-        let inbound_pool = PacketPool::new();
-        let outbound_pool = PacketPool::new();
+        let packet_pool = PacketPool::new();
+        let inbound_pool = packet_pool.clone();
+        let outbound_pool = packet_pool;
         let wake = Arc::new(PacketWake::default());
         let progress = Arc::new(PacketProgress {
             started: Instant::now(),
