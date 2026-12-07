@@ -441,7 +441,9 @@ impl FakeMap {
     /// The next unmapped address, wrapping around the pool.
     fn allocate(&mut self, net4: ipnet::Ipv4Net, net6: ipnet::Ipv6Net, v6: bool) -> Result<IpAddr> {
         let tun_v4_net = u32::from(std::net::Ipv4Addr::new(198, 18, 0, 0));
-        let tun_v6_net = u128::from(std::net::Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 0));
+        let tun_v6_net = u128::from(std::net::Ipv6Addr::new(
+            0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 0,
+        ));
         for _ in 0..=self.by_ip.len() + 4 {
             let ip = if v6 {
                 // Offsets 2..=size-1 (the network and the gateway are reserved).

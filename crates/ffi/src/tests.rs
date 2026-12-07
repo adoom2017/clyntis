@@ -1959,6 +1959,7 @@ fn wake_v1_queues_async_idle_pool_cleanup_and_rejects_stopped_or_unknown_handles
     assert_eq!(meta_wake_v1(id), ERROR);
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn host_packets_mixed_stack_rewrites_tcp_syn_in_place() {
     let context = Box::new(Callbacks {
@@ -2023,7 +2024,10 @@ fn host_packets_mixed_stack_rewrites_tcp_syn_in_place() {
     let mut length = 0usize;
     let mut count = 0usize;
     loop {
-        assert!(Instant::now() < until, "timed out waiting for rewritten SYN");
+        assert!(
+            Instant::now() < until,
+            "timed out waiting for rewritten SYN"
+        );
         match unsafe {
             meta_read_packets_v1(
                 id,
@@ -2044,8 +2048,14 @@ fn host_packets_mixed_stack_rewrites_tcp_syn_in_place() {
     let pkt = &read_buf[2..2 + pkt_len];
     let rewritten_ip = Ipv4Packet::new_checked(pkt).unwrap();
     assert!(rewritten_ip.verify_checksum());
-    assert_eq!(rewritten_ip.src_addr(), std::net::Ipv4Addr::new(198, 18, 0, 1));
-    assert_eq!(rewritten_ip.dst_addr(), std::net::Ipv4Addr::new(198, 18, 0, 2));
+    assert_eq!(
+        rewritten_ip.src_addr(),
+        std::net::Ipv4Addr::new(198, 18, 0, 1)
+    );
+    assert_eq!(
+        rewritten_ip.dst_addr(),
+        std::net::Ipv4Addr::new(198, 18, 0, 2)
+    );
     let rewritten_tcp = smoltcp::wire::TcpPacket::new_checked(rewritten_ip.payload()).unwrap();
     assert!(rewritten_tcp.syn() && !rewritten_tcp.ack());
     assert!(rewritten_tcp.verify_checksum(

@@ -1542,7 +1542,10 @@ mod tun_bench {
                             });
                         }
                         if !socket.may_recv()
-                            && !matches!(socket.state(), tcp::State::Listen | tcp::State::SynReceived)
+                            && !matches!(
+                                socket.state(),
+                                tcp::State::Listen | tcp::State::SynReceived
+                            )
                         {
                             flow.to_os.take();
                         }
@@ -1733,8 +1736,7 @@ mod tun_bench {
                     let mut config = CoreConfig::default();
                     config.tun.enable = true;
                     config.tun.stack = "mixed".into();
-                    let core =
-                        Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+                    let core = Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
                     let running = core.start_with_packets(Some(device)).await.unwrap();
                     let payload: Vec<u8> = (0..if tcp { 131072 } else { 4000 })
                         .map(|n| (n % 251) as u8)

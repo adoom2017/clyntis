@@ -512,14 +512,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// Routes for the tunnel; IPv6 only when `ipv6`. Completes on `queue`.
     private func applySettings(ipv6: Bool, completion: @escaping (Error?) -> Void) {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "198.18.0.1")
+        // There is no single remote VPN server. Keep the outer endpoint separate
+        // from the inner NAT peer so replies to the peer stay in packetFlow.
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         settings.mtu = 1280
         let ipv4 = NEIPv4Settings(addresses: ["198.18.0.2"], subnetMasks: ["255.255.255.252"])
-        ipv4.includedRoutes = [.default()]
+        ipv4.includedRoutes = [NEIPv4Route(destinationAddress: "198.18.0.1", subnetMask: "255.255.255.255"), .default()]
         settings.ipv4Settings = ipv4
         if ipv6 {
             let v6 = NEIPv6Settings(addresses: ["fdfe:dcba:9876::2"], networkPrefixLengths: [126])
-            v6.includedRoutes = [.default()]
+            v6.includedRoutes = [NEIPv6Route(destinationAddress: "fdfe:dcba:9876::1", networkPrefixLength: 128), .default()]
             settings.ipv6Settings = v6
         }
         let dns = NEDNSSettings(servers: ["198.18.0.1"])

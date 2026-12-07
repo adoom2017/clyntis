@@ -33,52 +33,6 @@ impl NativeTun {
 }
 
 #[cfg(windows)]
-fn ensure_windows_tun_loopback_firewall_rule() {
-    use std::os::windows::process::CommandExt;
-    use std::sync::OnceLock;
-    static APPLIED: OnceLock<()> = OnceLock::new();
-    APPLIED.get_or_init(|| {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
-        let Some(program) = exe.to_str() else {
-            return;
-        };
-        let _ = std::process::Command::new("netsh")
-            .args([
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                "name=Clyntis TUN Loopback",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let program_arg = format!("program={program}");
-        let res = std::process::Command::new("netsh")
-            .args([
-                "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                "name=Clyntis TUN Loopback",
-                "dir=in",
-                "action=allow",
-                "protocol=TCP",
-                "localip=198.18.0.1,fdfe:dcba:9876::1",
-                "remoteip=198.18.0.2,fdfe:dcba:9876::2",
-                &program_arg,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if let Err(error) = res {
-            tracing::debug!(%error, "could not install Windows TUN loopback firewall rule");
-        }
-    });
-}
-
-#[cfg(windows)]
 fn windows_local_discovery_packet(packet: &[u8]) -> bool {
     match packet.first().map(|byte| byte >> 4) {
         Some(4) if packet.len() >= 20 => {
@@ -135,10 +89,13 @@ impl NativeTun {
                 tracing::debug!(%path, %error, "could not relax Linux TUN rp_filter");
             }
         }
-        #[cfg(windows)]
-        ensure_windows_tun_loopback_firewall_rule();
         Ok(Self {
             device,
+            // A successful bind cannot verify the SYN-ACK return path through
+            // utun routing or Wintun firewall policy. Use smoltcp from the first SYN.
+            #[cfg(any(target_os = "macos", windows))]
+            system_addrs: None,
+            #[cfg(not(any(target_os = "macos", windows)))]
             system_addrs: Some(SystemTunAddrs {
                 local_v4: Ipv4Addr::new(198, 18, 0, 1),
                 peer_v4: Ipv4Addr::new(198, 18, 0, 2),

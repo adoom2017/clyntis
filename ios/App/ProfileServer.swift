@@ -1,4 +1,5 @@
 import Network
+import os
 import UIKit
 
 /// Serves a configuration profile on loopback for a short while and opens it
@@ -23,16 +24,25 @@ final class ProfileServer {
     /// Starts serving and opens the profile's URL in Safari.
     func open() async throws {
         let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            var resumed = false
+            let pending = OSAllocatedUnfairLock<CheckedContinuation<UInt16, Error>?>(
+                initialState: continuation
+            )
             listener.stateUpdateHandler = { [listener] state in
-                guard !resumed else { return }
                 switch state {
                 case .ready:
-                    resumed = true
-                    continuation.resume(returning: listener.port?.rawValue ?? 0)
+                    let continuation = pending.withLock { state in
+                        let current = state
+                        state = nil
+                        return current
+                    }
+                    continuation?.resume(returning: listener.port?.rawValue ?? 0)
                 case .failed(let error):
-                    resumed = true
-                    continuation.resume(throwing: error)
+                    let continuation = pending.withLock { state in
+                        let current = state
+                        state = nil
+                        return current
+                    }
+                    continuation?.resume(throwing: error)
                 default: break
                 }
             }

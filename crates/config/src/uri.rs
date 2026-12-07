@@ -988,7 +988,10 @@ fn build_tailscale_mapping(
     if let Some(exit) = exit_node {
         map.insert(Value::from("exit-node"), Value::from(exit));
     }
-    map.insert(Value::from("accept-routes"), Value::from(input.accept_routes));
+    map.insert(
+        Value::from("accept-routes"),
+        Value::from(input.accept_routes),
+    );
     if input.ephemeral {
         map.insert(Value::from("ephemeral"), Value::from(true));
     }

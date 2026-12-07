@@ -1,7 +1,93 @@
 import XCTest
+import Network
+import NetworkExtension
 @testable import Clyntis
 
 final class ProfileStoreTests: XCTestCase {
+    /// Opt-in: exercise the installed packet tunnel and DNS-over-TCP from an app process.
+    func testPhysicalDeviceTunnelTCP() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["CLYNTIS_DEVICE_TUN_TEST"] == "1")
+        let identifier = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "ClyntisTunnelIdentifier") as? String)
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        let manager = try XCTUnwrap(managers.first {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == identifier
+        }, "Connect this app's VPN once to create a testable configuration")
+        let connection = manager.connection
+        let startedByTest = connection.status == .disconnected
+        defer { if startedByTest, connection.status != .disconnected { connection.stopVPNTunnel() } }
+        let startTime = Date()
+        if startedByTest { try connection.startVPNTunnel() }
+        for _ in 0..<100 where connection.status != .connected {
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        XCTAssertEqual(connection.status, .connected)
+        guard connection.status == .connected else { return }
+        for attempt in 0..<4 {
+            if attempt != 0 { try await Task.sleep(for: .seconds(11)) }
+            XCTAssertEqual(connection.status, .connected)
+            await checkTunnelDNSTCP()
+            var request = URLRequest(url: try XCTUnwrap(URL(string: "https://www.apple.com/library/test/success.html")))
+            request.timeoutInterval = 15
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.finishTasksAndInvalidate() }
+            do {
+                let (body, response) = try await session.data(for: request)
+                XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+                XCTAssertTrue(String(decoding: body, as: UTF8.self).contains("Success"))
+            } catch {
+                XCTFail("HTTPS over the packet tunnel: \(error.localizedDescription)")
+                break
+            }
+            XCTAssertEqual(connection.status, .connected)
+        }
+        if startedByTest {
+            connection.stopVPNTunnel()
+            for _ in 0..<50 where connection.status != .disconnected {
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            XCTAssertEqual(connection.status, .disconnected)
+        }
+        // Include only stack and admission diagnostics, never request URLs or credentials.
+        let logDate = DateFormatter()
+        logDate.locale = Locale(identifier: "en_US_POSIX")
+        logDate.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        let startedAt = logDate.string(from: startTime)
+        let entries = LogFile.shared.entries(maxBytes: 2 * 1024 * 1024).filter { $0.date >= startedAt }
+        let markers = ["TUN packet device has no native TCP loopback", "TUN system TCP stack active", "TUN listener returned no SYN-ACK",
+                       "cannot bind TUN system TCP listener", "limiting new connections",
+                       "TUN DNS queries and TCP sessions failed", "start: tunnel up", "stop: reason="]
+        for entry in entries.filter({ entry in markers.contains(where: entry.message.contains) }).suffix(15) {
+            let message = entry.message.components(separatedBy: " last_dns_error=").first ?? ""
+            print("TUN diagnostic [\(entry.date)]: \(message.components(separatedBy: " last_tcp_error=").first ?? "")")
+        }
+    }
+
+    private func checkTunnelDNSTCP() async {
+        let tcp = NWConnection(host: "198.18.0.1", port: 53, using: .tcp)
+        let reply = expectation(description: "DNS answer over the physical packet tunnel")
+        defer { tcp.cancel() }
+        // A IN example.com, with TCP length prefix and a known transaction ID.
+        let query = Data([0, 29, 0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+                          7, 101, 120, 97, 109, 112, 108, 101, 3, 99, 111, 109, 0, 0, 1, 0, 1])
+        tcp.start(queue: DispatchQueue(label: "clyntis.device-tcp-test"))
+        tcp.send(content: query, completion: .contentProcessed { error in
+            if let error { XCTFail("DNS write: \(error)") }
+        })
+        tcp.receive(minimumIncompleteLength: 14, maximumLength: 65535) { data, _, _, error in
+            defer { reply.fulfill() }
+            guard let data, data.count >= 14 else {
+                XCTFail("No TCP DNS response: \(String(describing: error))")
+                return
+            }
+            XCTAssertEqual(Array(data[2..<4]), [0x12, 0x34])
+            XCTAssertNotEqual(data[4] & 0x80, 0)
+            XCTAssertEqual(data[5] & 0x0f, 0)
+            XCTAssertNotEqual(UInt16(data[8]) << 8 | UInt16(data[9]), 0)
+        }
+        await fulfillment(of: [reply], timeout: 15)
+    }
+
     func testFailedValidationDoesNotPersistCredentials() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -18,9 +18,9 @@ pub fn mitm_check_host() -> &'static str {
 }
 mod ntp;
 mod packet;
-mod tcp_nat;
 mod profile;
 mod resources;
+mod tcp_nat;
 pub use resources::Freshness;
 mod dns_leak;
 pub use dns_leak::{DnsLeakAudit, DnsLeakTest};

@@ -459,8 +459,8 @@ pub struct Tun {
     pub route_exclude_address: Vec<ipnet::IpNet>,
     pub dns_hijack: Vec<String>,
     /// TCP congestion control for TUN connections: cubic, reno, bbr or bbr3.
-    /// `cubic`/`reno` apply to the `gvisor` (`smoltcp`) stack; `mixed`/`system`
-    /// delegates TCP congestion control to the host OS kernel. Absent: none.
+    /// `cubic`/`reno` apply when smoltcp handles TCP. Native TCP uses the host
+    /// kernel's controller. If unset, smoltcp uses no congestion controller.
     pub congestion_controller: Option<String>,
 }
 impl Default for Tun {
@@ -903,8 +903,6 @@ impl Config {
             ["strict", "always", "off"].contains(&self.find_process_mode.as_str()),
             "invalid find-process-mode"
         );
-        // Labels only: every stack name runs the native smoltcp stack. mihomo
-        // 1.19.32 made `mips` its default.
         ensure!(
             ["gvisor", "system", "mixed", "mips"].contains(&self.tun.stack.as_str()),
             "invalid tun.stack"

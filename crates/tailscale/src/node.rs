@@ -191,7 +191,12 @@ impl NetMap {
         }
         // Longest prefix wins; then peer's own IP, primary HA router, online peer.
         entries.sort_by_key(|(net, own, primary, online, _)| {
-            (std::cmp::Reverse(net.prefix_len()), !*own, !*primary, !*online)
+            (
+                std::cmp::Reverse(net.prefix_len()),
+                !*own,
+                !*primary,
+                !*online,
+            )
         });
         let table = entries
             .into_iter()
@@ -814,12 +819,7 @@ async fn session(inner: &Arc<Inner>, state: &mut State) -> Result<()> {
                     .filter(|p| !p.key.is_zero() && !p.expired)
                     .flat_map(|p| p.allowed().iter().chain(p.primary_routes.iter()))
                     .filter(|net| net.prefix_len() != 0)
-                    .filter(|net| {
-                        !netmap
-                            .peers
-                            .values()
-                            .any(|p| p.addresses.contains(net))
-                    })
+                    .filter(|net| !netmap.peers.values().any(|p| p.addresses.contains(net)))
                     .map(ToString::to_string)
                     .collect()
             } else {
@@ -987,9 +987,19 @@ mod tests {
     #[test]
     fn prefers_primary_routes_and_online_ha_subnet_routers() {
         let mut map = NetMap::default();
-        let mut standby = peer(1, "router-a", "100.64.0.10/32", &["100.64.0.10/32", "192.168.2.0/24"]);
+        let mut standby = peer(
+            1,
+            "router-a",
+            "100.64.0.10/32",
+            &["100.64.0.10/32", "192.168.2.0/24"],
+        );
         standby.online = Some(true);
-        let mut primary = peer(2, "router-b", "100.64.0.11/32", &["100.64.0.11/32", "192.168.2.0/24"]);
+        let mut primary = peer(
+            2,
+            "router-b",
+            "100.64.0.11/32",
+            &["100.64.0.11/32", "192.168.2.0/24"],
+        );
         primary.primary_routes = vec!["192.168.2.0/24".parse().unwrap()];
         primary.online = Some(true);
         map.peers.insert(standby.id, standby);
@@ -1003,15 +1013,28 @@ mod tests {
 
         // When neither has PrimaryRoutes, an online peer beats an offline peer.
         let mut ha = NetMap::default();
-        let mut offline = peer(3, "offline-gw", "100.64.0.12/32", &["100.64.0.12/32", "192.168.2.0/24"]);
+        let mut offline = peer(
+            3,
+            "offline-gw",
+            "100.64.0.12/32",
+            &["100.64.0.12/32", "192.168.2.0/24"],
+        );
         offline.online = Some(false);
-        let mut online = peer(4, "online-gw", "100.64.0.13/32", &["100.64.0.13/32", "192.168.2.0/24"]);
+        let mut online = peer(
+            4,
+            "online-gw",
+            "100.64.0.13/32",
+            &["100.64.0.13/32", "192.168.2.0/24"],
+        );
         online.online = Some(true);
         ha.peers.insert(offline.id, offline);
         ha.peers.insert(online.id, online);
         let ha_routes = ha.routes(&options(None, true), 2);
         assert_eq!(
-            ha_routes.lookup("192.168.2.1".parse().unwrap()).unwrap().key,
+            ha_routes
+                .lookup("192.168.2.1".parse().unwrap())
+                .unwrap()
+                .key,
             Public([4; 32])
         );
     }
@@ -1024,27 +1047,46 @@ mod tests {
         unapproved.hostinfo = Some(serde_json::json!({ "RoutableIPs": ["192.168.2.0/24"] }));
         map.peers.insert(unapproved.id, unapproved);
         let msg = map.diagnose_unrouted(ip, &options(None, true));
-        assert!(msg.contains("unapproved subnet route 192.168.2.0/24"), "{msg}");
+        assert!(
+            msg.contains("unapproved subnet route 192.168.2.0/24"),
+            "{msg}"
+        );
         assert!(msg.contains("nas"), "{msg}");
 
         let mut approved_map = NetMap::default();
         approved_map.peers.insert(
             2,
-            peer(2, "gw", "100.64.0.6/32", &["100.64.0.6/32", "192.168.2.0/24"]),
+            peer(
+                2,
+                "gw",
+                "100.64.0.6/32",
+                &["100.64.0.6/32", "192.168.2.0/24"],
+            ),
         );
         let disabled_msg = approved_map.diagnose_unrouted(ip, &options(None, false));
-        assert!(disabled_msg.contains("accept-routes is disabled"), "{disabled_msg}");
+        assert!(
+            disabled_msg.contains("accept-routes is disabled"),
+            "{disabled_msg}"
+        );
         assert!(disabled_msg.contains("gw"), "{disabled_msg}");
 
         let mut expired_map = NetMap::default();
-        let mut exp = peer(3, "old-gw", "100.64.0.7/32", &["100.64.0.7/32", "192.168.2.0/24"]);
+        let mut exp = peer(
+            3,
+            "old-gw",
+            "100.64.0.7/32",
+            &["100.64.0.7/32", "192.168.2.0/24"],
+        );
         exp.expired = true;
         expired_map.peers.insert(exp.id, exp);
         let expired_msg = expired_map.diagnose_unrouted(ip, &options(None, true));
         assert!(expired_msg.contains("expired peer old-gw"), "{expired_msg}");
 
         let plain_msg = NetMap::default().diagnose_unrouted(ip, &options(None, true));
-        assert!(plain_msg.contains("not routed by this tailnet"), "{plain_msg}");
+        assert!(
+            plain_msg.contains("not routed by this tailnet"),
+            "{plain_msg}"
+        );
     }
 
     #[test]

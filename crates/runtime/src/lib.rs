@@ -446,16 +446,6 @@ pub async fn run(
         "TLS backend: BoringSSL; default client fingerprint: {}",
         config.global_client_fingerprint
     );
-    if config.tun.enable {
-        let stack_mode = match config.tun.stack.as_str() {
-            "mixed" | "system" => "native OS TCP + userspace UDP (mixed)",
-            _ => "userspace smoltcp TCP + userspace UDP (gvisor)",
-        };
-        eprintln!(
-            "TUN stack ({}): {stack_mode}",
-            config.tun.stack
-        );
-    }
     #[cfg(target_os = "macos")]
     let automatic_dns = config.tun.auto_route && config.tun.auto_dns && config.dns.enable;
     let upstream_dns = if config.dns.enable {
@@ -533,6 +523,16 @@ pub async fn run(
     let packets = desktop
         .as_ref()
         .map(|d| d.device.clone() as Arc<dyn clyntis_platform::PacketIo>);
+    if let Some(device) = &packets {
+        let stack_mode = if matches!(config.tun.stack.as_str(), "mixed" | "system")
+            && device.system_tun_addrs().is_some()
+        {
+            "native OS TCP + userspace UDP"
+        } else {
+            "userspace smoltcp TCP + userspace UDP"
+        };
+        eprintln!("TUN stack ({}): {stack_mode}", config.tun.stack);
+    }
     let core = Core::new(config, hooks)?;
     logging::init(&core.config.log, &directory, core.events.clone())?;
     if core.config.log.log_path.is_empty() {

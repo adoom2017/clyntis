@@ -7,7 +7,9 @@
 //! rewritten back to the original 4-tuple. Accepted OS `TcpStream`s feed
 //! directly into `packet::tcp_session`.
 
-use crate::packet::{Budget, Flow, TX_POOL, checksum, partial_sum, write_ipv4_header, write_ipv6_header};
+use crate::packet::{
+    Budget, Flow, TX_POOL, checksum, partial_sum, write_ipv4_header, write_ipv6_header,
+};
 use anyhow::{Context, Result};
 use clyntis_platform::SystemTunAddrs;
 use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Packet, Ipv6ExtHeader, Ipv6Packet, TcpPacket};
@@ -33,6 +35,7 @@ const TCP_RST: u8 = 0x04;
 const TCP_ACK: u8 = 0x10;
 
 const SYN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const HOST_HANDSHAKE_GRACE: Duration = Duration::from_secs(1);
 const UNACCEPTED_ACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
 const FIN_CLOSING_TTL: Duration = Duration::from_secs(15);
 const RST_CLOSING_TTL: Duration = Duration::from_secs(3);
@@ -113,10 +116,18 @@ struct TcpNatTable<A: Copy + Eq + Hash> {
     next_port: u16,
     max_active: usize,
     max_total: usize,
+    path: ReturnPath,
+}
+
+#[derive(PartialEq)]
+enum ReturnPath {
+    Unconfirmed,
+    Native,
+    Userspace,
 }
 
 impl<A: Copy + Eq + Hash> TcpNatTable<A> {
-    fn new(max_active: usize) -> Self {
+    fn new(max_active: usize, hosted: bool) -> Self {
         static PORT_CURSOR: AtomicU16 = AtomicU16::new(NAT_PORT_MIN);
         let max_total = (max_active.saturating_mul(4)).clamp(512, 16_384);
         let offset = PORT_CURSOR.fetch_add(257, Ordering::Relaxed);
@@ -129,7 +140,32 @@ impl<A: Copy + Eq + Hash> TcpNatTable<A> {
             next_port,
             max_active,
             max_total,
+            path: if hosted {
+                ReturnPath::Unconfirmed
+            } else {
+                ReturnPath::Native
+            },
         }
+    }
+
+    fn use_userspace(
+        &mut self,
+        flow: &FlowTuple<A>,
+        syn: bool,
+        now: Instant,
+        family: &str,
+    ) -> bool {
+        if self.path == ReturnPath::Unconfirmed && syn
+            && self.by_flow.get(flow).and_then(|port| self.by_port.get(port)).is_some_and(|entry|
+                matches!(entry.state, NatState::Syn { last_seen } if now.saturating_duration_since(last_seen) >= HOST_HANDSHAKE_GRACE))
+        {
+            // No SYN-ACK has ever returned on this family. No established native
+            // connection can be displaced; pass this original retry to smoltcp.
+            let pending = self.clear_all();
+            self.path = ReturnPath::Userspace;
+            tracing::warn!(family, pending, "TUN listener returned no SYN-ACK; using userspace TCP");
+        }
+        self.path == ReturnPath::Userspace
     }
 
     fn allocate_port(&mut self) -> Option<u16> {
@@ -187,6 +223,7 @@ impl<A: Copy + Eq + Hash> TcpNatTable<A> {
             }
             NatState::Closing { .. } => return None,
         }
+        self.path = ReturnPath::Native;
         Some(entry.flow)
     }
 
@@ -229,7 +266,10 @@ impl<A: Copy + Eq + Hash> TcpNatTable<A> {
                 NatState::Active {
                     accepted,
                     last_seen,
-                } => !accepted && now.saturating_duration_since(last_seen) >= UNACCEPTED_ACTIVE_TIMEOUT,
+                } => {
+                    !accepted
+                        && now.saturating_duration_since(last_seen) >= UNACCEPTED_ACTIVE_TIMEOUT
+                }
                 NatState::Closing { since, rst } => {
                     let ttl = if rst {
                         RST_CLOSING_TTL
@@ -321,10 +361,10 @@ impl SystemTcp {
             addrs,
             listener_v4,
             port_v4,
-            nat4: TcpNatTable::new(budget.max_tcp),
+            nat4: TcpNatTable::new(budget.max_tcp, addrs.bind_unspecified),
             listener_v6,
             port_v6,
-            nat6: TcpNatTable::new(budget.max_tcp),
+            nat6: TcpNatTable::new(budget.max_tcp, addrs.bind_unspecified),
         })
     }
 
@@ -346,6 +386,16 @@ impl SystemTcp {
 
     pub(crate) fn active_count(&self) -> usize {
         self.nat4.active_count + self.nat6.active_count
+    }
+
+    pub(crate) fn pending_handshakes(&self) -> usize {
+        self.nat4
+            .by_port
+            .values()
+            .map(|e| e.state)
+            .chain(self.nat6.by_port.values().map(|e| e.state))
+            .filter(|state| matches!(state, NatState::Syn { .. }))
+            .count()
     }
 
     pub(crate) fn expire(&mut self, now: Instant) {
@@ -501,26 +551,16 @@ impl SystemTcp {
         let is_syn_only = (flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN;
 
         // 1. Return packet from the local OS kernel listener back to the client.
-        if src_ip == self.addrs.local_v4
-            && src_port == self.port_v4
-            && dst_ip == self.addrs.peer_v4
+        if src_ip == self.addrs.local_v4 && src_port == self.port_v4 && dst_ip == self.addrs.peer_v4
         {
             let Some(entry) = self.nat4.by_port.get(&dst_port) else {
                 if is_rst {
                     return PacketAction::Drop;
                 }
-                let seq = u32::from_be_bytes([
-                    pkt[ihl + 4],
-                    pkt[ihl + 5],
-                    pkt[ihl + 6],
-                    pkt[ihl + 7],
-                ]);
-                let ack = u32::from_be_bytes([
-                    pkt[ihl + 8],
-                    pkt[ihl + 9],
-                    pkt[ihl + 10],
-                    pkt[ihl + 11],
-                ]);
+                let seq =
+                    u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
+                let ack =
+                    u32::from_be_bytes([pkt[ihl + 8], pkt[ihl + 9], pkt[ihl + 10], pkt[ihl + 11]]);
                 let tcp_payload_len = total_len - ihl - data_offset;
                 return match build_rst_v4(
                     dst_ip,
@@ -537,6 +577,9 @@ impl SystemTcp {
                 };
             };
             let flow = entry.flow;
+            if flags & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN | TCP_ACK {
+                self.nat4.path = ReturnPath::Native;
+            }
             if is_rst {
                 self.nat4.mark_closing(dst_port, now, true);
             } else if let Some(entry) = self.nat4.by_port.get_mut(&dst_port) {
@@ -577,6 +620,9 @@ impl SystemTcp {
             target_port: dst_port,
         };
 
+        if self.nat4.use_userspace(&tuple, is_syn_only, now, "IPv4") {
+            return PacketAction::PassThrough;
+        }
         if let Some(&nat_port) = self.nat4.by_flow.get(&tuple) {
             let is_closing = self
                 .nat4
@@ -596,10 +642,10 @@ impl SystemTcp {
                     self.nat4.mark_closing(nat_port, now, true);
                 } else if let Some(entry) = self.nat4.by_port.get_mut(&nat_port) {
                     match &mut entry.state {
-                        NatState::Syn { last_seen } | NatState::Active { last_seen, .. } => {
+                        NatState::Active { last_seen, .. } => {
                             *last_seen = now;
                         }
-                        NatState::Closing { .. } => {}
+                        NatState::Syn { .. } | NatState::Closing { .. } => {}
                     }
                 }
                 rewrite_v4_tcp(
@@ -749,9 +795,7 @@ impl SystemTcp {
         let is_syn_only = (flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN;
 
         // 1. Return packet from local IPv6 listener back to client.
-        if src_ip == self.addrs.local_v6
-            && src_port == self.port_v6
-            && dst_ip == self.addrs.peer_v6
+        if src_ip == self.addrs.local_v6 && src_port == self.port_v6 && dst_ip == self.addrs.peer_v6
         {
             let Some(entry) = self.nat6.by_port.get(&dst_port) else {
                 if is_rst {
@@ -785,6 +829,9 @@ impl SystemTcp {
                 };
             };
             let flow = entry.flow;
+            if flags & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN | TCP_ACK {
+                self.nat6.path = ReturnPath::Native;
+            }
             if is_rst {
                 self.nat6.mark_closing(dst_port, now, true);
             } else if let Some(entry) = self.nat6.by_port.get_mut(&dst_port) {
@@ -823,6 +870,9 @@ impl SystemTcp {
             target_port: dst_port,
         };
 
+        if self.nat6.use_userspace(&tuple, is_syn_only, now, "IPv6") {
+            return PacketAction::PassThrough;
+        }
         if let Some(&nat_port) = self.nat6.by_flow.get(&tuple) {
             let is_closing = self
                 .nat6
@@ -842,10 +892,10 @@ impl SystemTcp {
                     self.nat6.mark_closing(nat_port, now, true);
                 } else if let Some(entry) = self.nat6.by_port.get_mut(&nat_port) {
                     match &mut entry.state {
-                        NatState::Syn { last_seen } | NatState::Active { last_seen, .. } => {
+                        NatState::Active { last_seen, .. } => {
                             *last_seen = now;
                         }
-                        NatState::Closing { .. } => {}
+                        NatState::Syn { .. } | NatState::Closing { .. } => {}
                     }
                 }
                 rewrite_v6_tcp(
@@ -958,7 +1008,9 @@ async fn bind_tcp_listener(addr: SocketAddr, ipv6: bool) -> Result<TcpListener> 
                 let std_listener: std::net::TcpListener = socket.into();
                 return Ok(TcpListener::from_std(std_listener)?);
             }
-            Err(err) if ipv6 && err.kind() == std::io::ErrorKind::AddrNotAvailable && attempts < 6 => {
+            Err(err)
+                if ipv6 && err.kind() == std::io::ErrorKind::AddrNotAvailable && attempts < 6 =>
+            {
                 attempts += 1;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -1174,14 +1226,7 @@ fn build_tcp_v6(
 }
 
 #[inline]
-fn write_tcp_header(
-    hdr: &mut [u8],
-    src_port: u16,
-    dst_port: u16,
-    seq: u32,
-    ack: u32,
-    flags: u8,
-) {
+fn write_tcp_header(hdr: &mut [u8], src_port: u16, dst_port: u16, seq: u32, ack: u32, flags: u8) {
     hdr.fill(0);
     hdr[0..2].copy_from_slice(&src_port.to_be_bytes());
     hdr[2..4].copy_from_slice(&dst_port.to_be_bytes());
@@ -1195,11 +1240,11 @@ fn write_tcp_header(
 mod tests {
     use super::*;
 
-    fn desktop_addrs() -> SystemTunAddrs {
+    fn loopback_listener_addrs() -> SystemTunAddrs {
         SystemTunAddrs {
-            local_v4: Ipv4Addr::new(198, 18, 0, 1),
+            local_v4: Ipv4Addr::LOCALHOST,
             peer_v4: Ipv4Addr::new(198, 18, 0, 2),
-            local_v6: "fdfe:dcba:9876::1".parse().unwrap(),
+            local_v6: Ipv6Addr::LOCALHOST,
             peer_v6: "fdfe:dcba:9876::2".parse().unwrap(),
             bind_unspecified: false,
             loopback_test: false,
@@ -1215,6 +1260,57 @@ mod tests {
             bind_unspecified: true,
             loopback_test: false,
         }
+    }
+
+    #[tokio::test]
+    async fn hosted_listener_without_a_return_path_releases_pending_flows_on_retry() {
+        let addrs = ios_addrs();
+        let mut sys = SystemTcp::bind(addrs, true, Budget::HOSTED).await.unwrap();
+        let now = Instant::now();
+        let syn = make_v4_tcp(
+            addrs.local_v4,
+            51000,
+            Ipv4Addr::new(203, 0, 113, 1),
+            443,
+            100,
+            0,
+            TCP_SYN,
+            &[],
+            &[],
+        );
+        let mut first = syn.clone();
+        assert!(matches!(
+            sys.process_packet(&mut first, false, now),
+            PacketAction::NewSynRewritten
+        ));
+        let mut retry = syn.clone();
+        let later = now + Duration::from_secs(3);
+        assert!(matches!(
+            sys.process_packet(&mut retry, false, later),
+            PacketAction::PassThrough
+        ));
+        assert_eq!(retry, syn);
+        assert_eq!(sys.active_count(), 0);
+        let mut v6 = make_v6_tcp(
+            addrs.local_v6,
+            51000,
+            "2001:db8::1".parse().unwrap(),
+            443,
+            100,
+            0,
+            TCP_SYN,
+            &[],
+            false,
+        );
+        let mut first6 = v6.clone();
+        assert!(matches!(
+            sys.process_packet(&mut first6, false, later),
+            PacketAction::NewSynRewritten
+        ));
+        assert!(matches!(
+            sys.process_packet(&mut v6, false, later + Duration::from_secs(3)),
+            PacketAction::PassThrough
+        ));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1494,7 +1590,7 @@ mod tests {
     async fn shedding_limit_and_stale_packets_emit_valid_resets() {
         let mut budget = Budget::HOSTED;
         budget.max_tcp = 1;
-        let mut sys = SystemTcp::bind(desktop_addrs(), false, budget)
+        let mut sys = SystemTcp::bind(loopback_listener_addrs(), false, budget)
             .await
             .unwrap();
         let now = Instant::now();

@@ -1163,12 +1163,7 @@ impl DnsHijack {
         })
     }
 }
-async fn tcp_session<S>(
-    core: Arc<Core>,
-    flow: Flow,
-    hijack: bool,
-    mut stream: S,
-) -> Result<()>
+async fn tcp_session<S>(core: Arc<Core>, flow: Flow, hijack: bool, mut stream: S) -> Result<()>
 where
     S: clyntis_protocol::IoStream + 'static,
 {
@@ -1595,7 +1590,9 @@ async fn send_one(io: &dyn PacketIo, packet: Vec<u8>) -> Result<()> {
         TrySendPacket::Sent(Some(buf)) => TX_POOL.put(buf),
         TrySendPacket::Sent(None) => {}
         TrySendPacket::Full(packet) => {
-            if let Some(buf) = tokio::time::timeout(Duration::from_secs(5), io.send_owned(packet)).await?? {
+            if let Some(buf) =
+                tokio::time::timeout(Duration::from_secs(5), io.send_owned(packet)).await??
+            {
                 TX_POOL.put(buf);
             }
         }
@@ -1632,6 +1629,10 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 }
             }
         } else {
+            tracing::info!(
+                stack = %core.config.tun.stack,
+                "TUN packet device has no native TCP loopback; using userspace TCP"
+            );
             None
         }
     } else {
@@ -1710,6 +1711,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
     // SYNs smoltcp answered with a reset because the flow table was full or
     // the memory guard was shedding; nothing else reports them.
     let mut tcp_refused = 0u64;
+    let mut tcp_refused_memory = 0u64;
     let mut last_tcp_error: Option<String> = None;
     let mut failures_logged = [0u64; 2];
     let mut tasks: JoinSet<TaskDone> = JoinSet::new();
@@ -1897,7 +1899,8 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     }
                     if let Some(sys) = system_tcp.as_mut() {
                         use crate::tcp_nat::PacketAction;
-                        match sys.process_packet(&mut raw, guard.refuses_new_tcp(), Instant::now()) {
+                        let at_capacity = sys.active_count() + tcp_flows.len() >= budget.max_tcp;
+                        match sys.process_packet(&mut raw, guard.refuses_new_tcp() || at_capacity, Instant::now()) {
                             PacketAction::NewSynRewritten => {
                                 guard.admitted_tcp();
                                 if let Err(
@@ -1921,6 +1924,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                             }
                             PacketAction::RefusedSyn(rst) => {
                                 tcp_refused += 1;
+                                tcp_refused_memory += u64::from(guard.refuses_new_tcp());
                                 if let Err(
                                     mpsc::error::TrySendError::Full(pkt)
                                     | mpsc::error::TrySendError::Closed(pkt),
@@ -2106,10 +2110,12 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                         }
                     } else {
                         let admit_tcp = syn && !tcp_flows.contains_key(&flow);
-                        if admit_tcp && (guard.refuses_new_tcp() || tcp_flows.len() >= budget.max_tcp) {
+                        let at_capacity = tcp_flows.len() + system_tcp.as_ref().map_or(0, |s| s.active_count()) >= budget.max_tcp;
+                        if admit_tcp && (guard.refuses_new_tcp() || at_capacity) {
                             tcp_refused += 1;
+                            tcp_refused_memory += u64::from(guard.refuses_new_tcp());
                         }
-                        if admit_tcp && !guard.refuses_new_tcp() && tcp_flows.len() < budget.max_tcp {
+                        if admit_tcp && !guard.refuses_new_tcp() && !at_capacity {
                             guard.admitted_tcp();
                             let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; budget.tcp_buffer]), tcp::SocketBuffer::new(vec![0; budget.tcp_buffer]));
                             socket.set_timeout(Some(NetDuration::from_secs(300)));
@@ -2202,7 +2208,11 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                         last_dns_error = drops.last_dns_error.lock().unwrap().take().as_deref(),
                         tcp_failed,
                         tcp_refused,
-                        tcp_flows = system_tcp.as_ref().map_or(tcp_flows.len(), |s| s.active_count()),
+                        tcp_refused_memory,
+                        tcp_refused_capacity = tcp_refused - tcp_refused_memory,
+                        tcp_nat_pending = system_tcp.as_ref().map_or(0, |s| s.pending_handshakes()),
+                        tcp_flows =
+                            tcp_flows.len() + system_tcp.as_ref().map_or(0, |s| s.active_count()),
                         last_tcp_error = last_tcp_error.take().as_deref(),
                         "TUN DNS queries and TCP sessions failed in the last {}s",
                         DROPS_LOG_EVERY.as_secs()
@@ -2210,13 +2220,14 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     failures_logged = dns;
                     tcp_failed = 0;
                     tcp_refused = 0;
+                    tcp_refused_memory = 0;
                 }
             }
         }
         if guard.due() {
             let was_shedding = guard.shedding;
             let closed = guard.check(&core, memory::usage(), || Load {
-                tcp_flows: system_tcp.as_ref().map_or(tcp_flows.len(), |s| s.active_count()),
+                tcp_flows: tcp_flows.len() + system_tcp.as_ref().map_or(0, |s| s.active_count()),
                 udp_flows: udp.flows.len() + direct_udp.destination_count(),
                 udp_ports: direct_udp.port_count(),
                 queued_packets: device.incoming.len(),

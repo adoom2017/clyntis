@@ -2,7 +2,9 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use clyntis_config::network::NetworkInfo;
 use clyntis_core::{Core, Running};
-use clyntis_platform::{PacketIo, PlatformHooks, SystemTunAddrs, TrySendPacket};
+#[cfg(not(target_os = "ios"))]
+use clyntis_platform::SystemTunAddrs;
+use clyntis_platform::{PacketIo, PlatformHooks, TrySendPacket};
 use std::{
     cell::Cell,
     ffi::c_void,
@@ -251,6 +253,10 @@ impl PacketIo for HostPackets {
         self.notify_output();
         Ok(())
     }
+    // On iOS the native listener's SYN-ACK does not return through
+    // NEPacketTunnelFlow. Use PacketIo's default (no native TCP support) so
+    // smoltcp handles the first SYN instead of waiting for a client retry.
+    #[cfg(not(target_os = "ios"))]
     fn system_tun_addrs(&self) -> Option<SystemTunAddrs> {
         Some(SystemTunAddrs {
             local_v4: std::net::Ipv4Addr::new(198, 18, 0, 2),
