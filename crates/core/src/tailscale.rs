@@ -178,7 +178,7 @@ fn options(core: &Core, proxy: &Proxy) -> clyntis_tailscale::Options {
             .unwrap_or_else(|| "https://controlplane.tailscale.com".into()),
         state_path: dir.join("state.json"),
         ephemeral: t.ephemeral,
-        accept_routes: t.accept_routes.unwrap_or(false),
+        accept_routes: t.accept_routes.unwrap_or(true),
         exit_node: t.exit_node.clone(),
         os: os().into(),
         serve: t
@@ -260,6 +260,27 @@ mod tests {
         let error = core.dial(&target, None).await.err().unwrap();
         assert!(format!("{error:#}").contains("turned off"), "{error:#}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn accept_routes_defaults_to_true_and_respects_explicit_false() {
+        let omitted = clyntis_config::Config::parse(
+            b"proxies:\n  - {name: ts, type: tailscale, auth-key: tskey-auth-x}\n",
+        )
+        .unwrap();
+        let explicit_false = clyntis_config::Config::parse(
+            b"proxies:\n  - {name: ts, type: tailscale, auth-key: tskey-auth-x, accept-routes: false}\n",
+        )
+        .unwrap();
+        let core_omitted =
+            crate::Core::new(omitted, std::sync::Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        let core_false = crate::Core::new(
+            explicit_false,
+            std::sync::Arc::new(clyntis_platform::DefaultHooks),
+        )
+        .unwrap();
+        assert!(super::options(&core_omitted, &core_omitted.config.proxies[0]).accept_routes);
+        assert!(!super::options(&core_false, &core_false.config.proxies[0]).accept_routes);
     }
 
     #[test]

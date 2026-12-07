@@ -370,7 +370,7 @@ const emptyTailscaleForm: TailscaleFormState = {
   controlUrl: "",
   hostname: "",
   exitNode: "",
-  acceptRoutes: false,
+  acceptRoutes: true,
   ephemeral: false,
   dialerProxy: "",
 };

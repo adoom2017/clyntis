@@ -6,8 +6,6 @@ import { type RewriteStatus, type RewriteSettings } from "../types";
 import { usePageVisible } from "../visibility";
 import { Modal, type Perform, Setting, Toggle } from "../components/common";
 
-type HitFilter = "all" | "reject" | "rewrite";
-
 export function isRejectAction(action: string): boolean {
   const normalized = action.trim().toLowerCase();
   return normalized.startsWith("reject") || normalized === "module-reject";
@@ -60,7 +58,7 @@ export function describeRewrite(
   return null;
 }
 
-function moduleLabel(name: string) {
+export function moduleLabel(name: string) {
   return name === "custom" ? t("自定义规则") : name;
 }
 
@@ -154,59 +152,36 @@ function RewriteModulesList({
 
 function RecentHitsList({
   recent,
-  filter,
-  onFilterChange,
   copiedUrl,
   onCopy,
+  onOpenBlocked,
 }: {
   recent: RewriteStatus["recent"];
-  filter: HitFilter;
-  onFilterChange: (next: HitFilter) => void;
   copiedUrl: string | null;
   onCopy: (url: string) => void;
+  onOpenBlocked?: () => void;
 }) {
-  const filtered = recent.filter((hit) => {
-    if (filter === "reject") return isRejectAction(hit.action);
-    if (filter === "rewrite") return !isRejectAction(hit.action);
-    return true;
-  });
+  const filtered = recent.filter((hit) => !isRejectAction(hit.action));
   return (
     <div>
       <div className="rewrite-hits-header">
-        <span className="sub-heading">{t("最近生效记录")}</span>
-        <div className="segmented" role="group" aria-label={t("筛选生效类型")}>
-          {(
-            [
-              ["all", t("全部")],
-              ["reject", t("仅拦截")],
-              ["rewrite", t("仅改写")],
-            ] as [HitFilter, string][]
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              aria-pressed={filter === id}
-              className={filter === id ? "selected" : ""}
-              onClick={() => onFilterChange(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <span className="sub-heading">{t("最近改写记录")}</span>
+        {onOpenBlocked && (
+          <button className="text-button" onClick={onOpenBlocked}>
+            {t("查看拦截记录")}
+          </button>
+        )}
       </div>
       <div className="hits-list">
         {filtered.length === 0 ? (
-          <div className="hit-item muted">{t("暂无命中记录")}</div>
+          <div className="hit-item muted">{t("暂无改写记录")}</div>
         ) : (
           filtered.map((hit) => (
             <div
               className="hit-item"
               key={`${hit.module}-${hit.action}-${hit.url}`}
             >
-              <span
-                className={`action-badge ${
-                  isRejectAction(hit.action) ? "reject" : "rewrite"
-                }`}
-              >
+              <span className="action-badge rewrite">
                 {rewriteActionLabel(hit.action)}
               </span>
               <div className="hit-item-main">
@@ -244,32 +219,37 @@ function RecentHitsList({
 export function RewritePanel({
   compact = false,
   perform,
+  externalStatus,
+  onOpenBlocked,
 }: {
   compact?: boolean;
   perform?: Perform;
+  externalStatus?: RewriteStatus | null;
+  onOpenBlocked?: () => void;
 }) {
-  const [status, setStatus] = useState<RewriteStatus | null>(null);
+  const [polledStatus, setPolledStatus] = useState<RewriteStatus | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
-  const [hitFilter, setHitFilter] = useState<HitFilter>("all");
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const shown = usePageVisible();
+  const managedExternally = externalStatus !== undefined;
 
-  const load = useCallback(
-    () =>
-      void invoke<RewriteStatus>("rewrite_status")
-        .then(setStatus)
-        .catch(() => setStatus(null)),
-    [],
-  );
+  const load = useCallback(() => {
+    if (managedExternally) return;
+    void invoke<RewriteStatus>("rewrite_status")
+      .then(setPolledStatus)
+      .catch(() => setPolledStatus(null));
+  }, [managedExternally]);
 
   useEffect(() => {
+    if (managedExternally) return;
     load();
     if (!shown) return;
     const timer = window.setInterval(load, 3000);
     return () => window.clearInterval(timer);
-  }, [shown, load]);
+  }, [managedExternally, shown, load]);
 
+  const status = managedExternally ? externalStatus : polledStatus;
   if (!status?.enabled) return null;
 
   const decrypting = status.decrypting;
@@ -289,7 +269,9 @@ export function RewritePanel({
   const problems = status.modules.filter(
     (m) => m.error || m.updateError || m.missing.length || m.skipped.length,
   ).length;
-  const quickHits = status.recent.slice(0, 3);
+  const quickHits = status.recent
+    .filter((hit) => !isRejectAction(hit.action))
+    .slice(0, 3);
 
   const copyUrl = (url: string) => {
     void navigator.clipboard?.writeText(url).then(() => {
@@ -329,6 +311,11 @@ export function RewritePanel({
           )}
         </h3>
         <div className="mitm-title-actions">
+          {onOpenBlocked && (
+            <button className="text-button" onClick={onOpenBlocked}>
+              {t("拦截记录")}
+            </button>
+          )}
           <button className="text-button" onClick={() => setModalOpen(true)}>
             {t("查看详情")}
           </button>
@@ -372,7 +359,7 @@ export function RewritePanel({
 
         <div className="rewrite-recent-quick">
           <header>
-            <span>{t("最近生效")}</span>
+            <span>{t("最近改写")}</span>
             <span>
               {t("解密主机名 {count} 个", { count: status.hostnames.length })}
             </span>
@@ -392,11 +379,7 @@ export function RewritePanel({
                   onClick={() => copyUrl(hit.url)}
                   title={hit.url}
                 >
-                  <span
-                    className={`action-badge ${
-                      isRejectAction(hit.action) ? "reject" : "rewrite"
-                    }`}
-                  >
+                  <span className="action-badge rewrite">
                     {rewriteActionLabel(hit.action)}
                   </span>
                   <span className="quick-hit-url mono">{hit.url}</span>
@@ -407,7 +390,7 @@ export function RewritePanel({
                 </div>
               ))
             : decrypting && (
-                <span className="muted small">{t("暂无命中记录")}</span>
+                <span className="muted small">{t("暂无改写记录")}</span>
               )}
         </div>
       </div>
@@ -439,10 +422,9 @@ export function RewritePanel({
           </div>
           <RecentHitsList
             recent={status.recent}
-            filter={hitFilter}
-            onFilterChange={setHitFilter}
             copiedUrl={copiedUrl}
             onCopy={copyUrl}
+            onOpenBlocked={onOpenBlocked}
           />
         </div>
       )}
@@ -471,10 +453,16 @@ export function RewritePanel({
             <RewriteModulesList modules={status.modules} hits={status.hits} />
             <RecentHitsList
               recent={status.recent}
-              filter={hitFilter}
-              onFilterChange={setHitFilter}
               copiedUrl={copiedUrl}
               onCopy={copyUrl}
+              onOpenBlocked={
+                onOpenBlocked
+                  ? () => {
+                      setModalOpen(false);
+                      onOpenBlocked();
+                    }
+                  : undefined
+              }
             />
           </div>
         </Modal>

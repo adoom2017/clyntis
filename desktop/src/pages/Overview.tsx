@@ -252,6 +252,7 @@ export function OverviewPage({
   perform,
   onAddProfile,
   onOpenConnections,
+  onOpenBlocked,
 }: {
   state: Snapshot;
   traffic: Traffic[];
@@ -262,6 +263,7 @@ export function OverviewPage({
   perform: Perform;
   onAddProfile: () => void;
   onOpenConnections?: () => void;
+  onOpenBlocked?: () => void;
 }) {
   const [trafficOpen, setTrafficOpen] = useState(false);
   useEffect(() => {
@@ -402,8 +404,20 @@ export function OverviewPage({
         </section>
       </div>
       {running && <NetworkPanel profileId={state.selected} />}
-      {running && <AdblockPanel settings={state.settings} perform={perform} />}
-      {running && <RewritePanel compact perform={perform} />}
+      {running && (
+        <AdblockPanel
+          settings={state.settings}
+          perform={perform}
+          onOpenBlocked={onOpenBlocked}
+        />
+      )}
+      {running && (
+        <RewritePanel
+          compact
+          perform={perform}
+          onOpenBlocked={onOpenBlocked}
+        />
+      )}
       {running && trafficOpen && (
         <TrafficDetailsModal
           running={running}

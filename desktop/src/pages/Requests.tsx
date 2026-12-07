@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
   Ban,
+  Check,
   Copy,
   Download,
   KeyRound,
@@ -23,15 +24,23 @@ import {
   Toggle,
   type Perform,
 } from "../components/common";
-import { describeRewrite, RewritePanel } from "../features/Rewrite";
+import {
+  describeRewrite,
+  isRejectAction,
+  moduleLabel,
+  rewriteActionLabel,
+  RewritePanel,
+} from "../features/Rewrite";
 import {
   bytes,
+  type AdblockStatus,
   type BodyView,
   type CustomRules,
   type MitmInfo,
   type MitmSettings,
   type RequestDetail,
   type RequestEntry,
+  type RewriteStatus,
   type Settings,
 } from "../types";
 
@@ -45,6 +54,19 @@ const PREVIEW_CHAR_LIMIT = 100_000;
 type ParsedUrl = { host: string; rest: string };
 type Row = RequestEntry & { key: string; parsedUrl?: ParsedUrl };
 type Filter = "all" | "http" | "rewritten" | "rejected" | "connections";
+type BlockedSource = "all" | "adblock" | "rewrite" | "rule";
+type BlockedItem = {
+  key: string;
+  source: Exclude<BlockedSource, "all">;
+  time: number;
+  target: string;
+  badge: string;
+  detail: string;
+  count: number;
+  domain?: string;
+  url?: string;
+  row?: Row;
+};
 
 const time = (ms: number) =>
   new Date(ms).toLocaleTimeString(locale(), { hour12: false });
@@ -80,21 +102,33 @@ export function RequestsPage({
   settings,
   perform,
   confirm,
+  initialFilter,
 }: {
   running: boolean;
   settings: Settings;
   perform: Perform;
   confirm: (modal: React.ReactNode) => void;
+  initialFilter?: { filter: Filter; seq: number };
 }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [paused, setPaused] = useState(false);
-  const [filter, setFilter] = useState<Filter>("all");
+  const [filter, setFilter] = useState<Filter>(initialFilter?.filter ?? "all");
+  const [blockedSource, setBlockedSource] = useState<BlockedSource>("all");
   const [query, setQuery] = useState("");
   const [failed, setFailed] = useState(false);
   const [selected, setSelected] = useState<Row | null>(null);
+  const [adblock, setAdblock] = useState<AdblockStatus | null>(null);
+  const [rewrite, setRewrite] = useState<RewriteStatus | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const cursor = useRef(0);
   const generation = useRef(0);
   const shown = usePageVisible();
+
+  useEffect(() => {
+    if (initialFilter && initialFilter.seq > 0) {
+      setFilter(initialFilter.filter);
+    }
+  }, [initialFilter]);
 
   const fetchNew = useCallback(async () => {
     // A full log arrives in pages of 1000.
@@ -141,6 +175,120 @@ export function RequestsPage({
     };
   }, [running, shown, paused, fetchNew]);
 
+  useEffect(() => {
+    if (!running) {
+      setAdblock(null);
+      setRewrite(null);
+      return;
+    }
+    if (!shown || paused) return;
+    let alive = true;
+    const loadStats = () => {
+      void invoke<AdblockStatus>("adblock_status")
+        .then((next) => alive && setAdblock(next))
+        .catch(() => alive && setAdblock(null));
+      void invoke<RewriteStatus>("rewrite_status")
+        .then((next) => alive && setRewrite(next))
+        .catch(() => alive && setRewrite(null));
+    };
+    loadStats();
+    const timer = window.setInterval(loadStats, 3000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [running, shown, paused]);
+
+  const blockedItems = useMemo(() => {
+    const items: BlockedItem[] = [];
+    if (adblock?.enabled) {
+      for (const item of adblock.recent) {
+        items.push({
+          key: `adblock:${item.domain}:${item.via}`,
+          source: "adblock",
+          time: item.time * 1000,
+          target: item.domain,
+          badge: t("去广告"),
+          detail: item.via === "dns" ? "DNS" : t("连接"),
+          count: item.count ?? 1,
+          domain: item.domain,
+        });
+      }
+    }
+    if (rewrite?.enabled) {
+      for (const hit of rewrite.recent) {
+        if (!isRejectAction(hit.action)) continue;
+        items.push({
+          key: `rewrite:${hit.module}:${hit.action}:${hit.url}`,
+          source: "rewrite",
+          time: hit.time * 1000,
+          target: hit.url,
+          badge: rewriteActionLabel(hit.action),
+          detail: `${moduleLabel(hit.module)} · ${hit.action}`,
+          count: hit.count ?? 1,
+          url: hit.url,
+        });
+      }
+    }
+    const rules = new Map<string, BlockedItem>();
+    for (const row of rows) {
+      if (row.status !== "rejected") continue;
+      if (adblock?.enabled && row.rule.startsWith("Adblock")) continue;
+      if (rewrite?.enabled && row.rule === "Module(REJECT)") continue;
+      const groupKey = `${row.host}|${row.rule}`;
+      const existing = rules.get(groupKey);
+      if (existing) {
+        existing.count += 1;
+        if (row.time >= existing.time) {
+          existing.time = row.time;
+          existing.row = row;
+        }
+      } else {
+        rules.set(groupKey, {
+          key: `rule:${groupKey}`,
+          source: "rule",
+          time: row.time,
+          target: row.host,
+          badge: t("规则拦截"),
+          detail: `${row.rule} · ${row.network.toUpperCase()}`,
+          count: 1,
+          row,
+        });
+      }
+    }
+    items.push(...rules.values());
+    items.sort((a, b) => b.time - a.time);
+    return items;
+  }, [adblock, rewrite, rows]);
+
+  const blockedCounts = useMemo(() => {
+    let adblockCount = 0;
+    let rewriteCount = 0;
+    let ruleCount = 0;
+    for (const item of blockedItems) {
+      if (item.source === "adblock") adblockCount += 1;
+      else if (item.source === "rewrite") rewriteCount += 1;
+      else ruleCount += 1;
+    }
+    return {
+      all: blockedItems.length,
+      adblock: adblockCount,
+      rewrite: rewriteCount,
+      rule: ruleCount,
+    };
+  }, [blockedItems]);
+
+  const visibleBlocked = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const words = q ? q.split(/\s+/) : [];
+    return blockedItems.filter((item) => {
+      if (blockedSource !== "all" && item.source !== blockedSource) return false;
+      if (!words.length) return true;
+      const text = `${item.target} ${item.badge} ${item.detail}`.toLowerCase();
+      return words.every((word) => text.includes(word));
+    });
+  }, [blockedItems, blockedSource, query]);
+
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     const words = q ? q.split(/\s+/) : [];
@@ -154,16 +302,37 @@ export function RequestsPage({
   const counts = useMemo(() => {
     let http = 0;
     let rewritten = 0;
-    let rejected = 0;
     let connections = 0;
     for (const row of rows) {
       if (row.status === "http") http += 1;
-      else if (row.status === "rejected") rejected += 1;
       else if (row.status === "closed") connections += 1;
       if (isRewritten(row)) rewritten += 1;
     }
-    return { all: rows.length, http, rewritten, rejected, connections };
-  }, [rows]);
+    return {
+      all: rows.length,
+      http,
+      rewritten,
+      rejected: blockedItems.length,
+      connections,
+    };
+  }, [rows, blockedItems.length]);
+
+  const allowAdblock = (domain: string) => {
+    if (settings.overrides.adblock?.allow.includes(domain)) return;
+    void perform(
+      () => invoke("allow_adblock_domain", { domain }),
+      t("已放行 {domain}", { domain }),
+    );
+  };
+
+  const copyUrl = (url: string) => {
+    void navigator.clipboard?.writeText(url).then(() => {
+      setCopiedUrl(url);
+      window.setTimeout(() => {
+        setCopiedUrl((current) => (current === url ? null : current));
+      }, 1500);
+    });
+  };
 
   const block = (host: string) =>
     confirm(
@@ -177,7 +346,13 @@ export function RequestsPage({
   return (
     <>
       <MitmPanel running={running} settings={settings} perform={perform} />
-      {running && <RewritePanel perform={perform} />}
+      {running && (
+        <RewritePanel
+          perform={perform}
+          externalStatus={rewrite}
+          onOpenBlocked={() => setFilter("rejected")}
+        />
+      )}
       {!running ? (
         <Empty
           icon={<ScanSearch />}
@@ -278,35 +453,144 @@ export function RequestsPage({
               {t("刷新失败，正在重试。")}
             </p>
           )}
-          <div className="panel table-wrap">
-            <table className="connection-table requests-table">
-              <thead>
-                <tr>
-                  <th>{t("时间")}</th>
-                  <th>{t("请求")}</th>
-                  <th>{t("状态")}</th>
-                  <th>{t("规则 / 代理")}</th>
-                  <th className="num">{t("大小")}</th>
-                  <th className="num">{t("耗时")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visible.slice(0, RENDER_LIMIT).map((row) => (
-                  <RequestRow key={row.key} row={row} onOpen={setSelected} />
-                ))}
-              </tbody>
-            </table>
-            {!visible.length && (
-              <div className="table-empty">
-                {rows.length ? t("无匹配结果") : t("暂无请求")}
+          {filter === "rejected" ? (
+            <>
+              <div className="toolbar">
+                <div
+                  className="segmented"
+                  role="group"
+                  aria-label={t("拦截来源")}
+                >
+                  {(
+                    [
+                      ["all", t("全部")],
+                      ["adblock", t("去广告")],
+                      ["rewrite", t("重写拦截")],
+                      ["rule", t("规则拦截")],
+                    ] as [BlockedSource, string][]
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      aria-pressed={blockedSource === id}
+                      className={blockedSource === id ? "selected" : ""}
+                      onClick={() => setBlockedSource(id)}
+                    >
+                      {label}
+                      <span className="segment-count">{blockedCounts[id]}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
-            )}
-          </div>
-          <p className="small muted table-note">
-            {visible.length > RENDER_LIMIT
-              ? t("显示最近 500 条，共 {count} 条", { count: visible.length })
-              : t("{count} 条记录", { count: visible.length })}
-          </p>
+              <div className="panel peer-list">
+                {!visibleBlocked.length ? (
+                  <div className="peer-row muted">
+                    {blockedItems.length ? t("无匹配结果") : t("暂无拦截记录")}
+                  </div>
+                ) : (
+                  visibleBlocked.slice(0, RENDER_LIMIT).map((item) => {
+                    const allowed =
+                      item.domain != null &&
+                      settings.overrides.adblock?.allow.includes(item.domain);
+                    return (
+                      <div className="peer-row" key={item.key}>
+                        <span className="action-badge reject">{item.badge}</span>
+                        <span className="peer-name">
+                          <strong className="mono">{item.target}</strong>
+                          <small>
+                            {time(item.time)} · {item.detail}
+                          </small>
+                        </span>
+                        {item.count > 1 && (
+                          <span className="peer-path">×{item.count}</span>
+                        )}
+                        {item.source === "adblock" &&
+                          item.domain &&
+                          (allowed ? (
+                            <span className="peer-path direct">
+                              {t("已放行")}
+                            </span>
+                          ) : (
+                            <button
+                              className="text-button"
+                              onClick={() => allowAdblock(item.domain!)}
+                            >
+                              {t("放行")}
+                            </button>
+                          ))}
+                        {item.source === "rewrite" && item.url && (
+                          <button
+                            className="text-button"
+                            onClick={() => copyUrl(item.url!)}
+                            aria-label={t("复制目标 {url}", { url: item.url })}
+                          >
+                            {copiedUrl === item.url ? (
+                              <Check size={13} />
+                            ) : (
+                              <Copy size={13} />
+                            )}
+                            {copiedUrl === item.url ? t("已复制") : t("复制")}
+                          </button>
+                        )}
+                        {item.source === "rule" && item.row && (
+                          <button
+                            className="text-button"
+                            onClick={() => setSelected(item.row!)}
+                          >
+                            {t("详情")}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+              <p className="small muted table-note">
+                {visibleBlocked.length > RENDER_LIMIT
+                  ? t("显示最近 500 条，共 {count} 条", {
+                      count: visibleBlocked.length,
+                    })
+                  : t("{count} 条记录", { count: visibleBlocked.length })}
+              </p>
+            </>
+          ) : (
+            <>
+              <div className="panel table-wrap">
+                <table className="connection-table requests-table">
+                  <thead>
+                    <tr>
+                      <th>{t("时间")}</th>
+                      <th>{t("请求")}</th>
+                      <th>{t("状态")}</th>
+                      <th>{t("规则 / 代理")}</th>
+                      <th className="num">{t("大小")}</th>
+                      <th className="num">{t("耗时")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visible.slice(0, RENDER_LIMIT).map((row) => (
+                      <RequestRow
+                        key={row.key}
+                        row={row}
+                        onOpen={setSelected}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+                {!visible.length && (
+                  <div className="table-empty">
+                    {rows.length ? t("无匹配结果") : t("暂无请求")}
+                  </div>
+                )}
+              </div>
+              <p className="small muted table-note">
+                {visible.length > RENDER_LIMIT
+                  ? t("显示最近 500 条，共 {count} 条", {
+                      count: visible.length,
+                    })
+                  : t("{count} 条记录", { count: visible.length })}
+              </p>
+            </>
+          )}
         </>
       )}
       {selected && (

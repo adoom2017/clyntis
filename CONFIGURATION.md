@@ -232,7 +232,7 @@ proxies:
     auth-key: tskey-auth-...      # required for the first login
     hostname: '{device}-clyntis'  # optional; default clyntis-{os}
     ephemeral: false              # optional
-    accept-routes: true           # optional: use peers' advertised subnet routes
+    accept-routes: true           # optional (default true): use peers' advertised subnet routes
     exit-node: us-exit            # optional: node name or 100.x address
     control-url: https://...      # optional: Headscale or another control server
     state-dir: tailscale/home     # optional: relative to the configuration directory

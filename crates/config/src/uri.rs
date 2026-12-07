@@ -37,7 +37,7 @@ pub struct NodesImport {
     pub auto_routing: AutoRouting,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TailscaleNodeInput {
     pub name: String,
@@ -48,6 +48,20 @@ pub struct TailscaleNodeInput {
     pub accept_routes: bool,
     pub ephemeral: bool,
     pub dialer_proxy: Option<String>,
+}
+impl Default for TailscaleNodeInput {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            auth_key: String::new(),
+            control_url: None,
+            hostname: None,
+            exit_node: None,
+            accept_routes: true,
+            ephemeral: false,
+            dialer_proxy: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -974,9 +988,7 @@ fn build_tailscale_mapping(
     if let Some(exit) = exit_node {
         map.insert(Value::from("exit-node"), Value::from(exit));
     }
-    if input.accept_routes {
-        map.insert(Value::from("accept-routes"), Value::from(true));
-    }
+    map.insert(Value::from("accept-routes"), Value::from(input.accept_routes));
     if input.ephemeral {
         map.insert(Value::from("ephemeral"), Value::from(true));
     }
@@ -1357,12 +1369,20 @@ mod tests {
                 auth_key: "tskey-auth-2".into(),
                 exit_node: Some("us-exit".into()),
                 dialer_proxy: Some("US Node".into()),
+                accept_routes: false,
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(appended.nodes[0].name, "Proxy (2)");
         assert_eq!(appended.nodes[0].server, "exit-node: us-exit");
+        let parsed_appended = Config::parse(appended.yaml.as_bytes()).unwrap();
+        let added = parsed_appended
+            .proxies
+            .iter()
+            .find(|p| p.name == "Proxy (2)")
+            .unwrap();
+        assert_eq!(added.tailscale.accept_routes, Some(false));
 
         let info2 = inspect_profile(&appended.yaml).unwrap();
         assert_eq!(info2.nodes.len(), 2);

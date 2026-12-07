@@ -84,7 +84,7 @@ struct QuickAddNodesView: View {
     @State private var tsControlUrl = ""
     @State private var tsHostname = ""
     @State private var tsExitNode = ""
-    @State private var tsAcceptRoutes = false
+    @State private var tsAcceptRoutes = true
     @State private var tsEphemeral = false
     @State private var importing = false
     @State private var errorMessage: String?
@@ -262,7 +262,7 @@ struct ProfileNodesView: View {
     @State private var tsControlUrl = ""
     @State private var tsHostname = ""
     @State private var tsExitNode = ""
-    @State private var tsAcceptRoutes = false
+    @State private var tsAcceptRoutes = true
     @State private var tsEphemeral = false
     @State private var tsDialerProxy = ""
     @State private var working = false
@@ -526,7 +526,7 @@ struct ProfileNodesView: View {
             tsControlUrl = ""
             tsHostname = ""
             tsExitNode = ""
-            tsAcceptRoutes = false
+            tsAcceptRoutes = true
             tsEphemeral = false
             tsDialerProxy = ""
             addingTailscale = false

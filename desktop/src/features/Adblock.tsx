@@ -15,9 +15,11 @@ import { Modal, type Perform, Setting, Toggle } from "../components/common";
 export function AdblockPanel({
   settings,
   perform,
+  onOpenBlocked,
 }: {
   settings: Settings;
   perform: Perform;
+  onOpenBlocked?: () => void;
 }) {
   const [status, setStatus] = useState<AdblockStatus | null>(null);
   const [open, setOpen] = useState(false);
@@ -47,9 +49,16 @@ export function AdblockPanel({
           <Ban size={15} /> {t("去广告")}
         </h3>
         {status.enabled ? (
-          <button className="text-button" onClick={() => setOpen(true)}>
-            {t("详情")}
-          </button>
+          <div className="mitm-title-actions">
+            {onOpenBlocked && (
+              <button className="text-button" onClick={onOpenBlocked}>
+                {t("拦截记录")}
+              </button>
+            )}
+            <button className="text-button" onClick={() => setOpen(true)}>
+              {t("详情")}
+            </button>
+          </div>
         ) : (
           <span className="muted small">{t("未开启，可在设置中启用")}</span>
         )}
@@ -93,7 +102,18 @@ export function AdblockPanel({
       )}
       {open && (
         <Modal title={t("去广告统计")} onClose={() => setOpen(false)} wide>
-          <AdblockDetail status={status} onAllow={allow} />
+          <AdblockDetail
+            status={status}
+            onAllow={allow}
+            onOpenBlocked={
+              onOpenBlocked
+                ? () => {
+                    setOpen(false);
+                    onOpenBlocked();
+                  }
+                : undefined
+            }
+          />
         </Modal>
       )}
     </section>
@@ -102,12 +122,12 @@ export function AdblockPanel({
 function AdblockDetail({
   status,
   onAllow,
+  onOpenBlocked,
 }: {
   status: AdblockStatus;
   onAllow: (domain: string) => void;
+  onOpenBlocked?: () => void;
 }) {
-  const time = (seconds: number) =>
-    new Date(seconds * 1000).toLocaleTimeString(locale());
   return (
     <div className="node-detail">
       <p className="muted small">
@@ -165,31 +185,13 @@ function AdblockDetail({
           </div>
         ))}
       </div>
-      <h4 className="detail-heading">{t("最近拦截")}</h4>
-      <div className="peer-list">
-        {status.recent.length === 0 && (
-          <div className="peer-row muted">{t("暂无拦截")}</div>
-        )}
-        {status.recent.map((item) => (
-          <div className="peer-row" key={`${item.domain}-${item.via}`}>
-            <span className="peer-name">
-              <strong>{item.domain}</strong>
-              <small>
-                {time(item.time)} · {item.via === "dns" ? "DNS" : t("连接")}
-              </small>
-            </span>
-            {(item.count ?? 1) > 1 && (
-              <span className="peer-path">×{item.count}</span>
-            )}
-            <button
-              className="text-button"
-              onClick={() => onAllow(item.domain)}
-            >
-              {t("放行")}
-            </button>
-          </div>
-        ))}
-      </div>
+      {onOpenBlocked && (
+        <div className="modal-actions">
+          <button className="button secondary" onClick={onOpenBlocked}>
+            {t("查看全部拦截记录")}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

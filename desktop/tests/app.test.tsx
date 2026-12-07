@@ -614,7 +614,11 @@ describe("desktop workflows", () => {
     expect(screen.getByText("track.example.com")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /已拦截/ }));
     expect(screen.queryByText("/banner.js?id=1")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /全部/ }));
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "筛选" })).getByRole("button", {
+        name: /全部/,
+      }),
+    );
     save.mockResolvedValue("/tmp/requests.csv");
     fireEvent.click(screen.getByRole("button", { name: "导出" }));
     await waitFor(() =>
@@ -654,6 +658,26 @@ describe("desktop workflows", () => {
       requests: 0,
     };
     invoke.mockImplementation(async (command) => {
+      if (command === "adblock_status")
+        return {
+          enabled: true,
+          entries: 100,
+          since: 1700000000,
+          total: 3,
+          dns: 3,
+          connections: 0,
+          domains: 1,
+          lists: [],
+          top: [{ domain: "tracker.example.com", count: 3 }],
+          recent: [
+            {
+              time: 1700000003,
+              domain: "tracker.example.com",
+              via: "dns",
+              count: 3,
+            },
+          ],
+        };
       if (command === "rewrite_status")
         return {
           enabled: true,
@@ -758,8 +782,28 @@ describe("desktop workflows", () => {
                 answered: true,
               },
             },
+            {
+              ...base,
+              id: 5,
+              status: "rejected",
+              host: "blocked-by-rule.example.com",
+              port: 443,
+              rule: "DOMAIN,blocked-by-rule.example.com,REJECT",
+              chain: "REJECT",
+              time: 1700000005000,
+            },
+            {
+              ...base,
+              id: 6,
+              status: "rejected",
+              host: "blocked-by-rule.example.com",
+              port: 443,
+              rule: "DOMAIN,blocked-by-rule.example.com,REJECT",
+              chain: "REJECT",
+              time: 1700000006000,
+            },
           ],
-          next: 4,
+          next: 6,
         };
       if (command === "mitm_info")
         return { ca: null, trusted: false, core: null };
@@ -784,8 +828,52 @@ describe("desktop workflows", () => {
     expect(
       screen.getByText("更新失败，仍在使用缓存：not a rewrite module"),
     ).toBeInTheDocument();
-    expect(screen.getAllByText(/×12/).length).toBeGreaterThanOrEqual(1);
-    expect(screen.queryByText(/×1\b/)).not.toBeInTheDocument();
+    // Rewrite panel only displays non-reject rewrites; reject hits live in 已拦截.
+    expect(screen.queryByText("https://ads.example.com/banner")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /已拦截/ }));
+    expect(await screen.findByText("tracker.example.com")).toBeInTheDocument();
+    expect(screen.getByText("https://ads.example.com/banner")).toBeInTheDocument();
+    expect(screen.getByText("blocked-by-rule.example.com")).toBeInTheDocument();
+    expect(screen.getByText("×12")).toBeInTheDocument();
+    expect(screen.getByText("×3")).toBeInTheDocument();
+    expect(screen.getByText("×2")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "放行" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("allow_adblock_domain", {
+        domain: "tracker.example.com",
+      }),
+    );
+  });
+  it("jumps from overview adblock panel to the unified blocked view", async () => {
+    invoke.mockImplementation(async (command) => {
+      if (command === "adblock_status")
+        return {
+          enabled: true,
+          entries: 10,
+          since: 1700000000,
+          total: 1,
+          dns: 1,
+          connections: 0,
+          domains: 1,
+          lists: [],
+          top: [{ domain: "ads.example.com", count: 1 }],
+          recent: [{ time: 1700000001, domain: "ads.example.com", via: "dns", count: 1 }],
+        };
+      if (command === "rewrite_status") return { enabled: false };
+      if (command === "requests") return { requests: [], next: 0 };
+      if (command === "mitm_info")
+        return { ca: null, trusted: false, core: null };
+      if (command === "connections")
+        return { connections: [], uploadTotal: 0, downloadTotal: 0 };
+      return { ...structuredClone(initial), status: "running" };
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "拦截记录" }));
+    expect(await screen.findByText("ads.example.com")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /已拦截/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
   it("formats idle and large transfer counters", () => {
     expect(bytes(0)).toBe("0 B");
@@ -1635,8 +1723,8 @@ describe("Tailscale node modals", () => {
     expect(
       within(dialog).getByRole("group", { name: "自动分流模式" }),
     ).toBeInTheDocument();
+    expect(within(dialog).getByLabelText("接收子网路由")).toBeChecked();
     fireEvent.click(within(dialog).getByRole("button", { name: "黑名单" }));
-    fireEvent.click(within(dialog).getByLabelText("接收子网路由"));
 
     fireEvent.click(
       within(dialog).getByRole("button", { name: "导入并启用" }),
@@ -1736,6 +1824,7 @@ describe("Tailscale node modals", () => {
       within(dialog).getByPlaceholderText("https://controlplane.tailscale.com"),
       { target: { value: "https://headscale.example.com" } },
     );
+    fireEvent.click(within(dialog).getByLabelText("接收子网路由"));
     fireEvent.click(within(dialog).getByLabelText("临时节点"));
 
     fireEvent.click(within(dialog).getByRole("button", { name: "添加节点" }));

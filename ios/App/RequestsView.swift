@@ -90,26 +90,33 @@ private struct Row: Identifiable, Equatable {
     }
 }
 
-private enum Filter: String, CaseIterable {
-    case all, http, rewritten, rejected, connections
+private enum BlockedSource: String, CaseIterable {
+    case all, adblock, rewrite, rule
     var title: String {
         switch self {
         case .all: L("全部")
-        case .http: "HTTP"
-        case .rewritten: L("已重写")
-        case .rejected: L("已拦截")
-        case .connections: L("连接")
+        case .adblock: L("去广告")
+        case .rewrite: L("重写拦截")
+        case .rule: L("规则拦截")
         }
     }
-    func matches(_ entry: RequestEntry) -> Bool {
-        switch self {
-        case .all: true
-        case .http: entry.status == "http"
-        case .rewritten: entry.http?.rewrite != nil || entry.rule == "Module(REJECT)"
-        case .rejected: entry.status == "rejected"
-        case .connections: entry.status == "closed"
-        }
-    }
+}
+
+private struct UnifiedBlockedItem: Identifiable {
+    let id: String
+    let source: BlockedSource
+    /// Unix seconds.
+    let time: Double
+    let target: String
+    let badge: String
+    let detail: String
+    let count: Int
+    let domain: String?
+    let row: Row?
+}
+
+private func rewriteModuleName(_ name: String) -> String {
+    name == "custom" ? L("自定义规则") : name
 }
 
 private func duration(_ ms: Double) -> String {
@@ -123,15 +130,44 @@ private func bytes(_ value: Int64) -> String {
 /// Recent requests through the tunnel: connections, refused ones and, for
 /// decrypted or plain HTTP hosts, each HTTP request.
 struct RequestsView: View {
+    enum Filter: String, CaseIterable {
+        case all, http, rewritten, rejected, connections
+        var title: String {
+            switch self {
+            case .all: L("全部")
+            case .http: "HTTP"
+            case .rewritten: L("已重写")
+            case .rejected: L("已拦截")
+            case .connections: L("连接")
+            }
+        }
+        func matches(_ entry: RequestEntry) -> Bool {
+            switch self {
+            case .all: true
+            case .http: entry.status == "http"
+            case .rewritten: entry.http?.rewrite != nil || entry.rule == "Module(REJECT)"
+            case .rejected: entry.status == "rejected"
+            case .connections: entry.status == "closed"
+            }
+        }
+    }
+
     @Bindable var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
     @State private var rows: [Row] = []
     @State private var cursor: UInt64 = 0
     @State private var generation = 0
     @State private var paused = false
-    @State private var filter = Filter.all
+    @State private var filter: Filter
+    @State private var blockedSource = BlockedSource.all
     @State private var query = ""
     @State private var failure: String?
+    @State private var allowFailure: String?
+
+    init(model: AppModel, initialFilter: Filter = .all) {
+        self.model = model
+        _filter = State(initialValue: initialFilter)
+    }
 
     /// Rows kept in the app; the tunnel keeps 500 itself.
     private static let limit = 2000
@@ -145,8 +181,96 @@ struct RequestsView: View {
         }
     }
 
+    private var blockedItems: [UnifiedBlockedItem] {
+        var items: [UnifiedBlockedItem] = []
+        let adblockOn = model.adblock?.enabled == true
+        let rewriteOn = model.rewrite?.enabled == true
+        if adblockOn, let adblock = model.adblock {
+            for item in adblock.recent {
+                items.append(UnifiedBlockedItem(
+                    id: "adblock:\(item.domain):\(item.via)",
+                    source: .adblock,
+                    time: item.time,
+                    target: item.domain,
+                    badge: L("去广告"),
+                    detail: item.via == "dns" ? "DNS" : L("连接"),
+                    count: item.count ?? 1,
+                    domain: item.domain,
+                    row: nil
+                ))
+            }
+        }
+        if rewriteOn, let rewrite = model.rewrite {
+            for hit in rewrite.recent ?? [] where isRejectRewriteAction(hit.action) {
+                items.append(UnifiedBlockedItem(
+                    id: "rewrite:\(hit.module):\(hit.action):\(hit.url)",
+                    source: .rewrite,
+                    time: hit.time,
+                    target: hit.url,
+                    badge: rewriteActionLabel(hit.action).title,
+                    detail: "\(rewriteModuleName(hit.module)) · \(hit.action)",
+                    count: hit.count ?? 1,
+                    domain: nil,
+                    row: nil
+                ))
+            }
+        }
+        var ruleOrder: [String] = []
+        var grouped: [String: UnifiedBlockedItem] = [:]
+        for row in rows where row.entry.status == "rejected" {
+            if adblockOn && row.entry.rule.hasPrefix("Adblock") { continue }
+            if rewriteOn && row.entry.rule == "Module(REJECT)" { continue }
+            let key = "\(row.entry.host)|\(row.entry.rule)"
+            let timeSec = row.entry.time / 1000
+            if var existing = grouped[key] {
+                let nextTime = max(existing.time, timeSec)
+                let nextRow = timeSec >= existing.time ? row : existing.row
+                existing = UnifiedBlockedItem(
+                    id: existing.id,
+                    source: .rule,
+                    time: nextTime,
+                    target: existing.target,
+                    badge: existing.badge,
+                    detail: existing.detail,
+                    count: existing.count + 1,
+                    domain: nil,
+                    row: nextRow
+                )
+                grouped[key] = existing
+            } else {
+                ruleOrder.append(key)
+                grouped[key] = UnifiedBlockedItem(
+                    id: "rule:\(key)",
+                    source: .rule,
+                    time: timeSec,
+                    target: row.entry.host,
+                    badge: L("规则拦截"),
+                    detail: "\(row.entry.rule) · \(row.entry.network.uppercased())",
+                    count: 1,
+                    domain: nil,
+                    row: row
+                )
+            }
+        }
+        for key in ruleOrder {
+            if let item = grouped[key] { items.append(item) }
+        }
+        return items.sorted { $0.time > $1.time }
+    }
+
+    private var visibleBlocked: [UnifiedBlockedItem] {
+        let words = query.lowercased().split(separator: " ").map(String.init)
+        return blockedItems.filter { item in
+            if blockedSource != .all && item.source != blockedSource { return false }
+            guard !words.isEmpty else { return true }
+            let text = "\(item.target) \(item.badge) \(item.detail)".lowercased()
+            return words.allSatisfy(text.contains)
+        }
+    }
+
     var body: some View {
         let visible = self.visible
+        let blocked = filter == .rejected ? self.visibleBlocked : []
         List {
             Section {
                 NavigationLink { MitmView(model: model) } label: {
@@ -164,34 +288,65 @@ struct RequestsView: View {
                 .pickerStyle(.segmented)
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
+                if filter == .rejected {
+                    Picker(L("拦截来源"), selection: $blockedSource) {
+                        ForEach(BlockedSource.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                }
             }
             if let failure {
                 Text(failure).font(.footnote).foregroundStyle(.red)
             }
-            if !model.connected && rows.isEmpty {
-                ContentUnavailableView(L("未连接"), systemImage: "waveform.badge.magnifyingglass",
-                                       description: Text(L("连接后记录经过代理的请求。")))
-            } else if visible.isEmpty {
-                ContentUnavailableView(rows.isEmpty ? L("暂无请求") : L("无匹配结果"),
-                                       systemImage: "waveform.badge.magnifyingglass")
-            }
-            Section {
-                ForEach(visible.prefix(500)) { row in
-                    NavigationLink {
-                        RequestDetailView(model: model, entry: row.entry, current: row.generation == generation)
-                    } label: {
-                        RequestRow(entry: row.entry)
+            if filter == .rejected {
+                if !model.connected && blockedItems.isEmpty {
+                    ContentUnavailableView(L("未连接"), systemImage: "waveform.badge.magnifyingglass",
+                                           description: Text(L("连接后记录经过代理的请求。")))
+                } else if blocked.isEmpty {
+                    ContentUnavailableView(blockedItems.isEmpty ? L("暂无拦截记录") : L("无匹配结果"),
+                                           systemImage: "nosign")
+                } else {
+                    Section {
+                        ForEach(blocked.prefix(500)) { item in
+                            blockedRow(item)
+                        }
+                    } footer: {
+                        if blocked.count > 500 {
+                            Text(L("显示最近 500 条，共 {count} 条", ["count": blocked.count]))
+                        }
                     }
                 }
-            } footer: {
-                if visible.count > 500 {
-                    Text(L("显示最近 500 条，共 {count} 条", ["count": visible.count]))
+            } else {
+                if !model.connected && rows.isEmpty {
+                    ContentUnavailableView(L("未连接"), systemImage: "waveform.badge.magnifyingglass",
+                                           description: Text(L("连接后记录经过代理的请求。")))
+                } else if visible.isEmpty {
+                    ContentUnavailableView(rows.isEmpty ? L("暂无请求") : L("无匹配结果"),
+                                           systemImage: "waveform.badge.magnifyingglass")
+                }
+                Section {
+                    ForEach(visible.prefix(500)) { row in
+                        NavigationLink {
+                            RequestDetailView(model: model, entry: row.entry, current: row.generation == generation)
+                        } label: {
+                            RequestRow(entry: row.entry)
+                        }
+                    }
+                } footer: {
+                    if visible.count > 500 {
+                        Text(L("显示最近 500 条，共 {count} 条", ["count": visible.count]))
+                    }
                 }
             }
         }
         .searchable(text: $query, prompt: L("搜索域名、URL 或规则"))
         .navigationTitle(L("抓包"))
         .navigationBarTitleDisplayMode(.inline)
+        .alert(L("无法放行"), isPresented: Binding(get: { allowFailure != nil }, set: { if !$0 { allowFailure = nil } })) {
+            Button(L("好"), role: .cancel) {}
+        } message: { Text(allowFailure ?? "") }
         .toolbar {
             Button(paused ? L("继续") : L("暂停"), systemImage: paused ? "play.fill" : "pause.fill") {
                 paused.toggle()
@@ -220,8 +375,74 @@ struct RequestsView: View {
             guard model.connected, !paused, scenePhase == .active else { return }
             while !Task.isCancelled {
                 await poll()
+                if filter == .rejected {
+                    await model.refreshSnapshot()
+                }
                 try? await Task.sleep(for: .seconds(1.5))
             }
+        }
+    }
+
+    @ViewBuilder private func blockedRow(_ item: UnifiedBlockedItem) -> some View {
+        let content = HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(item.badge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.red.opacity(0.12), in: .capsule)
+                    Text(item.detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    if item.count > 1 {
+                        Text("×\(item.count)")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(Date(timeIntervalSince1970: item.time), format: .dateTime.hour().minute().second())
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                Text(item.target)
+                    .font(.caption.monospaced())
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
+            if item.source == .adblock, let domain = item.domain {
+                if model.overrides.adblock?.allow.contains(domain) == true {
+                    Text(L("已放行")).font(.caption).foregroundStyle(.green)
+                } else {
+                    Button(L("放行")) { allow(domain) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(.green)
+                }
+            }
+        }
+        if let row = item.row {
+            NavigationLink {
+                RequestDetailView(model: model, entry: row.entry, current: row.generation == generation)
+            } label: {
+                content
+            }
+        } else if item.source == .adblock, let domain = item.domain {
+            content.swipeActions {
+                Button(L("放行")) { allow(domain) }.tint(.green)
+            }
+        } else {
+            content
+        }
+    }
+
+    private func allow(_ domain: String) {
+        Task {
+            do { try await model.allowAdblock(domain) } catch { allowFailure = error.localizedDescription }
         }
     }
 

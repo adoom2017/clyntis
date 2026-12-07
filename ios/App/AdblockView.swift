@@ -183,27 +183,14 @@ struct AdblockView: View {
                 }
             }
         }
-        if !status.recent.isEmpty {
-            Section {
-                ForEach(Array(status.recent.enumerated()), id: \.offset) { _, item in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.domain).font(.subheadline.monospaced()).lineLimit(1)
-                            Text("\(Date(timeIntervalSince1970: item.time).formatted(date: .omitted, time: .standard)) · \(item.via == "dns" ? "DNS" : L("连接"))")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if let count = item.count, count > 1 {
-                            Text("×\(count)")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                        allowButton(item.domain)
-                    }
-                    .swipeActions { Button(L("放行")) { allow(item.domain) }.tint(.green) }
-                }
-            } header: { Text(L("最近拦截")) } footer: { Text(L("点「放行」把域名加入白名单，立即生效。")) }
+        Section {
+            NavigationLink {
+                RequestsView(model: model, initialFilter: .rejected)
+            } label: {
+                Label(L("查看全部拦截记录"), systemImage: "nosign")
+            }
+        } footer: {
+            Text(L("去广告、重写模块与规则拦截均在抓包页统一查看。"))
         }
     }
 

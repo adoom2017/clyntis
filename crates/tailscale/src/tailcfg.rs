@@ -1,8 +1,16 @@
 //! The subset of Tailscale's control protocol types (tailcfg) this node uses.
 //! Unknown fields are ignored, so newer servers stay compatible.
 use crate::key::{NodeKey, Public};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Capability version this client claims: HomeDERP (111), nil AllowedIPs
 /// meaning Addresses (112) and DERPRegion.NoMeasureNoHome (115). Later
@@ -94,12 +102,15 @@ pub struct Node {
     pub name: String,
     pub key: Public,
     pub disco_key: Public,
+    #[serde(deserialize_with = "null_as_default")]
     pub addresses: Vec<ipnet::IpNet>,
     /// `None` means the same as `addresses` (capability version 112).
     #[serde(rename = "AllowedIPs")]
     pub allowed_ips: Option<Vec<ipnet::IpNet>>,
+    #[serde(deserialize_with = "null_as_default")]
     pub primary_routes: Vec<ipnet::IpNet>,
     /// UDP candidates for direct paths.
+    #[serde(deserialize_with = "null_as_default")]
     pub endpoints: Vec<String>,
     #[serde(rename = "HomeDERP")]
     pub home_derp: u32,
@@ -125,6 +136,17 @@ impl Node {
     pub fn allowed(&self) -> &[ipnet::IpNet] {
         self.allowed_ips.as_deref().unwrap_or(&self.addresses)
     }
+    /// Subnet routes advertised in `Hostinfo.RoutableIPs` (including unapproved ones).
+    pub fn advertised_routable_ips(&self) -> Vec<ipnet::IpNet> {
+        self.hostinfo
+            .as_ref()
+            .and_then(|h| h.get("RoutableIPs"))
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str()?.parse().ok())
+            .collect()
+    }
     /// The MagicDNS name without the trailing dot, for example
     /// `laptop.tail1234.ts.net`.
     pub fn fqdn(&self) -> &str {
@@ -148,6 +170,7 @@ pub struct PeerChange {
 #[derive(Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DerpMap {
+    #[serde(deserialize_with = "null_as_default")]
     pub regions: BTreeMap<String, DerpRegion>,
 }
 
@@ -159,6 +182,7 @@ pub struct DerpRegion {
     pub region_code: String,
     pub avoid: bool,
     pub no_measure_no_home: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub nodes: Vec<DerpNode>,
 }
 
@@ -186,9 +210,13 @@ pub struct MapResponse {
     #[serde(rename = "DERPMap")]
     pub derp_map: Option<DerpMap>,
     pub peers: Option<Vec<Node>>,
+    #[serde(deserialize_with = "null_as_default")]
     pub peers_changed: Vec<Node>,
+    #[serde(deserialize_with = "null_as_default")]
     pub peers_removed: Vec<i64>,
+    #[serde(deserialize_with = "null_as_default")]
     pub peers_changed_patch: Vec<PeerChange>,
+    #[serde(deserialize_with = "null_as_default")]
     pub online_change: BTreeMap<String, bool>,
     pub domain: String,
 }
@@ -214,5 +242,38 @@ mod tests {
             "derp9.tailscale.com"
         );
         assert_eq!(map.peers_removed, [3]);
+    }
+
+    #[test]
+    fn deserializes_null_route_and_endpoint_lists_as_empty() {
+        let json = r#"{
+            "Peers":[{
+                "ID":2,
+                "Name":"router.tail.ts.net.",
+                "Key":"nodekey:0202020202020202020202020202020202020202020202020202020202020202",
+                "Addresses":["100.64.0.2/32"],
+                "AllowedIPs":null,
+                "PrimaryRoutes":null,
+                "Endpoints":null,
+                "Hostinfo":{"RoutableIPs":["192.168.2.0/24","bad-cidr"]}
+            }],
+            "PeersChanged":null,
+            "PeersRemoved":null,
+            "PeersChangedPatch":null,
+            "OnlineChange":null
+        }"#;
+        let map: MapResponse = serde_json::from_str(json).unwrap();
+        let peer = &map.peers.unwrap()[0];
+        assert!(peer.primary_routes.is_empty());
+        assert!(peer.endpoints.is_empty());
+        assert_eq!(peer.allowed().len(), 1);
+        assert_eq!(
+            peer.advertised_routable_ips(),
+            vec!["192.168.2.0/24".parse::<ipnet::IpNet>().unwrap()]
+        );
+        assert!(map.peers_changed.is_empty());
+        assert!(map.peers_removed.is_empty());
+        assert!(map.peers_changed_patch.is_empty());
+        assert!(map.online_change.is_empty());
     }
 }

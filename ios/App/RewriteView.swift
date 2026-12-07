@@ -186,6 +186,11 @@ struct RewriteView: View {
                 LabeledContent(L("内容 / 脚本改写"), value: rewriteCount.formatted())
                 LabeledContent(L("重写 / 域名规则"), value: "\(status.rules.formatted()) / \(rejectRules.formatted())")
                 LabeledContent(L("模块主机名"), value: status.hostnames.count.formatted())
+                NavigationLink {
+                    RequestsView(model: model, initialFilter: .rejected)
+                } label: {
+                    Label(L("查看全部拦截记录"), systemImage: "nosign")
+                }
                 if !status.decrypting {
                     Text(L("HTTPS 解密未开启，模块不生效")).foregroundStyle(.orange)
                 }
@@ -212,18 +217,19 @@ struct RewriteView: View {
                     Text(L("证书校验或解密握手失败，已直接转发。"))
                 }
             }
-            if !recent.isEmpty {
+            let nonRejectRecent = recent.filter { !isRejectRewriteAction($0.action) }
+            if !nonRejectRecent.isEmpty {
                 Section {
-                    ForEach(Array(recent.prefix(50).enumerated()), id: \.offset) { _, hit in
+                    ForEach(Array(nonRejectRecent.prefix(50).enumerated()), id: \.offset) { _, hit in
                         let info = rewriteActionLabel(hit.action)
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(info.title)
                                     .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(info.isReject ? Color.red : Color.accentColor)
+                                    .foregroundStyle(Color.accentColor)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1)
-                                    .background((info.isReject ? Color.red : Color.accentColor).opacity(0.12), in: .capsule)
+                                    .background(Color.accentColor.opacity(0.12), in: .capsule)
                                 Text(displayName(hit.module))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -247,9 +253,7 @@ struct RewriteView: View {
                         }
                     }
                 } header: {
-                    Text(L("最近生效记录"))
-                } footer: {
-                    Text(L("包含 HTTP 重写规则与模块内的域名拦截。"))
+                    Text(L("最近改写记录"))
                 }
             }
             let problems = status.modules.filter { !$0.skipped.isEmpty }

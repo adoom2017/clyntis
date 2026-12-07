@@ -116,6 +116,14 @@ const pages: {
 
 export default function App() {
   const [page, setPage] = useState<Page>("overview");
+  const [requestsTarget, setRequestsTarget] = useState<{
+    filter: "all" | "rejected";
+    seq: number;
+  }>({ filter: "all", seq: 0 });
+  const openBlocked = useCallback(() => {
+    setRequestsTarget((current) => ({ filter: "rejected", seq: current.seq + 1 }));
+    setPage("requests");
+  }, []);
   const [state, setState] = useState<Snapshot>(initial);
   const [traffic, setTraffic] = useState<Traffic[]>([]);
   const [logs, setLogs] = useState<Log[]>([]);
@@ -352,6 +360,7 @@ export default function App() {
               perform={perform}
               onAddProfile={() => setPage("profiles")}
               onOpenConnections={() => setPage("connections")}
+              onOpenBlocked={openBlocked}
             />
           )}
           {page === "profiles" && (
@@ -390,6 +399,7 @@ export default function App() {
               settings={state.settings}
               perform={perform}
               confirm={setModal}
+              initialFilter={requestsTarget}
             />
           )}
           {page === "logs" && (

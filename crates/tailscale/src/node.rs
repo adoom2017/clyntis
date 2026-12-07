@@ -156,7 +156,7 @@ impl NetMap {
                 None => self.find(wanted).is_some_and(|found| found.id == peer.id),
             })
         });
-        let mut table = Vec::new();
+        let mut entries = Vec::new();
         let mut peers = std::collections::HashMap::new();
         for node in self.peers.values() {
             if node.key.is_zero() || node.expired {
@@ -173,22 +173,99 @@ impl NetMap {
                     .collect(),
             };
             peers.insert(node.key, peer.clone());
-            for net in node.allowed() {
+            let mut seen = Vec::new();
+            for net in node.allowed().iter().chain(node.primary_routes.iter()) {
+                if seen.contains(net) {
+                    continue;
+                }
+                seen.push(*net);
                 let own = node.addresses.contains(net);
                 let default = net.prefix_len() == 0;
                 let exit_route = default && exit.is_some_and(|e| e.id == node.id);
                 if own || exit_route || (!default && options.accept_routes) {
-                    table.push((*net, peer.clone()));
+                    let primary = node.primary_routes.contains(net);
+                    let online = node.online == Some(true);
+                    entries.push((*net, own, primary, online, peer.clone()));
                 }
             }
         }
-        table.sort_by_key(|(net, _)| std::cmp::Reverse(net.prefix_len()));
+        // Longest prefix wins; then peer's own IP, primary HA router, online peer.
+        entries.sort_by_key(|(net, own, primary, online, _)| {
+            (std::cmp::Reverse(net.prefix_len()), !*own, !*primary, !*online)
+        });
+        let table = entries
+            .into_iter()
+            .map(|(net, _, _, _, peer)| (net, peer))
+            .collect();
         Routes {
             table,
             peers,
             derp: self.derp.clone(),
             home,
         }
+    }
+
+    fn diagnose_unrouted(&self, ip: IpAddr, options: &Options) -> String {
+        let peer_name = |node: &tailcfg::Node| {
+            let short = node.fqdn().split('.').next().unwrap_or_default();
+            if short.is_empty() {
+                node.id.to_string()
+            } else {
+                short.to_owned()
+            }
+        };
+        if !options.accept_routes {
+            for node in self.peers.values() {
+                if node.key.is_zero() || node.expired {
+                    continue;
+                }
+                if let Some(net) = node
+                    .allowed()
+                    .iter()
+                    .chain(node.primary_routes.iter())
+                    .find(|net| {
+                        net.prefix_len() != 0 && !node.addresses.contains(net) && net.contains(&ip)
+                    })
+                {
+                    return format!(
+                        "{ip} matches subnet route {net} on peer {}, but accept-routes is disabled",
+                        peer_name(node)
+                    );
+                }
+            }
+        }
+        for node in self.peers.values() {
+            if node.key.is_zero() || node.expired {
+                continue;
+            }
+            if let Some(net) = node
+                .advertised_routable_ips()
+                .into_iter()
+                .find(|net| net.prefix_len() != 0 && net.contains(&ip))
+            {
+                return format!(
+                    "{ip} matches unapproved subnet route {net} advertised by peer {}; approve it in the Tailscale admin console",
+                    peer_name(node)
+                );
+            }
+        }
+        for node in self.peers.values() {
+            if !node.expired {
+                continue;
+            }
+            if let Some(net) = node
+                .allowed()
+                .iter()
+                .chain(node.primary_routes.iter())
+                .find(|net| net.contains(&ip))
+            {
+                return format!(
+                    "{ip} matches route {net} on expired peer {}; re-authenticate that peer",
+                    peer_name(node)
+                );
+            }
+        }
+        format!("{ip} is not routed by this tailnet (no peer, subnet route or exit node)")
     }
 }
 
@@ -249,6 +326,8 @@ pub struct PeerStatus {
     pub rtt_ms: Option<u64>,
     pub derp: Option<String>,
     pub exit_node: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
 }
 
 /// A running Tailscale node. Dropping the last handle does not stop it;
@@ -416,6 +495,18 @@ impl Node {
             .map(|peer| {
                 let path = paths.get(&peer.key);
                 let direct = path.and_then(|p| p.direct);
+                let mut peer_routes: Vec<String> = if inner.options.accept_routes {
+                    peer.allowed()
+                        .iter()
+                        .chain(peer.primary_routes.iter())
+                        .filter(|net| net.prefix_len() != 0 && !peer.addresses.contains(net))
+                        .map(ToString::to_string)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                peer_routes.sort();
+                peer_routes.dedup();
                 PeerStatus {
                     name: peer.fqdn().split('.').next().unwrap_or_default().to_owned(),
                     address: peer
@@ -440,6 +531,7 @@ impl Node {
                     rtt_ms: path.and_then(|p| p.rtt_ms),
                     derp: region(peer.derp_region()),
                     exit_node: exit == Some(peer.key),
+                    routes: peer_routes,
                 }
             })
             .collect();
@@ -506,7 +598,13 @@ impl Node {
             },
         };
         if !self.routes(ip) {
-            bail!("{ip} is not routed by this tailnet (no peer, subnet route or exit node)");
+            let reason = self
+                .inner
+                .netmap
+                .lock()
+                .unwrap()
+                .diagnose_unrouted(ip, &self.inner.options);
+            bail!("{reason}");
         }
         self.inner.stack.connect(SocketAddr::new(ip, port)).await
     }
@@ -697,20 +795,45 @@ async fn session(inner: &Arc<Inner>, state: &mut State) -> Result<()> {
         };
         if map.keep_alive
             && map.node.is_none()
+            && map.derp_map.is_none()
             && map.peers.is_none()
             && map.peers_changed.is_empty()
+            && map.peers_removed.is_empty()
+            && map.peers_changed_patch.is_empty()
+            && map.online_change.is_empty()
         {
             continue;
         }
-        let (routes, me, peers, derp, gate) = {
+        let (routes, me, peers, derp, gate, subnet_routes) = {
             let mut netmap = inner.netmap.lock().unwrap();
             netmap.apply(map);
+            let mut subnet_routes: Vec<String> = if options.accept_routes {
+                netmap
+                    .peers
+                    .values()
+                    .filter(|p| !p.key.is_zero() && !p.expired)
+                    .flat_map(|p| p.allowed().iter().chain(p.primary_routes.iter()))
+                    .filter(|net| net.prefix_len() != 0)
+                    .filter(|net| {
+                        !netmap
+                            .peers
+                            .values()
+                            .any(|p| p.addresses.contains(net))
+                    })
+                    .map(ToString::to_string)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            subnet_routes.sort();
+            subnet_routes.dedup();
             (
                 netmap.routes(options, home),
                 netmap.me.clone(),
                 netmap.peers.len(),
                 netmap.derp.clone(),
                 netmap.gate(&options.serve),
+                subnet_routes,
             )
         };
         inner.gate.send_if_modified(|current| {
@@ -754,6 +877,8 @@ async fn session(inner: &Arc<Inner>, state: &mut State) -> Result<()> {
                     name = %me.fqdn(),
                     addresses = ?me.addresses.iter().map(IpNet::addr).collect::<Vec<_>>(),
                     peers,
+                    accept_routes = options.accept_routes,
+                    subnet_routes = ?subnet_routes,
                     home_derp = home,
                     "Tailscale joined the tailnet"
                 );
@@ -857,6 +982,69 @@ mod tests {
         assert_eq!(map.find("pi5").unwrap().id, 1);
         assert_eq!(map.find("PI5.tail.ts.net.").unwrap().id, 1);
         assert!(map.find("pi5.example.com").is_none());
+    }
+
+    #[test]
+    fn prefers_primary_routes_and_online_ha_subnet_routers() {
+        let mut map = NetMap::default();
+        let mut standby = peer(1, "router-a", "100.64.0.10/32", &["100.64.0.10/32", "192.168.2.0/24"]);
+        standby.online = Some(true);
+        let mut primary = peer(2, "router-b", "100.64.0.11/32", &["100.64.0.11/32", "192.168.2.0/24"]);
+        primary.primary_routes = vec!["192.168.2.0/24".parse().unwrap()];
+        primary.online = Some(true);
+        map.peers.insert(standby.id, standby);
+        map.peers.insert(primary.id, primary);
+
+        let routes = map.routes(&options(None, true), 2);
+        assert_eq!(
+            routes.lookup("192.168.2.1".parse().unwrap()).unwrap().key,
+            Public([2; 32])
+        );
+
+        // When neither has PrimaryRoutes, an online peer beats an offline peer.
+        let mut ha = NetMap::default();
+        let mut offline = peer(3, "offline-gw", "100.64.0.12/32", &["100.64.0.12/32", "192.168.2.0/24"]);
+        offline.online = Some(false);
+        let mut online = peer(4, "online-gw", "100.64.0.13/32", &["100.64.0.13/32", "192.168.2.0/24"]);
+        online.online = Some(true);
+        ha.peers.insert(offline.id, offline);
+        ha.peers.insert(online.id, online);
+        let ha_routes = ha.routes(&options(None, true), 2);
+        assert_eq!(
+            ha_routes.lookup("192.168.2.1".parse().unwrap()).unwrap().key,
+            Public([4; 32])
+        );
+    }
+
+    #[test]
+    fn diagnoses_unrouted_subnet_reasons() {
+        let ip: IpAddr = "192.168.2.1".parse().unwrap();
+        let mut map = NetMap::default();
+        let mut unapproved = peer(1, "nas", "100.64.0.5/32", &["100.64.0.5/32"]);
+        unapproved.hostinfo = Some(serde_json::json!({ "RoutableIPs": ["192.168.2.0/24"] }));
+        map.peers.insert(unapproved.id, unapproved);
+        let msg = map.diagnose_unrouted(ip, &options(None, true));
+        assert!(msg.contains("unapproved subnet route 192.168.2.0/24"), "{msg}");
+        assert!(msg.contains("nas"), "{msg}");
+
+        let mut approved_map = NetMap::default();
+        approved_map.peers.insert(
+            2,
+            peer(2, "gw", "100.64.0.6/32", &["100.64.0.6/32", "192.168.2.0/24"]),
+        );
+        let disabled_msg = approved_map.diagnose_unrouted(ip, &options(None, false));
+        assert!(disabled_msg.contains("accept-routes is disabled"), "{disabled_msg}");
+        assert!(disabled_msg.contains("gw"), "{disabled_msg}");
+
+        let mut expired_map = NetMap::default();
+        let mut exp = peer(3, "old-gw", "100.64.0.7/32", &["100.64.0.7/32", "192.168.2.0/24"]);
+        exp.expired = true;
+        expired_map.peers.insert(exp.id, exp);
+        let expired_msg = expired_map.diagnose_unrouted(ip, &options(None, true));
+        assert!(expired_msg.contains("expired peer old-gw"), "{expired_msg}");
+
+        let plain_msg = NetMap::default().diagnose_unrouted(ip, &options(None, true));
+        assert!(plain_msg.contains("not routed by this tailnet"), "{plain_msg}");
     }
 
     #[test]
