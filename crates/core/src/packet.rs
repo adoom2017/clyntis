@@ -670,8 +670,7 @@ impl TxToken for Transmit {
             }
             Self::BestEffort(sender) => {
                 if let Err(
-                    mpsc::error::TrySendError::Full(pkt)
-                    | mpsc::error::TrySendError::Closed(pkt),
+                    mpsc::error::TrySendError::Full(pkt) | mpsc::error::TrySendError::Closed(pkt),
                 ) = sender.try_send(OutgoingPacket::tx(bytes))
                 {
                     TX_POOL.put(pkt.bytes);
@@ -989,9 +988,8 @@ const REFUSED_FOR: Duration = Duration::from_secs(10);
 /// socket at once.
 fn refuse(device: &PacketDevice, flow: &Flow) {
     if let Some(packet) = port_unreachable(flow)
-        && let Err(
-            mpsc::error::TrySendError::Full(pkt) | mpsc::error::TrySendError::Closed(pkt),
-        ) = device.outgoing.try_send(OutgoingPacket::tx(packet))
+        && let Err(mpsc::error::TrySendError::Full(pkt) | mpsc::error::TrySendError::Closed(pkt)) =
+            device.outgoing.try_send(OutgoingPacket::tx(packet))
     {
         TX_POOL.put(pkt.bytes);
     }

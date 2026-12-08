@@ -257,10 +257,9 @@ impl PacketIo for HostPackets {
     // to userspace smoltcp.
     fn system_tun_addrs(&self) -> Option<SystemTunAddrs> {
         #[cfg(target_os = "ios")]
-        let tun_index =
-            Some(clyntis_platform::find_interface_index_for_ipv4(std::net::Ipv4Addr::new(
-                198, 18, 0, 2,
-            ))?);
+        let tun_index = Some(clyntis_platform::find_interface_index_for_ipv4(
+            std::net::Ipv4Addr::new(198, 18, 0, 2),
+        )?);
         #[cfg(not(target_os = "ios"))]
         let tun_index = None;
 

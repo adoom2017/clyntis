@@ -220,12 +220,7 @@ pub fn bind_socket_to_interface(
             }
         }
     }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "linux",
-        windows
-    )))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", windows)))]
     let _ = (socket, ipv6, tun_index, tun_name);
     Ok(())
 }

@@ -356,14 +356,10 @@ impl SystemTcp {
         } else {
             SocketAddr::V4(SocketAddrV4::new(addrs.local_v4, 0))
         };
-        let listener_v4 = bind_tcp_listener(
-            bind_v4,
-            false,
-            addrs.tun_index,
-            addrs.tun_name.as_deref(),
-        )
-        .await
-        .with_context(|| format!("cannot bind system TCP IPv4 listener on {bind_v4}"))?;
+        let listener_v4 =
+            bind_tcp_listener(bind_v4, false, addrs.tun_index, addrs.tun_name.as_deref())
+                .await
+                .with_context(|| format!("cannot bind system TCP IPv4 listener on {bind_v4}"))?;
         let port_v4 = listener_v4.local_addr()?.port();
 
         let (listener_v6, port_v6) = if enable_ipv6 {
@@ -372,13 +368,7 @@ impl SystemTcp {
             } else {
                 SocketAddr::V6(SocketAddrV6::new(addrs.local_v6, 0, 0, 0))
             };
-            match bind_tcp_listener(
-                bind_v6,
-                true,
-                addrs.tun_index,
-                addrs.tun_name.as_deref(),
-            )
-            .await
+            match bind_tcp_listener(bind_v6, true, addrs.tun_index, addrs.tun_name.as_deref()).await
             {
                 Ok(listener) => {
                     let port = listener.local_addr()?.port();
@@ -1807,11 +1797,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bidirectional_fin_and_idle_timeout_reclaim_active_flows_and_disabled_v6_passes_through() {
+    async fn bidirectional_fin_and_idle_timeout_reclaim_active_flows_and_disabled_v6_passes_through()
+     {
         let addrs = loopback_listener_addrs();
-        let mut sys = SystemTcp::bind(addrs, false, Budget::HOSTED)
-            .await
-            .unwrap();
+        let mut sys = SystemTcp::bind(addrs, false, Budget::HOSTED).await.unwrap();
         assert!(sys.listener_v6().is_none());
         let now = Instant::now();
 

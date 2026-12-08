@@ -228,7 +228,10 @@ async fn policy_proxy_resolver_hosts_and_fake_persistence() {
             ("old6.test".into(), "fdfe:dcba:9875::5".parse().unwrap()),
             ("tun-peer4.test".into(), "198.18.0.2".parse().unwrap()),
             ("tun-res4.test".into(), "198.18.0.3".parse().unwrap()),
-            ("tun-peer6.test".into(), "fdfe:dcba:9876::2".parse().unwrap()),
+            (
+                "tun-peer6.test".into(),
+                "fdfe:dcba:9876::2".parse().unwrap(),
+            ),
             ("tun-res6.test".into(), "fdfe:dcba:9876::3".parse().unwrap()),
             ("persist.test".into(), fake),
         ])

@@ -56,7 +56,13 @@ fn ensure_windows_tun_loopback_firewall_rule() {
     };
     let program = exe.to_string_lossy();
     let _ = std::process::Command::new("netsh")
-        .args(["advfirewall", "firewall", "delete", "rule", &format!("name={RULE_NAME}")])
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={RULE_NAME}"),
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     match std::process::Command::new("netsh")
