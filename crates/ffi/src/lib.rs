@@ -1159,6 +1159,10 @@ pub unsafe extern "C" fn meta_status_v1(
             "connections": handle.core.connection_count(),
             "upload": handle.core.upload.load(Ordering::Relaxed),
             "download": handle.core.download.load(Ordering::Relaxed),
+            "tun_stack_config": &handle.core.config.tun.stack,
+            "tun_tcp_mode": handle.core.tun_tcp_mode_name(),
+            "tun_native_tcp_accepted": handle.core.tun_native_tcp_accepted.load(Ordering::Relaxed),
+            "tun_smoltcp_tcp_accepted": handle.core.tun_smoltcp_tcp_accepted.load(Ordering::Relaxed),
         });
         unsafe { output(&serde_json::to_vec(&value)?, buffer, capacity, length) }
     })

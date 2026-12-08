@@ -80,6 +80,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Whether the profile enables IPv6, and whether the applied settings route it.
     private var profileIPv6 = false
     private var routesIPv6: Bool?
+    private var tunStackOverride: String?
     private var healthTimer: DispatchSourceTimer?
     private var logTimer: DispatchSourceTimer?
     private var sleepStarted: Date?
@@ -115,7 +116,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return merged
                 }
                 step = "apply app settings"
-                let overrides = AppOverrides.load().withMitmAuthority()
+                var overrides = AppOverrides.load().withMitmAuthority()
+                if let tunStackOverride {
+                    overrides.tunStack = tunStackOverride
+                }
                 let applied = try overrides.applied(to: withRules)
                 if !overrides.isEmpty {
                     log.info("start: app settings override the profile: log=\(overrides.logLevel ?? "profile") "
@@ -164,6 +168,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 log.info("start: profile=\(id.uuidString)")
                 self.profileID = id
+                self.tunStackOverride = options?["tunStack"] as? String
                 step = "open profile store"
                 let store = try ProfileStore.shared()
                 Self.reportCorePanics(in: store.directory(for: id))
@@ -174,10 +179,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.watchdog.observeCore(core.handle)
                 log.info("start: core created memory=\(memory())")
                 self.collectLogs()
-                // Loads cached resources only; downloads and hot updates run after startup.
-                step = "start core"
-                try core.start()
-                log.info("start: core started memory=\(memory())")
                 // Like mihomo, claim IPv6 only when the profile enables it, and only
                 // while the device network can route it. Claiming it otherwise makes
                 // apps believe IPv6 works: they dial IPv6 literals (WeChat avatars,
@@ -197,6 +198,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         if let error {
                             log.error("start: network settings failed: \(Diagnostics.describe(error))")
                             StartFailures.record("network settings: \(error.localizedDescription)")
+                            self.shutdown()
+                            completionHandler(error)
+                            return
+                        }
+                        // Start the core after setTunnelNetworkSettings so utun
+                        // already owns 198.18.0.2 and native TCP can bind IP_BOUND_IF.
+                        do {
+                            try core.start()
+                            log.info("start: core started memory=\(memory())")
+                        } catch {
+                            log.error("start: failed at start core: \(Diagnostics.describe(error)) memory=\(memory())")
+                            StartFailures.record("start core: \(error.localizedDescription)")
                             self.shutdown()
                             completionHandler(error)
                             return
@@ -271,6 +284,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         resetStall()
         probing = false
         routesIPv6 = nil
+        tunStackOverride = nil
         sleepStarted = nil
         healthTimer?.cancel()
         healthTimer = nil

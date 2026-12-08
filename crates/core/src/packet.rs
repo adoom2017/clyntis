@@ -588,15 +588,39 @@ pub(crate) fn relieve_memory() {
     INGRESS_POOL.clear();
 }
 
+#[derive(Debug)]
+pub(crate) struct OutgoingPacket {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) from_rx: bool,
+}
+
+impl OutgoingPacket {
+    #[inline]
+    pub(crate) fn tx(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            from_rx: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn forwarded(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            from_rx: true,
+        }
+    }
+}
+
 pub(crate) struct PacketDevice {
     pub(crate) incoming: VecDeque<Vec<u8>>,
-    pub(crate) outgoing: mpsc::Sender<Vec<u8>>,
+    pub(crate) outgoing: mpsc::Sender<OutgoingPacket>,
     pub(crate) mtu: usize,
 }
 pub(crate) struct Receive(Vec<u8>);
 pub(crate) enum Transmit {
-    Reserved(mpsc::OwnedPermit<Vec<u8>>),
-    BestEffort(mpsc::Sender<Vec<u8>>),
+    Reserved(mpsc::OwnedPermit<OutgoingPacket>),
+    BestEffort(mpsc::Sender<OutgoingPacket>),
 }
 impl Device for PacketDevice {
     type RxToken<'a> = Receive;
@@ -642,15 +666,15 @@ impl TxToken for Transmit {
         let result = f(&mut bytes);
         match self {
             Self::Reserved(permit) => {
-                let _ = permit.send(bytes);
+                let _ = permit.send(OutgoingPacket::tx(bytes));
             }
             Self::BestEffort(sender) => {
                 if let Err(
-                    mpsc::error::TrySendError::Full(bytes)
-                    | mpsc::error::TrySendError::Closed(bytes),
-                ) = sender.try_send(bytes)
+                    mpsc::error::TrySendError::Full(pkt)
+                    | mpsc::error::TrySendError::Closed(pkt),
+                ) = sender.try_send(OutgoingPacket::tx(bytes))
                 {
-                    TX_POOL.put(bytes);
+                    TX_POOL.put(pkt.bytes);
                 }
             }
         }
@@ -966,10 +990,10 @@ const REFUSED_FOR: Duration = Duration::from_secs(10);
 fn refuse(device: &PacketDevice, flow: &Flow) {
     if let Some(packet) = port_unreachable(flow)
         && let Err(
-            mpsc::error::TrySendError::Full(packet) | mpsc::error::TrySendError::Closed(packet),
-        ) = device.outgoing.try_send(packet)
+            mpsc::error::TrySendError::Full(pkt) | mpsc::error::TrySendError::Closed(pkt),
+        ) = device.outgoing.try_send(OutgoingPacket::tx(packet))
     {
-        TX_POOL.put(packet);
+        TX_POOL.put(pkt.bytes);
     }
 }
 
@@ -1585,19 +1609,29 @@ fn admit_routed_udp_session(
     }
 }
 
-async fn send_one(io: &dyn PacketIo, packet: Vec<u8>) -> Result<()> {
-    match io.try_send_owned(packet)? {
-        TrySendPacket::Sent(Some(buf)) => TX_POOL.put(buf),
+#[inline]
+fn recycle_outgoing(io: &dyn PacketIo, from_rx: bool, buf: Vec<u8>) {
+    if from_rx {
+        io.recycle_recv_buffer(buf);
+    } else {
+        TX_POOL.put(buf);
+    }
+}
+
+async fn send_one(io: &dyn PacketIo, packet: OutgoingPacket) -> Result<()> {
+    let from_rx = packet.from_rx;
+    match io.try_send_owned(packet.bytes)? {
+        TrySendPacket::Sent(Some(buf)) => recycle_outgoing(io, from_rx, buf),
         TrySendPacket::Sent(None) => {}
-        TrySendPacket::Full(packet) => {
+        TrySendPacket::Full(bytes) => {
             if let Some(buf) =
-                tokio::time::timeout(Duration::from_secs(5), io.send_owned(packet)).await??
+                tokio::time::timeout(Duration::from_secs(5), io.send_owned(bytes)).await??
             {
-                TX_POOL.put(buf);
+                recycle_outgoing(io, from_rx, buf);
             }
         }
         TrySendPacket::Closed(buf) => {
-            TX_POOL.put(buf);
+            recycle_outgoing(io, from_rx, buf);
             anyhow::bail!("packet channel closed");
         }
     }
@@ -1609,8 +1643,11 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
     let want_system_tcp = matches!(core.config.tun.stack.as_str(), "mixed" | "system");
     let mut system_tcp = if want_system_tcp {
         if let Some(addrs) = io.system_tun_addrs() {
+            let verify_return_path = addrs.verify_return_path;
             match crate::tcp_nat::SystemTcp::bind(addrs, core.config.ipv6, budget).await {
                 Ok(sys) => {
+                    core.tun_tcp_mode
+                        .store(if verify_return_path { 4 } else { 5 }, Ordering::Relaxed);
                     tracing::info!(
                         stack = %core.config.tun.stack,
                         ipv4_port = sys.port_v4(),
@@ -1620,6 +1657,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     Some(sys)
                 }
                 Err(error) => {
+                    core.tun_tcp_mode.store(3, Ordering::Relaxed);
                     tracing::warn!(
                         %error,
                         stack = %core.config.tun.stack,
@@ -1629,6 +1667,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 }
             }
         } else {
+            core.tun_tcp_mode.store(2, Ordering::Relaxed);
             tracing::info!(
                 stack = %core.config.tun.stack,
                 "TUN packet device has no native TCP loopback; using userspace TCP"
@@ -1636,6 +1675,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
             None
         }
     } else {
+        core.tun_tcp_mode.store(1, Ordering::Relaxed);
         None
     };
     let congestion = congestion_control(core.config.tun.congestion_controller.as_deref());
@@ -1653,18 +1693,18 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
     );
     let started = Instant::now();
     let now = || NetInstant::from_millis(started.elapsed().as_millis() as i64);
-    let (transmit, mut outgoing) = mpsc::channel::<Vec<u8>>(256);
+    let (transmit, mut outgoing) = mpsc::channel::<OutgoingPacket>(256);
     let writer_io = io.clone();
     let mtu = core.config.tun.mtu as usize;
     let mut writer = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut ident = uuid::Uuid::new_v4().as_u128() as u32;
         while let Some(packet) = outgoing.recv().await {
-            if packet.len() <= mtu || packet.first().is_none_or(|b| b >> 4 != 6) {
+            if packet.bytes.len() <= mtu || packet.bytes.first().is_none_or(|b| b >> 4 != 6) {
                 send_one(&*writer_io, packet).await?;
                 continue;
             }
             ident = ident.wrapping_add(1);
-            let frames = match ipv6::fragment(packet, mtu, ident) {
+            let frames = match ipv6::fragment(packet.bytes, mtu, ident) {
                 Ok(frames) => frames,
                 Err(error) => {
                     tracing::debug!(%error, "dropping oversized or invalid TUN reply");
@@ -1672,7 +1712,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 }
             };
             for frame in frames {
-                send_one(&*writer_io, frame).await?;
+                send_one(&*writer_io, OutgoingPacket::tx(frame)).await?;
             }
         }
         Ok::<(), anyhow::Error>(())
@@ -1756,11 +1796,11 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
             _ = core.stop.cancelled() => break,
             result = &mut writer => { result??; break; },
             accepted_v4 = async {
-                match system_tcp.as_ref() {
-                    Some(sys) => sys.listener_v4().accept().await,
+                match system_tcp.as_ref().and_then(|s| s.listener_v4()) {
+                    Some(listener) => listener.accept().await,
                     None => std::future::pending().await,
                 }
-            }, if system_tcp.is_some()
+            }, if system_tcp.as_ref().is_some_and(|s| s.listener_v4().is_some())
                 && accept_backoff_until.is_none_or(|until| Instant::now() >= until) =>
             {
                 match accepted_v4 {
@@ -1770,6 +1810,8 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                             && let Some((nat_port, flow)) =
                                 sys.accept_v4(&stream, peer, Instant::now())
                         {
+                            core.tun_tcp_mode.store(5, Ordering::Relaxed);
+                            core.tun_native_tcp_accepted.fetch_add(1, Ordering::Relaxed);
                             let core = core.clone();
                             let dns = dns_hijack.matches(flow.target, true);
                             tasks.spawn(async move {
@@ -1818,6 +1860,8 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                             && let Some((nat_port, flow)) =
                                 sys.accept_v6(&stream, peer, Instant::now())
                         {
+                            core.tun_tcp_mode.store(5, Ordering::Relaxed);
+                            core.tun_native_tcp_accepted.fetch_add(1, Ordering::Relaxed);
                             let core = core.clone();
                             let dns = dns_hijack.matches(flow.target, true);
                             tasks.spawn(async move {
@@ -1900,15 +1944,24 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     if let Some(sys) = system_tcp.as_mut() {
                         use crate::tcp_nat::PacketAction;
                         let at_capacity = sys.active_count() + tcp_flows.len() >= budget.max_tcp;
-                        match sys.process_packet(&mut raw, guard.refuses_new_tcp() || at_capacity, Instant::now()) {
+                        let action = sys.process_packet(
+                            &mut raw,
+                            guard.refuses_new_tcp() || at_capacity,
+                            Instant::now(),
+                        );
+                        if sys.is_exhausted() {
+                            core.tun_tcp_mode.store(6, Ordering::Relaxed);
+                            system_tcp = None;
+                        }
+                        match action {
                             PacketAction::NewSynRewritten => {
                                 guard.admitted_tcp();
                                 if let Err(
                                     mpsc::error::TrySendError::Full(pkt)
                                     | mpsc::error::TrySendError::Closed(pkt),
-                                ) = device.outgoing.try_send(raw)
+                                ) = device.outgoing.try_send(OutgoingPacket::forwarded(raw))
                                 {
-                                    io.recycle_recv_buffer(pkt);
+                                    io.recycle_recv_buffer(pkt.bytes);
                                 }
                                 continue;
                             }
@@ -1916,9 +1969,9 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                                 if let Err(
                                     mpsc::error::TrySendError::Full(pkt)
                                     | mpsc::error::TrySendError::Closed(pkt),
-                                ) = device.outgoing.try_send(raw)
+                                ) = device.outgoing.try_send(OutgoingPacket::forwarded(raw))
                                 {
-                                    io.recycle_recv_buffer(pkt);
+                                    io.recycle_recv_buffer(pkt.bytes);
                                 }
                                 continue;
                             }
@@ -1928,9 +1981,9 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                                 if let Err(
                                     mpsc::error::TrySendError::Full(pkt)
                                     | mpsc::error::TrySendError::Closed(pkt),
-                                ) = device.outgoing.try_send(rst)
+                                ) = device.outgoing.try_send(OutgoingPacket::tx(rst))
                                 {
-                                    TX_POOL.put(pkt);
+                                    TX_POOL.put(pkt.bytes);
                                 }
                                 io.recycle_recv_buffer(raw);
                                 continue;
@@ -1939,9 +1992,9 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                                 if let Err(
                                     mpsc::error::TrySendError::Full(pkt)
                                     | mpsc::error::TrySendError::Closed(pkt),
-                                ) = device.outgoing.try_send(pkt)
+                                ) = device.outgoing.try_send(OutgoingPacket::tx(pkt))
                                 {
-                                    TX_POOL.put(pkt);
+                                    TX_POOL.put(pkt.bytes);
                                 }
                                 io.recycle_recv_buffer(raw);
                                 continue;
@@ -1956,7 +2009,10 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     let packet = &raw[..];
                 let mut forward_to_smoltcp = true;
                 if let Some((flow, syn, udp_payload)) = sniff_packet(packet) {
-                    if !core.config.ipv6 && matches!(flow.target.addr, IpAddress::Ipv6(_)) { continue; }
+                    if !core.config.ipv6 && matches!(flow.target.addr, IpAddress::Ipv6(_)) {
+                        io.recycle_recv_buffer(raw);
+                        continue;
+                    }
                     if !flow.tcp {
                         forward_to_smoltcp = false;
                         if is_non_unicast_udp_target(flow.target.addr) {
@@ -2117,6 +2173,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                         }
                         if admit_tcp && !guard.refuses_new_tcp() && !at_capacity {
                             guard.admitted_tcp();
+                            core.tun_smoltcp_tcp_accepted.fetch_add(1, Ordering::Relaxed);
                             let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; budget.tcp_buffer]), tcp::SocketBuffer::new(vec![0; budget.tcp_buffer]));
                             socket.set_timeout(Some(NetDuration::from_secs(300)));
                             socket.set_keep_alive(Some(NetDuration::from_secs(30)));
@@ -2609,7 +2666,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 None => udp.touch_reply(&next.flow, next.generation, now_instant),
             }
             if let Some(pkt) = build_udp_packet(&next.flow, &next.payload) {
-                let _ = permit.send(pkt);
+                let _ = permit.send(OutgoingPacket::tx(pkt));
             }
         }
         if tcp_active {
@@ -3081,7 +3138,7 @@ mod budget_tests {
     #[test]
     fn packet_device_receive_succeeds_when_outgoing_full() {
         let (tx, _rx) = mpsc::channel(1);
-        tx.try_send(vec![1, 2, 3]).unwrap();
+        tx.try_send(OutgoingPacket::tx(vec![1, 2, 3])).unwrap();
         let mut device = PacketDevice {
             incoming: VecDeque::from([vec![4, 5, 6]]),
             outgoing: tx,
@@ -3392,5 +3449,52 @@ mod tcp_starvation_tests {
             "TCP SYN-ACK retransmit was starved by sustained UDP traffic (syn_acks={})",
             io.syn_acks.load(Ordering::Relaxed)
         );
+    }
+
+    struct PoolTrackingIo {
+        recycled: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl PacketIo for PoolTrackingIo {
+        async fn recv(&self, _packet: &mut [u8]) -> Result<usize> {
+            Ok(0)
+        }
+        async fn send(&self, _packet: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn recycle_recv_buffer(&self, buf: Vec<u8>) {
+            self.recycled.lock().unwrap().push(buf);
+        }
+        fn try_send_owned(&self, packet: Vec<u8>) -> Result<TrySendPacket> {
+            Ok(TrySendPacket::Sent(Some(packet)))
+        }
+    }
+
+    #[tokio::test]
+    async fn send_one_recycles_forwarded_buffers_to_rx_pool_and_tx_buffers_to_tx_pool() {
+        TX_POOL.clear();
+        let io = PoolTrackingIo {
+            recycled: std::sync::Mutex::new(Vec::new()),
+        };
+        let rx_buf = vec![0u8; 2048];
+        let rx_ptr = rx_buf.as_ptr();
+        send_one(&io, OutgoingPacket::forwarded(rx_buf))
+            .await
+            .unwrap();
+        {
+            let recycled = io.recycled.lock().unwrap();
+            assert_eq!(recycled.len(), 1);
+            assert_eq!(recycled[0].as_ptr(), rx_ptr);
+            assert!(TX_POOL.0.lock().unwrap().is_empty());
+        }
+
+        let tx_buf = vec![0u8; 2048];
+        let tx_ptr = tx_buf.as_ptr();
+        send_one(&io, OutgoingPacket::tx(tx_buf)).await.unwrap();
+        assert_eq!(io.recycled.lock().unwrap().len(), 1);
+        let pooled = TX_POOL.take(64);
+        assert_eq!(pooled.as_ptr(), tx_ptr);
+        TX_POOL.put(pooled);
     }
 }

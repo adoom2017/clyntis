@@ -344,6 +344,21 @@ struct FakeMap {
     generation: u64,
 }
 pub const FAKE_CAPACITY: usize = 32768;
+fn is_reserved_tun_fake_ip(ip: IpAddr, net4: ipnet::Ipv4Net, net6: ipnet::Ipv6Net) -> bool {
+    match ip {
+        IpAddr::V4(addr) => {
+            let tun_v4_net = u32::from(std::net::Ipv4Addr::new(198, 18, 0, 0));
+            net4.prefix_len() <= 28 && (u32::from(addr) & !3) == tun_v4_net
+        }
+        IpAddr::V6(addr) => {
+            let tun_v6_net = u128::from(std::net::Ipv6Addr::new(
+                0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 0,
+            ));
+            net6.prefix_len() <= 124 && (u128::from(addr) & !3) == tun_v6_net
+        }
+    }
+}
+
 impl FakeMap {
     fn new(capacity: usize) -> Self {
         Self {
@@ -440,10 +455,6 @@ impl FakeMap {
     }
     /// The next unmapped address, wrapping around the pool.
     fn allocate(&mut self, net4: ipnet::Ipv4Net, net6: ipnet::Ipv6Net, v6: bool) -> Result<IpAddr> {
-        let tun_v4_net = u32::from(std::net::Ipv4Addr::new(198, 18, 0, 0));
-        let tun_v6_net = u128::from(std::net::Ipv6Addr::new(
-            0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 0,
-        ));
         for _ in 0..=self.by_ip.len() + 4 {
             let ip = if v6 {
                 // Offsets 2..=size-1 (the network and the gateway are reserved).
@@ -457,9 +468,6 @@ impl FakeMap {
                 }
                 let addr = std::net::Ipv6Addr::from(u128::from(net6.network()) + self.next6);
                 self.next6 += 1;
-                if net6.prefix_len() <= 124 && (u128::from(addr) & !3) == tun_v6_net {
-                    continue;
-                }
                 IpAddr::V6(addr)
             } else {
                 // Offsets 2..=size-2, also leaving out the broadcast address.
@@ -473,11 +481,11 @@ impl FakeMap {
                         .context("fake-IP v4 pool exhausted")?,
                 );
                 self.next4 += 1;
-                if net4.prefix_len() <= 28 && (u32::from(addr) & !3) == tun_v4_net {
-                    continue;
-                }
                 IpAddr::V4(addr)
             };
+            if is_reserved_tun_fake_ip(ip, net4, net6) {
+                continue;
+            }
             if !self.by_ip.contains_key(&ip) {
                 return Ok(ip);
             }
@@ -999,6 +1007,7 @@ impl Resolver {
         let mut map = FakeMap::new(capacity);
         let mut skipped = 0usize;
         let mut outside = 0usize;
+        let mut reserved_tun = 0usize;
         for (name, ip) in entries {
             let name = name.trim_end_matches('.').to_ascii_lowercase();
             // Saved under an earlier fake-ip-range or fake-ip-range6. They
@@ -1030,6 +1039,10 @@ impl Resolver {
                         .max(n.checked_add(1).context("saved pool overflow")?);
                 }
             }
+            if is_reserved_tun_fake_ip(*ip, self.config.fake_ip_range, self.config.fake_ip_range6) {
+                reserved_tun += 1;
+                continue;
+            }
             // Older versions allocated fake addresses for wire labels that
             // the upstream hostname parser cannot encode. Preserve valid
             // mappings and advance past discarded addresses so cached clients
@@ -1059,6 +1072,12 @@ impl Resolver {
             tracing::info!(
                 dropped = outside,
                 "dropped saved fake-IP mappings outside the configured fake-IP ranges"
+            );
+        }
+        if reserved_tun != 0 {
+            tracing::info!(
+                dropped = reserved_tun,
+                "dropped saved fake-IP mappings overlapping reserved TUN subnet"
             );
         }
         Ok(())

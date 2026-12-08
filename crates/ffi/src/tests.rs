@@ -902,7 +902,16 @@ fn network_changes_never_block_or_fail_on_a_busy_worker() {
     let status: serde_json::Value = serde_json::from_slice(&bytes[..length]).unwrap();
     assert_eq!(
         status,
-        serde_json::json!({"stopped": false, "connections": 0, "upload": 0, "download": 0})
+        serde_json::json!({
+            "stopped": false,
+            "connections": 0,
+            "upload": 0,
+            "download": 0,
+            "tun_stack_config": "mixed",
+            "tun_tcp_mode": "inactive",
+            "tun_native_tcp_accepted": 0,
+            "tun_smoltcp_tcp_accepted": 0,
+        })
     );
     assert_eq!(meta_destroy_v1(id), OK);
     assert_eq!(meta_network_changed_v1(id), ERROR);

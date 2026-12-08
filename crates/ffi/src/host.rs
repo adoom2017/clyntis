@@ -2,9 +2,7 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use clyntis_config::network::NetworkInfo;
 use clyntis_core::{Core, Running};
-#[cfg(not(target_os = "ios"))]
-use clyntis_platform::SystemTunAddrs;
-use clyntis_platform::{PacketIo, PlatformHooks, TrySendPacket};
+use clyntis_platform::{PacketIo, PlatformHooks, SystemTunAddrs, TrySendPacket};
 use std::{
     cell::Cell,
     ffi::c_void,
@@ -253,17 +251,28 @@ impl PacketIo for HostPackets {
         self.notify_output();
         Ok(())
     }
-    // On iOS the native listener's SYN-ACK does not return through
-    // NEPacketTunnelFlow. Use PacketIo's default (no native TCP support) so
-    // smoltcp handles the first SYN instead of waiting for a client retry.
-    #[cfg(not(target_os = "ios"))]
+    // On iOS, bind the native listener to the utun interface index (IP_BOUND_IF /
+    // IPV6_BOUND_IF) once setTunnelNetworkSettings has assigned 198.18.0.2.
+    // In simulator or unit tests without an active utun interface, fall back cleanly
+    // to userspace smoltcp.
     fn system_tun_addrs(&self) -> Option<SystemTunAddrs> {
+        #[cfg(target_os = "ios")]
+        let tun_index =
+            Some(clyntis_platform::find_interface_index_for_ipv4(std::net::Ipv4Addr::new(
+                198, 18, 0, 2,
+            ))?);
+        #[cfg(not(target_os = "ios"))]
+        let tun_index = None;
+
         Some(SystemTunAddrs {
             local_v4: std::net::Ipv4Addr::new(198, 18, 0, 2),
             peer_v4: std::net::Ipv4Addr::new(198, 18, 0, 1),
             local_v6: "fdfe:dcba:9876::2".parse().unwrap(),
             peer_v6: "fdfe:dcba:9876::1".parse().unwrap(),
+            tun_index,
+            tun_name: None,
             bind_unspecified: true,
+            verify_return_path: true,
             loopback_test: false,
         })
     }

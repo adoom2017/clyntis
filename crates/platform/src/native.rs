@@ -44,10 +44,59 @@ fn windows_local_discovery_packet(packet: &[u8]) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn ensure_windows_tun_loopback_firewall_rule() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RULE_NAME: &str = "Clyntis TUN Loopback";
+
+    let Ok(exe) = std::env::current_exe() else {
+        tracing::debug!("cannot resolve current_exe for Windows TUN loopback firewall rule");
+        return;
+    };
+    let program = exe.to_string_lossy();
+    let _ = std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "delete", "rule", &format!("name={RULE_NAME}")])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={RULE_NAME}"),
+            "dir=in",
+            "action=allow",
+            "protocol=TCP",
+            &format!("program={program}"),
+            "localip=198.18.0.1,fdfe:dcba:9876::1",
+            "enable=yes",
+            "profile=any",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) if !out.status.success() => {
+            tracing::debug!(
+                status = %out.status,
+                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                "could not add Windows TUN loopback firewall rule"
+            );
+        }
+        Err(error) => {
+            tracing::debug!(%error, "could not invoke netsh for Windows TUN loopback firewall rule");
+        }
+        Ok(_) => {}
+    }
+}
+
 impl NativeTun {
     #[cfg(not(target_os = "android"))]
     pub fn open(name: &str, mtu: u16, ipv6: bool) -> Result<Self> {
         ensure!((1280..=9000).contains(&mtu), "TUN MTU must be 1280..9000");
+        #[cfg(windows)]
+        ensure_windows_tun_loopback_firewall_rule();
         #[cfg(target_os = "macos")]
         let v4_peer = Some("198.18.0.2");
         #[cfg(not(target_os = "macos"))]
@@ -71,9 +120,11 @@ impl NativeTun {
             builder = builder.wintun_log(false);
         }
         let device = builder.build_async().context("cannot open TUN; desktop systems require administrator/root privileges and Windows requires wintun.dll")?;
+        let tun_index = device.if_index().ok();
+        let tun_name = device.name().ok();
         #[cfg(target_os = "macos")]
         if ipv6
-            && let Ok(index) = device.if_index()
+            && let Some(index) = tun_index
             && let Ok(mut manager) = route_manager::RouteManager::new()
         {
             let route =
@@ -83,7 +134,7 @@ impl NativeTun {
             }
         }
         #[cfg(target_os = "linux")]
-        if let Ok(dev_name) = device.name() {
+        if let Some(dev_name) = tun_name.as_deref() {
             let path = format!("/proc/sys/net/ipv4/conf/{dev_name}/rp_filter");
             if let Err(error) = std::fs::write(&path, b"0") {
                 tracing::debug!(%path, %error, "could not relax Linux TUN rp_filter");
@@ -91,17 +142,15 @@ impl NativeTun {
         }
         Ok(Self {
             device,
-            // A successful bind cannot verify the SYN-ACK return path through
-            // utun routing or Wintun firewall policy. Use smoltcp from the first SYN.
-            #[cfg(any(target_os = "macos", windows))]
-            system_addrs: None,
-            #[cfg(not(any(target_os = "macos", windows)))]
             system_addrs: Some(SystemTunAddrs {
                 local_v4: Ipv4Addr::new(198, 18, 0, 1),
                 peer_v4: Ipv4Addr::new(198, 18, 0, 2),
                 local_v6: "fdfe:dcba:9876::1".parse().unwrap(),
                 peer_v6: "fdfe:dcba:9876::2".parse().unwrap(),
+                tun_index,
+                tun_name,
                 bind_unspecified: false,
+                verify_return_path: true,
                 loopback_test: false,
             }),
             rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65536]),
@@ -168,7 +217,7 @@ impl PacketIo for NativeTun {
         Ok(())
     }
     fn system_tun_addrs(&self) -> Option<SystemTunAddrs> {
-        self.system_addrs
+        self.system_addrs.clone()
     }
     async fn recv_many(
         &self,

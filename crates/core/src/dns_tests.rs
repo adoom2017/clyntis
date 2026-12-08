@@ -226,11 +226,27 @@ async fn policy_proxy_resolver_hosts_and_fake_persistence() {
         next.import_fake(&[
             ("old.test".into(), "8.8.8.8".parse().unwrap()),
             ("old6.test".into(), "fdfe:dcba:9875::5".parse().unwrap()),
+            ("tun-peer4.test".into(), "198.18.0.2".parse().unwrap()),
+            ("tun-res4.test".into(), "198.18.0.3".parse().unwrap()),
+            ("tun-peer6.test".into(), "fdfe:dcba:9876::2".parse().unwrap()),
+            ("tun-res6.test".into(), "fdfe:dcba:9876::3".parse().unwrap()),
             ("persist.test".into(), fake),
         ])
         .unwrap();
         assert_eq!(next.original("8.8.8.8".parse().unwrap()), None);
+        assert_eq!(next.original("198.18.0.2".parse().unwrap()), None);
+        assert_eq!(next.original("198.18.0.3".parse().unwrap()), None);
+        assert_eq!(next.original("fdfe:dcba:9876::2".parse().unwrap()), None);
+        assert_eq!(next.original("fdfe:dcba:9876::3".parse().unwrap()), None);
         assert_eq!(next.original(fake).as_deref(), Some("persist.test"));
+        assert_ne!(
+            next.fake_address("fresh4.test", false).unwrap(),
+            "198.18.0.2".parse::<IpAddr>().unwrap()
+        );
+        assert_ne!(
+            next.fake_address("fresh6.test", true).unwrap(),
+            "fdfe:dcba:9876::2".parse::<IpAddr>().unwrap()
+        );
         server.await.unwrap();
     })
     .await

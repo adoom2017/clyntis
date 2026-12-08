@@ -139,18 +139,130 @@ pub fn udp_bind_for(
     Ok(tokio::net::UdpSocket::from_std(socket.into())?)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemTunAddrs {
     pub local_v4: std::net::Ipv4Addr,
     pub peer_v4: std::net::Ipv4Addr,
     pub local_v6: std::net::Ipv6Addr,
     pub peer_v6: std::net::Ipv6Addr,
+    /// OS interface index for `IP_BOUND_IF`/`IPV6_BOUND_IF` on Darwin and
+    /// `IP_UNICAST_IF`/`IPV6_UNICAST_IF` on Windows.
+    pub tun_index: Option<u32>,
+    /// OS interface name for `SO_BINDTODEVICE` on Linux.
+    pub tun_name: Option<String>,
     /// True when local listeners must bind `0.0.0.0` / `[::]` (iOS
     /// NetworkExtension starts the core before `setTunnelNetworkSettings`
     /// assigns `198.18.0.2` / `fdfe:dcba:9876::2`, and toggles IPv6 dynamically).
     pub bind_unspecified: bool,
+    /// When true, `TcpNatTable` starts in `ReturnPath::Unconfirmed` and falls
+    /// back cleanly to userspace TCP if local kernel SYN-ACK does not return.
+    pub verify_return_path: bool,
     #[doc(hidden)]
     pub loopback_test: bool,
+}
+
+/// Binds a socket to the given TUN interface (`IP_BOUND_IF` / `SO_BINDTODEVICE` / `IP_UNICAST_IF`).
+pub fn bind_socket_to_interface(
+    socket: &socket2::Socket,
+    ipv6: bool,
+    tun_index: Option<u32>,
+    tun_name: Option<&str>,
+) -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let _ = tun_name;
+        if let Some(index) = tun_index.and_then(std::num::NonZeroU32::new) {
+            if ipv6 {
+                socket.bind_device_by_index_v6(Some(index))?;
+            } else {
+                socket.bind_device_by_index_v4(Some(index))?;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (ipv6, tun_index);
+        if let Some(name) = tun_name
+            && let Err(err) = socket.bind_device(Some(name.as_bytes()))
+        {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                tracing::debug!(%err, interface = name, "lacking CAP_NET_RAW for SO_BINDTODEVICE");
+            } else {
+                return Err(err.into());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = tun_name;
+        if let Some(index) = tun_index {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{
+                IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, WSAGetLastError,
+                setsockopt,
+            };
+            let (level, option, value) = if ipv6 {
+                (IPPROTO_IPV6, IPV6_UNICAST_IF, index)
+            } else {
+                (IPPROTO_IP, IP_UNICAST_IF, index.to_be())
+            };
+            let result = unsafe {
+                setsockopt(
+                    socket.as_raw_socket() as usize,
+                    level,
+                    option,
+                    (&value as *const u32).cast(),
+                    4,
+                )
+            };
+            if result != 0 {
+                return Err(std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() }).into());
+            }
+        }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        windows
+    )))]
+    let _ = (socket, ipv6, tun_index, tun_name);
+    Ok(())
+}
+
+/// Finds the OS interface index that currently owns `target` via `getifaddrs`.
+#[cfg(target_vendor = "apple")]
+pub fn find_interface_index_for_ipv4(target: std::net::Ipv4Addr) -> Option<u32> {
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+        return None;
+    }
+    struct Guard(*mut libc::ifaddrs);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+    let _guard = Guard(addrs);
+    let target_be = u32::from(target).to_be();
+    let mut cur = addrs;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_addr.is_null()
+            && !ifa.ifa_name.is_null()
+            && i32::from(unsafe { (*ifa.ifa_addr).sa_family }) == libc::AF_INET
+        {
+            let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
+            if sin.sin_addr.s_addr == target_be {
+                let idx = unsafe { libc::if_nametoindex(ifa.ifa_name) };
+                if idx > 0 {
+                    return Some(idx);
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    None
 }
 
 pub enum TrySendPacket {
@@ -236,5 +348,24 @@ mod keepalive_tests {
             applied(1800),
             (Duration::from_secs(300), Duration::from_secs(15), 3)
         );
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod apple_interface_tests {
+    use super::*;
+
+    #[test]
+    fn find_interface_index_for_ipv4_resolves_loopback_and_binds_socket() {
+        let idx = find_interface_index_for_ipv4(std::net::Ipv4Addr::LOCALHOST)
+            .expect("loopback interface index must resolve");
+        assert!(idx > 0);
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        bind_socket_to_interface(&socket, false, Some(idx), None).unwrap();
     }
 }

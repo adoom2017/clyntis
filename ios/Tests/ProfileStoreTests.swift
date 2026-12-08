@@ -16,7 +16,12 @@ final class ProfileStoreTests: XCTestCase {
         let startedByTest = connection.status == .disconnected
         defer { if startedByTest, connection.status != .disconnected { connection.stopVPNTunnel() } }
         let startTime = Date()
-        if startedByTest { try connection.startVPNTunnel() }
+        if startedByTest {
+            try connection.startVPNTunnel(options: [
+                "source": "test" as NSObject,
+                "tunStack": "mixed" as NSObject
+            ])
+        }
         for _ in 0..<100 where connection.status != .connected {
             try await Task.sleep(for: .milliseconds(200))
         }
@@ -60,6 +65,137 @@ final class ProfileStoreTests: XCTestCase {
         for entry in entries.filter({ entry in markers.contains(where: entry.message.contains) }).suffix(15) {
             let message = entry.message.components(separatedBy: " last_dns_error=").first ?? ""
             print("TUN diagnostic [\(entry.date)]: \(message.components(separatedBy: " last_tcp_error=").first ?? "")")
+        }
+    }
+
+    /// Opt-in: exercise domestic and international HTTPS websites plus DNS-over-TCP over the live iOS tunnel.
+    func testPhysicalDeviceDomesticAndInternationalWebsites() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["CLYNTIS_DEVICE_TUN_TEST"] == "1")
+        let identifier = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "ClyntisTunnelIdentifier") as? String)
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        let manager = try XCTUnwrap(managers.first {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == identifier
+        }, "Connect this app's VPN once to create a testable configuration")
+        let connection = manager.connection
+        let startedByTest = connection.status == .disconnected
+        defer { if startedByTest, connection.status != .disconnected { connection.stopVPNTunnel() } }
+        let startTime = Date()
+        if startedByTest {
+            try connection.startVPNTunnel(options: [
+                "source": "test" as NSObject,
+                "tunStack": "mixed" as NSObject
+            ])
+        }
+        for _ in 0..<100 where connection.status != .connected {
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        XCTAssertEqual(connection.status, .connected)
+        guard connection.status == .connected else { return }
+
+        if let session = connection as? NETunnelProviderSession,
+           let snapshotData = try? await sendTunnelMessage(["command": "snapshot"], session: session),
+           let snapshot = try? JSONSerialization.jsonObject(with: snapshotData) as? [String: Any],
+           let config = snapshot["config"] as? [String: Any] {
+            let mode = config["mode"] as? String ?? "unknown"
+            let logLevel = config["log-level"] as? String ?? "unknown"
+            print("Tunnel config: mode=\(mode) log-level=\(logLevel)")
+        }
+
+        await checkTunnelDNSTCP()
+
+        let targets: [(group: String, url: String, expectedSubstring: String?)] = [
+            ("domestic", "https://www.baidu.com", nil),
+            ("domestic", "https://www.qq.com", nil),
+            ("domestic", "https://www.bilibili.com", nil),
+            ("international", "https://www.apple.com/library/test/success.html", "Success"),
+            ("international", "https://www.google.com/generate_204", nil),
+            ("international", "https://github.com", nil),
+            ("international", "https://www.cloudflare.com/cdn-cgi/trace", nil),
+        ]
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+
+        for target in targets {
+            XCTAssertEqual(connection.status, .connected)
+            var request = URLRequest(url: try XCTUnwrap(URL(string: target.url)))
+            request.timeoutInterval = 15
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let t0 = Date()
+            do {
+                let (body, response) = try await session.data(for: request)
+                let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
+                let http = try XCTUnwrap(response as? HTTPURLResponse)
+                XCTAssertTrue((200...399).contains(http.statusCode), "\(target.url) returned HTTP \(http.statusCode)")
+                if let expected = target.expectedSubstring {
+                    XCTAssertTrue(String(decoding: body, as: UTF8.self).contains(expected), "\(target.url) missing '\(expected)'")
+                }
+                XCTAssertEqual(connection.status, .connected)
+                let host = URL(string: target.url)?.host ?? target.url
+                print("Site check [\(target.group)] \(host): HTTP \(http.statusCode), \(body.count) B, \(elapsedMs) ms")
+            } catch {
+                XCTFail("Site check [\(target.group)] \(target.url) failed: \(error.localizedDescription)")
+            }
+        }
+
+        if let providerSession = connection as? NETunnelProviderSession,
+           let statusData = try? await sendTunnelMessage(["command": "status"], session: providerSession),
+           let status = try? JSONSerialization.jsonObject(with: statusData) as? [String: Any] {
+            let up = status["upload"] ?? 0
+            let down = status["download"] ?? 0
+            let conns = status["connections"] ?? 0
+            let stackConfig = status["tun_stack_config"] as? String ?? "unknown"
+            let tcpMode = status["tun_tcp_mode"] as? String ?? "unknown"
+            let nativeAccepted = status["tun_native_tcp_accepted"] ?? 0
+            let smoltcpAccepted = status["tun_smoltcp_tcp_accepted"] ?? 0
+            print("Tunnel status: upload=\(up) download=\(down) connections=\(conns) tun_stack_config=\(stackConfig) tun_tcp_mode=\(tcpMode) native_accepted=\(nativeAccepted) smoltcp_accepted=\(smoltcpAccepted)")
+            XCTAssertEqual(stackConfig, "mixed")
+        }
+
+        if startedByTest {
+            connection.stopVPNTunnel()
+            for _ in 0..<50 where connection.status != .disconnected {
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            XCTAssertEqual(connection.status, .disconnected)
+        }
+
+        let logDate = DateFormatter()
+        logDate.locale = Locale(identifier: "en_US_POSIX")
+        logDate.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        let startedAt = logDate.string(from: startTime)
+        let entries = LogFile.shared.entries(maxBytes: 2 * 1024 * 1024).filter { $0.date >= startedAt }
+        let markers = [
+            "start: app settings override",
+            "start: core started",
+            "start: tunnel up",
+            "TUN packet device has no native TCP loopback",
+            "TUN system TCP stack active",
+            "TUN listener returned no SYN-ACK",
+            "cannot bind TUN system TCP listener",
+            "cannot bind system TCP IPv6 listener",
+            "TUN DNS queries and TCP sessions failed",
+            "stop: reason="
+        ]
+        for entry in entries.filter({ entry in markers.contains(where: entry.message.contains) }).suffix(20) {
+            let message = entry.message.components(separatedBy: " last_dns_error=").first ?? ""
+            print("TUN diagnostic [\(entry.date)]: \(message.components(separatedBy: " last_tcp_error=").first ?? "")")
+        }
+        for entry in entries.filter({ $0.source == "core" && ($0.message.contains("TUN") || $0.message.contains("TCP")) }).suffix(10) {
+            print("Core TUN log [\(entry.date)]: \(entry.message)")
+        }
+    }
+
+    private func sendTunnelMessage(_ payload: [String: String], session: NETunnelProviderSession) async throws -> Data? {
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return try await withCheckedThrowingContinuation { continuation in
+            do {
+                try session.sendProviderMessage(data) { response in
+                    continuation.resume(returning: response)
+                }
+            } catch {
+                continuation.resume(throwing: error)
+            }
         }
     }
 

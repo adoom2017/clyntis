@@ -37,6 +37,7 @@ const TCP_ACK: u8 = 0x10;
 const SYN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HOST_HANDSHAKE_GRACE: Duration = Duration::from_secs(1);
 const UNACCEPTED_ACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
+const ACTIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const FIN_CLOSING_TTL: Duration = Duration::from_secs(15);
 const RST_CLOSING_TTL: Duration = Duration::from_secs(3);
 
@@ -99,9 +100,19 @@ struct FlowTuple<A> {
 
 #[derive(Clone, Copy, Debug)]
 enum NatState {
-    Syn { last_seen: Instant },
-    Active { accepted: bool, last_seen: Instant },
-    Closing { since: Instant, rst: bool },
+    Syn {
+        last_seen: Instant,
+    },
+    Active {
+        accepted: bool,
+        last_seen: Instant,
+        fin_client: bool,
+        fin_kernel: bool,
+    },
+    Closing {
+        since: Instant,
+        rst: bool,
+    },
 }
 
 struct NatEntry<A> {
@@ -127,7 +138,7 @@ enum ReturnPath {
 }
 
 impl<A: Copy + Eq + Hash> TcpNatTable<A> {
-    fn new(max_active: usize, hosted: bool) -> Self {
+    fn new(max_active: usize, verify_return_path: bool) -> Self {
         static PORT_CURSOR: AtomicU16 = AtomicU16::new(NAT_PORT_MIN);
         let max_total = (max_active.saturating_mul(4)).clamp(512, 16_384);
         let offset = PORT_CURSOR.fetch_add(257, Ordering::Relaxed);
@@ -140,7 +151,7 @@ impl<A: Copy + Eq + Hash> TcpNatTable<A> {
             next_port,
             max_active,
             max_total,
-            path: if hosted {
+            path: if verify_return_path {
                 ReturnPath::Unconfirmed
             } else {
                 ReturnPath::Native
@@ -212,11 +223,14 @@ impl<A: Copy + Eq + Hash> TcpNatTable<A> {
                 entry.state = NatState::Active {
                     accepted: true,
                     last_seen: now,
+                    fin_client: false,
+                    fin_kernel: false,
                 };
             }
             NatState::Active {
                 accepted,
                 last_seen,
+                ..
             } => {
                 *accepted = true;
                 *last_seen = now;
@@ -266,9 +280,14 @@ impl<A: Copy + Eq + Hash> TcpNatTable<A> {
                 NatState::Active {
                     accepted,
                     last_seen,
+                    ..
                 } => {
-                    !accepted
-                        && now.saturating_duration_since(last_seen) >= UNACCEPTED_ACTIVE_TIMEOUT
+                    let idle = now.saturating_duration_since(last_seen);
+                    if accepted {
+                        idle >= ACTIVE_IDLE_TIMEOUT
+                    } else {
+                        idle >= UNACCEPTED_ACTIVE_TIMEOUT
+                    }
                 }
                 NatState::Closing { since, rst } => {
                     let ttl = if rst {
@@ -318,7 +337,7 @@ pub(crate) enum PacketAction {
 
 pub(crate) struct SystemTcp {
     addrs: SystemTunAddrs,
-    listener_v4: TcpListener,
+    listener_v4: Option<TcpListener>,
     port_v4: u16,
     nat4: TcpNatTable<Ipv4Addr>,
     listener_v6: Option<TcpListener>,
@@ -337,9 +356,14 @@ impl SystemTcp {
         } else {
             SocketAddr::V4(SocketAddrV4::new(addrs.local_v4, 0))
         };
-        let listener_v4 = bind_tcp_listener(bind_v4, false)
-            .await
-            .with_context(|| format!("cannot bind system TCP IPv4 listener on {bind_v4}"))?;
+        let listener_v4 = bind_tcp_listener(
+            bind_v4,
+            false,
+            addrs.tun_index,
+            addrs.tun_name.as_deref(),
+        )
+        .await
+        .with_context(|| format!("cannot bind system TCP IPv4 listener on {bind_v4}"))?;
         let port_v4 = listener_v4.local_addr()?.port();
 
         let (listener_v6, port_v6) = if enable_ipv6 {
@@ -348,23 +372,41 @@ impl SystemTcp {
             } else {
                 SocketAddr::V6(SocketAddrV6::new(addrs.local_v6, 0, 0, 0))
             };
-            let listener = bind_tcp_listener(bind_v6, true)
-                .await
-                .with_context(|| format!("cannot bind system TCP IPv6 listener on {bind_v6}"))?;
-            let port = listener.local_addr()?.port();
-            (Some(listener), port)
+            match bind_tcp_listener(
+                bind_v6,
+                true,
+                addrs.tun_index,
+                addrs.tun_name.as_deref(),
+            )
+            .await
+            {
+                Ok(listener) => {
+                    let port = listener.local_addr()?.port();
+                    (Some(listener), port)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot bind system TCP IPv6 listener; IPv6 TCP will use smoltcp");
+                    (None, 0)
+                }
+            }
         } else {
             (None, 0)
         };
 
+        let mut nat6 = TcpNatTable::new(budget.max_tcp, addrs.verify_return_path);
+        if listener_v6.is_none() {
+            nat6.path = ReturnPath::Userspace;
+        }
+        let nat4 = TcpNatTable::new(budget.max_tcp, addrs.verify_return_path);
+
         Ok(Self {
             addrs,
-            listener_v4,
+            listener_v4: Some(listener_v4),
             port_v4,
-            nat4: TcpNatTable::new(budget.max_tcp, addrs.bind_unspecified),
+            nat4,
             listener_v6,
             port_v6,
-            nat6: TcpNatTable::new(budget.max_tcp, addrs.bind_unspecified),
+            nat6,
         })
     }
 
@@ -376,12 +418,16 @@ impl SystemTcp {
         self.port_v6
     }
 
-    pub(crate) fn listener_v4(&self) -> &TcpListener {
-        &self.listener_v4
+    pub(crate) fn listener_v4(&self) -> Option<&TcpListener> {
+        self.listener_v4.as_ref()
     }
 
     pub(crate) fn listener_v6(&self) -> Option<&TcpListener> {
         self.listener_v6.as_ref()
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.listener_v4.is_none() && self.listener_v6.is_none()
     }
 
     pub(crate) fn active_count(&self) -> usize {
@@ -523,6 +569,9 @@ impl SystemTcp {
         if pkt[9] != 6 {
             return PacketAction::PassThrough;
         }
+        if self.listener_v4.is_none() {
+            return PacketAction::PassThrough;
+        }
         // Fragmented TCP packets are dropped rather than forwarded to smoltcp.
         let frag_field = u16::from_be_bytes([pkt[6], pkt[7]]);
         if (frag_field & 0x3fff) != 0 {
@@ -547,6 +596,7 @@ impl SystemTcp {
             return PacketAction::Drop;
         }
         let flags = pkt[ihl + 13];
+        let is_fin = (flags & TCP_FIN) != 0;
         let is_rst = (flags & TCP_RST) != 0;
         let is_syn_only = (flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN;
 
@@ -582,12 +632,30 @@ impl SystemTcp {
             }
             if is_rst {
                 self.nat4.mark_closing(dst_port, now, true);
-            } else if let Some(entry) = self.nat4.by_port.get_mut(&dst_port) {
-                match &mut entry.state {
-                    NatState::Syn { last_seen } | NatState::Active { last_seen, .. } => {
-                        *last_seen = now;
+            } else {
+                let mut both_fin = false;
+                if let Some(entry) = self.nat4.by_port.get_mut(&dst_port) {
+                    match &mut entry.state {
+                        NatState::Syn { last_seen } => {
+                            *last_seen = now;
+                        }
+                        NatState::Active {
+                            last_seen,
+                            fin_client,
+                            fin_kernel,
+                            ..
+                        } => {
+                            *last_seen = now;
+                            if is_fin {
+                                *fin_kernel = true;
+                            }
+                            both_fin = *fin_client && *fin_kernel;
+                        }
+                        NatState::Closing { .. } => {}
                     }
-                    NatState::Closing { .. } => {}
+                }
+                if both_fin {
+                    self.nat4.session_finished(dst_port, now);
                 }
             }
             rewrite_v4_tcp(
@@ -621,6 +689,8 @@ impl SystemTcp {
         };
 
         if self.nat4.use_userspace(&tuple, is_syn_only, now, "IPv4") {
+            self.listener_v4 = None;
+            self.port_v4 = 0;
             return PacketAction::PassThrough;
         }
         if let Some(&nat_port) = self.nat4.by_flow.get(&tuple) {
@@ -640,12 +710,31 @@ impl SystemTcp {
                         .is_some_and(|e| matches!(e.state, NatState::Syn { .. }))
                 {
                     self.nat4.mark_closing(nat_port, now, true);
-                } else if let Some(entry) = self.nat4.by_port.get_mut(&nat_port) {
-                    match &mut entry.state {
-                        NatState::Active { last_seen, .. } => {
-                            *last_seen = now;
+                } else {
+                    let mut both_fin = false;
+                    let refresh_syn = self.nat4.path == ReturnPath::Native;
+                    if let Some(entry) = self.nat4.by_port.get_mut(&nat_port) {
+                        match &mut entry.state {
+                            NatState::Active {
+                                last_seen,
+                                fin_client,
+                                fin_kernel,
+                                ..
+                            } => {
+                                *last_seen = now;
+                                if is_fin {
+                                    *fin_client = true;
+                                }
+                                both_fin = *fin_client && *fin_kernel;
+                            }
+                            NatState::Syn { last_seen } if refresh_syn => {
+                                *last_seen = now;
+                            }
+                            NatState::Syn { .. } | NatState::Closing { .. } => {}
                         }
-                        NatState::Syn { .. } | NatState::Closing { .. } => {}
+                    }
+                    if both_fin {
+                        self.nat4.session_finished(nat_port, now);
                     }
                 }
                 rewrite_v4_tcp(
@@ -662,6 +751,18 @@ impl SystemTcp {
 
         if !is_syn_only {
             if is_rst {
+                return PacketAction::Drop;
+            }
+            let Ok(ip_pkt) = Ipv4Packet::new_checked(&pkt[..total_len]) else {
+                return PacketAction::Drop;
+            };
+            if !ip_pkt.verify_checksum() {
+                return PacketAction::Drop;
+            }
+            let Ok(tcp_pkt) = TcpPacket::new_checked(&pkt[ihl..total_len]) else {
+                return PacketAction::Drop;
+            };
+            if !tcp_pkt.verify_checksum(&IpAddress::Ipv4(src_ip), &IpAddress::Ipv4(dst_ip)) {
                 return PacketAction::Drop;
             }
             let seq = u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
@@ -762,11 +863,8 @@ impl SystemTcp {
             }
             l4_offset += step;
         }
-        if next_header != 6 {
+        if next_header != 6 || self.listener_v6.is_none() {
             return PacketAction::PassThrough;
-        }
-        if self.listener_v6.is_none() {
-            return PacketAction::Drop;
         }
         if total_len < pkt.len() {
             pkt.truncate(total_len);
@@ -791,6 +889,7 @@ impl SystemTcp {
             return PacketAction::Drop;
         }
         let flags = pkt[l4_offset + 13];
+        let is_fin = (flags & TCP_FIN) != 0;
         let is_rst = (flags & TCP_RST) != 0;
         let is_syn_only = (flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN;
 
@@ -834,12 +933,30 @@ impl SystemTcp {
             }
             if is_rst {
                 self.nat6.mark_closing(dst_port, now, true);
-            } else if let Some(entry) = self.nat6.by_port.get_mut(&dst_port) {
-                match &mut entry.state {
-                    NatState::Syn { last_seen } | NatState::Active { last_seen, .. } => {
-                        *last_seen = now;
+            } else {
+                let mut both_fin = false;
+                if let Some(entry) = self.nat6.by_port.get_mut(&dst_port) {
+                    match &mut entry.state {
+                        NatState::Syn { last_seen } => {
+                            *last_seen = now;
+                        }
+                        NatState::Active {
+                            last_seen,
+                            fin_client,
+                            fin_kernel,
+                            ..
+                        } => {
+                            *last_seen = now;
+                            if is_fin {
+                                *fin_kernel = true;
+                            }
+                            both_fin = *fin_client && *fin_kernel;
+                        }
+                        NatState::Closing { .. } => {}
                     }
-                    NatState::Closing { .. } => {}
+                }
+                if both_fin {
+                    self.nat6.session_finished(dst_port, now);
                 }
             }
             rewrite_v6_tcp(
@@ -871,6 +988,8 @@ impl SystemTcp {
         };
 
         if self.nat6.use_userspace(&tuple, is_syn_only, now, "IPv6") {
+            self.listener_v6 = None;
+            self.port_v6 = 0;
             return PacketAction::PassThrough;
         }
         if let Some(&nat_port) = self.nat6.by_flow.get(&tuple) {
@@ -890,12 +1009,31 @@ impl SystemTcp {
                         .is_some_and(|e| matches!(e.state, NatState::Syn { .. }))
                 {
                     self.nat6.mark_closing(nat_port, now, true);
-                } else if let Some(entry) = self.nat6.by_port.get_mut(&nat_port) {
-                    match &mut entry.state {
-                        NatState::Active { last_seen, .. } => {
-                            *last_seen = now;
+                } else {
+                    let mut both_fin = false;
+                    let refresh_syn = self.nat6.path == ReturnPath::Native;
+                    if let Some(entry) = self.nat6.by_port.get_mut(&nat_port) {
+                        match &mut entry.state {
+                            NatState::Active {
+                                last_seen,
+                                fin_client,
+                                fin_kernel,
+                                ..
+                            } => {
+                                *last_seen = now;
+                                if is_fin {
+                                    *fin_client = true;
+                                }
+                                both_fin = *fin_client && *fin_kernel;
+                            }
+                            NatState::Syn { last_seen } if refresh_syn => {
+                                *last_seen = now;
+                            }
+                            NatState::Syn { .. } | NatState::Closing { .. } => {}
                         }
-                        NatState::Syn { .. } | NatState::Closing { .. } => {}
+                    }
+                    if both_fin {
+                        self.nat6.session_finished(nat_port, now);
                     }
                 }
                 rewrite_v6_tcp(
@@ -912,6 +1050,15 @@ impl SystemTcp {
 
         if !is_syn_only {
             if is_rst {
+                return PacketAction::Drop;
+            }
+            if Ipv6Packet::new_checked(&pkt[..total_len]).is_err() {
+                return PacketAction::Drop;
+            }
+            let Ok(tcp_pkt) = TcpPacket::new_checked(&pkt[l4_offset..total_len]) else {
+                return PacketAction::Drop;
+            };
+            if !tcp_pkt.verify_checksum(&IpAddress::Ipv6(src_ip), &IpAddress::Ipv6(dst_ip)) {
                 return PacketAction::Drop;
             }
             let seq = u32::from_be_bytes([
@@ -993,7 +1140,12 @@ impl SystemTcp {
     }
 }
 
-async fn bind_tcp_listener(addr: SocketAddr, ipv6: bool) -> Result<TcpListener> {
+async fn bind_tcp_listener(
+    addr: SocketAddr,
+    ipv6: bool,
+    tun_index: Option<u32>,
+    tun_name: Option<&str>,
+) -> Result<TcpListener> {
     let mut attempts = 0usize;
     loop {
         let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
@@ -1002,6 +1154,7 @@ async fn bind_tcp_listener(addr: SocketAddr, ipv6: bool) -> Result<TcpListener> 
         if ipv6 {
             socket.set_only_v6(true)?;
         }
+        clyntis_platform::bind_socket_to_interface(&socket, ipv6, tun_index, tun_name)?;
         match socket.bind(&addr.into()) {
             Ok(()) => {
                 socket.listen(1024)?;
@@ -1009,7 +1162,9 @@ async fn bind_tcp_listener(addr: SocketAddr, ipv6: bool) -> Result<TcpListener> 
                 return Ok(TcpListener::from_std(std_listener)?);
             }
             Err(err)
-                if ipv6 && err.kind() == std::io::ErrorKind::AddrNotAvailable && attempts < 6 =>
+                if (ipv6 || cfg!(windows))
+                    && err.kind() == std::io::ErrorKind::AddrNotAvailable
+                    && attempts < 6 =>
             {
                 attempts += 1;
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1246,7 +1401,10 @@ mod tests {
             peer_v4: Ipv4Addr::new(198, 18, 0, 2),
             local_v6: Ipv6Addr::LOCALHOST,
             peer_v6: "fdfe:dcba:9876::2".parse().unwrap(),
+            tun_index: None,
+            tun_name: None,
             bind_unspecified: false,
+            verify_return_path: false,
             loopback_test: false,
         }
     }
@@ -1257,7 +1415,10 @@ mod tests {
             peer_v4: Ipv4Addr::new(198, 18, 0, 1),
             local_v6: "fdfe:dcba:9876::2".parse().unwrap(),
             peer_v6: "fdfe:dcba:9876::1".parse().unwrap(),
+            tun_index: None,
+            tun_name: None,
             bind_unspecified: true,
+            verify_return_path: true,
             loopback_test: false,
         }
     }
@@ -1265,7 +1426,9 @@ mod tests {
     #[tokio::test]
     async fn hosted_listener_without_a_return_path_releases_pending_flows_on_retry() {
         let addrs = ios_addrs();
-        let mut sys = SystemTcp::bind(addrs, true, Budget::HOSTED).await.unwrap();
+        let mut sys = SystemTcp::bind(addrs.clone(), true, Budget::HOSTED)
+            .await
+            .unwrap();
         let now = Instant::now();
         let syn = make_v4_tcp(
             addrs.local_v4,
@@ -1289,6 +1452,8 @@ mod tests {
             sys.process_packet(&mut retry, false, later),
             PacketAction::PassThrough
         ));
+        assert!(sys.listener_v4().is_none());
+        assert!(!sys.is_exhausted());
         assert_eq!(retry, syn);
         assert_eq!(sys.active_count(), 0);
         let mut v6 = make_v6_tcp(
@@ -1311,6 +1476,8 @@ mod tests {
             sys.process_packet(&mut v6, false, later + Duration::from_secs(3)),
             PacketAction::PassThrough
         ));
+        assert!(sys.listener_v6().is_none());
+        assert!(sys.is_exhausted());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1629,5 +1796,94 @@ mod tests {
         let tcp = TcpPacket::new_checked(Ipv4Packet::new_checked(&rst).unwrap().payload()).unwrap();
         assert!(tcp.rst() && !tcp.ack());
         assert_eq!(tcp.seq_number().0, 99);
+
+        // Corrupted checksum on unknown non-SYN packet is dropped rather than injecting RST.
+        let mut bad_ack = make_v4_tcp(src, 40005, dst, 443, 55, 99, TCP_ACK, &[], &[]);
+        bad_ack[20 + 16] ^= 0xff;
+        assert!(matches!(
+            sys.process_packet(&mut bad_ack, false, now),
+            PacketAction::Drop
+        ));
+    }
+
+    #[tokio::test]
+    async fn bidirectional_fin_and_idle_timeout_reclaim_active_flows_and_disabled_v6_passes_through() {
+        let addrs = loopback_listener_addrs();
+        let mut sys = SystemTcp::bind(addrs, false, Budget::HOSTED)
+            .await
+            .unwrap();
+        assert!(sys.listener_v6().is_none());
+        let now = Instant::now();
+
+        // When IPv6 listener is absent, IPv6 TCP packets pass through to smoltcp.
+        let mut v6_syn = make_v6_tcp(
+            Ipv6Addr::LOCALHOST,
+            50000,
+            "2001:db8::1".parse().unwrap(),
+            443,
+            1,
+            0,
+            TCP_SYN,
+            &[],
+            false,
+        );
+        assert!(matches!(
+            sys.process_packet(&mut v6_syn, false, now),
+            PacketAction::PassThrough
+        ));
+
+        // Establish two IPv4 flows.
+        let src = Ipv4Addr::new(198, 18, 0, 1);
+        let dst = Ipv4Addr::new(93, 184, 216, 34);
+        let mut syn1 = make_v4_tcp(src, 41001, dst, 443, 10, 0, TCP_SYN, &[], &[]);
+        assert!(matches!(
+            sys.process_packet(&mut syn1, false, now),
+            PacketAction::NewSynRewritten
+        ));
+        let port1 = TcpPacket::new_checked(Ipv4Packet::new_checked(&syn1).unwrap().payload())
+            .unwrap()
+            .src_port();
+        sys.nat4.accept_port(port1, now).unwrap();
+
+        let mut syn2 = make_v4_tcp(src, 41002, dst, 443, 20, 0, TCP_SYN, &[], &[]);
+        assert!(matches!(
+            sys.process_packet(&mut syn2, false, now),
+            PacketAction::NewSynRewritten
+        ));
+        let port2 = TcpPacket::new_checked(Ipv4Packet::new_checked(&syn2).unwrap().payload())
+            .unwrap()
+            .src_port();
+        sys.nat4.accept_port(port2, now).unwrap();
+        assert_eq!(sys.active_count(), 2);
+
+        // Bidirectional FIN on flow 1 transitions Active -> Closing immediately.
+        let mut client_fin = make_v4_tcp(src, 41001, dst, 443, 11, 1, TCP_FIN | TCP_ACK, &[], &[]);
+        assert!(matches!(
+            sys.process_packet(&mut client_fin, false, now),
+            PacketAction::ForwardRewritten
+        ));
+        assert_eq!(sys.active_count(), 2);
+        let mut kernel_fin = make_v4_tcp(
+            Ipv4Addr::LOCALHOST,
+            sys.port_v4(),
+            Ipv4Addr::new(198, 18, 0, 2),
+            port1,
+            1,
+            12,
+            TCP_FIN | TCP_ACK,
+            &[],
+            &[],
+        );
+        assert!(matches!(
+            sys.process_packet(&mut kernel_fin, false, now),
+            PacketAction::ForwardRewritten
+        ));
+        assert_eq!(sys.active_count(), 1);
+
+        // Flow 2 stays alive at 600s, then expires at ACTIVE_IDLE_TIMEOUT (3600s).
+        sys.expire(now + Duration::from_secs(600));
+        assert_eq!(sys.active_count(), 1);
+        sys.expire(now + ACTIVE_IDLE_TIMEOUT);
+        assert_eq!(sys.active_count(), 0);
     }
 }

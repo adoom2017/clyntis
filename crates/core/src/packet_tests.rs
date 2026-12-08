@@ -149,7 +149,7 @@ async fn client_stream(
         iface.poll(now(), &mut device, &mut sockets);
         while let Ok(packet) = output.try_recv() {
             ident += 1;
-            for frame in ipv6::fragment(packet, 1500, ident).unwrap() {
+            for frame in ipv6::fragment(packet.bytes, 1500, ident).unwrap() {
                 packets.send(&frame).await.unwrap();
             }
         }
@@ -437,6 +437,7 @@ async fn tun_download_keeps_up_with_sparse_host_acks() {
         }
         iface.poll(now(), &mut device, &mut sockets);
         while let Ok(packet) = output.try_recv() {
+            let packet = packet.bytes;
             let pure_ack = Ipv4Packet::new_checked(&packet[..])
                 .ok()
                 .and_then(|ip| {
@@ -1498,7 +1499,7 @@ mod tun_bench {
             let bridge = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                 let started = Instant::now();
                 let now = || NetInstant::from_millis(started.elapsed().as_millis() as i64);
-                let (bridge_tx, mut bridge_rx) = mpsc::channel::<Vec<u8>>(256);
+                let (bridge_tx, mut bridge_rx) = mpsc::channel::<OutgoingPacket>(256);
                 let mut device = PacketDevice {
                     incoming: VecDeque::new(),
                     outgoing: bridge_tx,
@@ -1527,7 +1528,7 @@ mod tun_bench {
                 loop {
                     iface.poll(now(), &mut device, &mut sockets);
                     while let Ok(pkt) = bridge_rx.try_recv() {
-                        let _ = kernel_to_core.try_send(pkt);
+                        let _ = kernel_to_core.try_send(pkt.bytes);
                     }
                     let mut remove = Vec::new();
                     for (key, flow) in &mut flows {
@@ -1583,7 +1584,7 @@ mod tun_bench {
                     }
                     iface.poll(now(), &mut device, &mut sockets);
                     while let Ok(pkt) = bridge_rx.try_recv() {
-                        let _ = kernel_to_core.try_send(pkt);
+                        let _ = kernel_to_core.try_send(pkt.bytes);
                     }
                     tokio::select! {
                         biased;
@@ -1721,7 +1722,10 @@ mod tun_bench {
                 peer_v4: std::net::Ipv4Addr::new(198, 18, 0, 2),
                 local_v6: "fdfe:dcba:9876::1".parse().unwrap(),
                 peer_v6: "fdfe:dcba:9876::2".parse().unwrap(),
+                tun_index: None,
+                tun_name: None,
                 bind_unspecified: true,
+                verify_return_path: false,
                 loopback_test: true,
             })
         }

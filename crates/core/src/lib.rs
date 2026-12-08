@@ -88,6 +88,9 @@ pub struct Core {
     pub download: AtomicU64,
     packet_phase: AtomicU32,
     packet_turns: AtomicU64,
+    pub(crate) tun_tcp_mode: AtomicU32,
+    pub tun_native_tcp_accepted: AtomicU64,
+    pub tun_smoltcp_tcp_accepted: AtomicU64,
     slots: Arc<tokio::sync::Semaphore>,
     lifecycle: Mutex<bool>,
     pub events: tokio::sync::broadcast::Sender<String>,
@@ -644,6 +647,9 @@ impl Core {
             download: AtomicU64::new(0),
             packet_phase: AtomicU32::new(packet::Phase::Stopped as u32),
             packet_turns: AtomicU64::new(0),
+            tun_tcp_mode: AtomicU32::new(0),
+            tun_native_tcp_accepted: AtomicU64::new(0),
+            tun_smoltcp_tcp_accepted: AtomicU64::new(0),
             slots: Arc::new(tokio::sync::Semaphore::new(inbound::CONNECTION_SLOTS)),
             lifecycle: Mutex::new(false),
             events,
@@ -2478,6 +2484,18 @@ impl Core {
     /// Number of iterations entered by the userspace TUN loop, for host diagnostics.
     pub fn packet_turns(&self) -> u64 {
         self.packet_turns.load(Ordering::Relaxed)
+    }
+    /// Active TUN TCP stack mode (`inactive`, `smoltcp_*`, or `system_nat_*`).
+    pub fn tun_tcp_mode_name(&self) -> &'static str {
+        match self.tun_tcp_mode.load(Ordering::Relaxed) {
+            1 => "smoltcp_config",
+            2 => "smoltcp_no_loopback",
+            3 => "smoltcp_bind_failed",
+            4 => "system_nat_unconfirmed",
+            5 => "system_nat_confirmed",
+            6 => "system_nat_fallback_smoltcp",
+            _ => "inactive",
+        }
     }
     pub fn traffic_details(&self, host: Option<&str>) -> TrafficDetails {
         self.traffic.lock().unwrap().details(host)

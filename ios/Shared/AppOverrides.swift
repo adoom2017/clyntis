@@ -5,8 +5,10 @@ import Foundation
 /// applies them when it starts; the merge itself is the core's, shared with macOS.
 struct AppOverrides: Codable, Equatable {
     static let logLevels = ["debug", "info", "warning", "error", "silent"]
+    static let tunStacks = ["mixed", "system", "gvisor"]
 
     var logLevel: String?
+    var tunStack: String?
     var ipv6: Bool?
     var sniffing: Bool?
     /// Whether the profile's Tailscale proxies run.
@@ -32,6 +34,9 @@ struct AppOverrides: Codable, Equatable {
         guard let url = Self.url else { throw ClientError.message(L("无法访问共享存储。")) }
         if let logLevel, !Self.logLevels.contains(logLevel) {
             throw ClientError.message(L("无效日志级别「{logLevel}」。", ["logLevel": logLevel]))
+        }
+        if let tunStack, !Self.tunStacks.contains(tunStack) {
+            throw ClientError.message(L("无效 TUN 协议栈「{tunStack}」。", ["tunStack": tunStack]))
         }
         var stored = self
         // The CA lives in its own files (MitmAuthority).

@@ -5,12 +5,15 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
 pub const LOG_LEVELS: [&str; 5] = ["debug", "info", "warning", "error", "silent"];
+pub const TUN_STACKS: [&str; 3] = ["mixed", "system", "gvisor"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Overrides {
     /// debug, info, warning, error or silent.
     pub log_level: Option<String>,
+    /// `tun.stack`: mixed, system, or gvisor.
+    pub tun_stack: Option<String>,
     /// Top-level `ipv6` and `dns.ipv6` together, so AAAA answers and IPv6
     /// routing agree.
     pub ipv6: Option<bool>,
@@ -68,6 +71,12 @@ impl Overrides {
                 "invalid log level \"{level}\""
             );
         }
+        if let Some(stack) = &self.tun_stack {
+            ensure!(
+                TUN_STACKS.contains(&stack.as_str()),
+                "invalid TUN stack \"{stack}\""
+            );
+        }
         if let Some(adblock) = &self.adblock {
             adblock.to_config()?;
         }
@@ -99,6 +108,9 @@ impl Overrides {
         if let Some(level) = &self.log_level {
             // The top-level key wins over `log.log-level` when both exist.
             map.insert(Value::from("log-level"), Value::from(level.as_str()));
+        }
+        if let Some(stack) = &self.tun_stack {
+            nested(map, "tun")?.insert(Value::from("stack"), Value::from(stack.as_str()));
         }
         if let Some(ipv6) = self.ipv6 {
             map.insert(Value::from("ipv6"), Value::from(ipv6));
@@ -188,6 +200,7 @@ mod tests {
     fn chosen_values_replace_the_profile() {
         let overrides = Overrides {
             log_level: Some("warning".into()),
+            tun_stack: None,
             ipv6: Some(true),
             sniffing: Some(true),
             adblock: Some(crate::adblock::Settings {
@@ -292,5 +305,22 @@ mod tests {
         };
         assert!(overrides.apply(PROFILE).is_err());
         assert!(serde_json::from_str::<Overrides>(r#"{"logLevel":"info","extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn tun_stack_override_replaces_profile_and_validates() {
+        let overrides = Overrides {
+            tun_stack: Some("mixed".into()),
+            ..Overrides::default()
+        };
+        let profile = "tun:\n  enable: true\n  stack: gvisor\n";
+        let config = crate::Config::parse(overrides.apply(profile).unwrap().as_bytes()).unwrap();
+        assert_eq!(config.tun.stack, "mixed");
+
+        let invalid = Overrides {
+            tun_stack: Some("unknown".into()),
+            ..Overrides::default()
+        };
+        assert!(invalid.apply(profile).is_err());
     }
 }
