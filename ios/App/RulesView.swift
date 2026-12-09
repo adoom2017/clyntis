@@ -30,11 +30,15 @@ private struct RuleParts {
 
 /// Rules matched before every profile's own rules.
 struct RulesView: View {
+    private struct NetworkDraft: Identifiable {
+        let id = UUID()
+        let yaml: String
+    }
+
     @Bindable var model: AppModel
     @State private var adding = false
     @State private var bulk = false
-    @State private var editingNetworks = false
-    @State private var networkYaml = ""
+    @State private var networkDraft: NetworkDraft?
     @State private var failure: String?
     @State private var skipped: [String: String] = [:]
 
@@ -43,9 +47,8 @@ struct RulesView: View {
             Section {
                 Button {
                     do {
-                        networkYaml = try CustomRules.networkYaml()
+                        networkDraft = NetworkDraft(yaml: try CustomRules.networkYaml())
                         failure = nil
-                        editingNetworks = true
                     } catch { failure = error.localizedDescription }
                 } label: {
                     Label(L("全局网络判断"), systemImage: "network")
@@ -113,8 +116,8 @@ struct RulesView: View {
                 refresh()
             }
         }
-        .sheet(isPresented: $editingNetworks) {
-            RuleTextEditor(title: L("全局网络判断"), initial: networkYaml, hint: "networks · network-overrides", yaml: true) { text in
+        .sheet(item: $networkDraft) { draft in
+            RuleTextEditor(title: L("全局网络判断"), initial: draft.yaml, hint: "networks · network-overrides", yaml: true) { text in
                 try CustomRules.saveNetworkYaml(text)
                 refresh()
             }
