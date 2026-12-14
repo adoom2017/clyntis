@@ -407,19 +407,32 @@ impl PacketIo for NativeTun {
         {
             let buf_len = mtu_hint.max(self.mtu_cap);
             let mut first = self.take_rx_buf_sized(buf_len);
-            let first_len = loop {
-                let n = match self.device.recv(&mut first).await {
-                    Ok(n) => n,
-                    Err(err) => {
-                        self.recycle_recv_buffer(first);
-                        return Err(err.into());
-                    }
-                };
+            let first_len = {
                 #[cfg(windows)]
-                if windows_local_discovery_packet(&first[..n]) {
-                    continue;
+                {
+                    loop {
+                        let n = match self.device.recv(&mut first).await {
+                            Ok(n) => n,
+                            Err(err) => {
+                                self.recycle_recv_buffer(first);
+                                return Err(err.into());
+                            }
+                        };
+                        if !windows_local_discovery_packet(&first[..n]) {
+                            break n;
+                        }
+                    }
                 }
-                break n;
+                #[cfg(not(windows))]
+                {
+                    match self.device.recv(&mut first).await {
+                        Ok(n) => n,
+                        Err(err) => {
+                            self.recycle_recv_buffer(first);
+                            return Err(err.into());
+                        }
+                    }
+                }
             };
             first.truncate(first_len);
             out.push(first);
@@ -797,13 +810,10 @@ mod linux_io {
                 self.bufs
                     .push(Vec::with_capacity(tun_rs::VIRTIO_NET_HDR_LEN + 65535));
             }
-            let mut idx = 0;
-            for pkt in packets.iter().flatten() {
-                let buf = &mut self.bufs[idx];
+            for (buf, pkt) in self.bufs.iter_mut().zip(packets.iter().flatten()) {
                 buf.clear();
                 buf.extend_from_slice(&ZERO_VNET_HDR);
                 buf.extend_from_slice(pkt);
-                idx += 1;
             }
         }
     }
