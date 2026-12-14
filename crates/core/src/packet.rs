@@ -481,6 +481,7 @@ enum TaskDone {
     SystemTcp {
         ipv6: bool,
         nat_port: u16,
+        generation: u64,
         flow: Flow,
         result: Result<()>,
     },
@@ -896,6 +897,21 @@ impl Ipv4UdpReassembly {
         write_ipv4_header(&mut out[..20], key.0.octets(), key.1.octets(), 17, total);
         out[20..].copy_from_slice(&value.bytes[..total]);
         Some(std::borrow::Cow::Owned(out))
+    }
+}
+
+#[inline]
+fn is_tcp_ip_packet(bytes: &[u8]) -> bool {
+    match bytes.first().map(|b| b >> 4) {
+        Some(4) if bytes.len() >= 20 => bytes[9] == 6,
+        Some(6) if bytes.len() >= 40 => {
+            let payload_len = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+            let total_len = 40 + payload_len;
+            total_len <= bytes.len()
+                && crate::tcp_nat::parse_ipv6_l4(bytes, total_len)
+                    .is_some_and(|(proto, _)| proto == 6)
+        }
+        _ => false,
     }
 }
 
@@ -1608,6 +1624,13 @@ fn admit_routed_udp_session(
 }
 
 #[inline]
+fn clear_expired_backoff(backoff: &mut Option<Instant>, has_system_tcp: bool, now: Instant) {
+    if !has_system_tcp || backoff.is_some_and(|until| now >= until) {
+        *backoff = None;
+    }
+}
+
+#[inline]
 fn recycle_outgoing(io: &dyn PacketIo, from_rx: bool, buf: Vec<u8>) {
     if from_rx {
         io.recycle_recv_buffer(buf);
@@ -1634,6 +1657,58 @@ async fn send_one(io: &dyn PacketIo, packet: OutgoingPacket) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn send_batch(
+    io: &dyn PacketIo,
+    batch: &mut Vec<(Option<Vec<u8>>, bool)>,
+    raw_slots: &mut Vec<Option<Vec<u8>>>,
+) -> Result<()> {
+    raw_slots.clear();
+    for (bytes, _) in batch.iter_mut() {
+        raw_slots.push(bytes.take());
+    }
+    let result = tokio::time::timeout(Duration::from_secs(5), io.send_many_owned(raw_slots)).await;
+    for (slot, (_, from_rx)) in raw_slots.drain(..).zip(batch.drain(..)) {
+        if let Some(buf) = slot {
+            recycle_outgoing(io, from_rx, buf);
+        }
+    }
+    match result {
+        Ok(inner) => inner,
+        Err(elapsed) => Err(elapsed.into()),
+    }
+}
+
+struct SmoltcpStack<'a> {
+    iface: Interface,
+    sockets: SocketSet<'a>,
+}
+
+impl<'a> SmoltcpStack<'a> {
+    fn new(device: &mut PacketDevice, now: NetInstant, core: &Core) -> Self {
+        let mut config = Config::new(HardwareAddress::Ip);
+        config.random_seed = uuid::Uuid::new_v4().as_u128() as u64;
+        let mut iface = Interface::new(config, device, now);
+        let v4 = "198.18.0.1".parse().unwrap();
+        let v6 = "fdfe:dcba:9876::1".parse().unwrap();
+        iface.update_ip_addrs(|addresses| {
+            addresses
+                .push(IpCidr::new(IpAddress::Ipv4(v4), 32))
+                .unwrap();
+            addresses
+                .push(IpCidr::new(IpAddress::Ipv6(v6), 128))
+                .unwrap();
+        });
+        iface.routes_mut().add_default_ipv4_route(v4).unwrap();
+        iface.routes_mut().add_default_ipv6_route(v6).unwrap();
+        iface.set_any_ip(true);
+        core.tun_smoltcp_initialized.store(true, Ordering::Relaxed);
+        Self {
+            iface,
+            sockets: SocketSet::new(vec![]),
+        }
+    }
 }
 
 pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
@@ -1696,21 +1771,41 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
     let mtu = core.config.tun.mtu as usize;
     let mut writer = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut ident = uuid::Uuid::new_v4().as_u128() as u32;
-        while let Some(packet) = outgoing.recv().await {
-            if packet.bytes.len() <= mtu || packet.bytes.first().is_none_or(|b| b >> 4 != 6) {
-                send_one(&*writer_io, packet).await?;
-                continue;
-            }
-            ident = ident.wrapping_add(1);
-            let frames = match ipv6::fragment(packet.bytes, mtu, ident) {
-                Ok(frames) => frames,
-                Err(error) => {
-                    tracing::debug!(%error, "dropping oversized or invalid TUN reply");
-                    continue;
+        let mut batch: Vec<(Option<Vec<u8>>, bool)> = Vec::with_capacity(32);
+        let mut slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(32);
+        let push_packet =
+            |packet: OutgoingPacket, batch: &mut Vec<(Option<Vec<u8>>, bool)>, ident: &mut u32| {
+                if packet.bytes.len() <= mtu || packet.bytes.first().is_none_or(|b| b >> 4 != 6) {
+                    batch.push((Some(packet.bytes), packet.from_rx));
+                    return;
+                }
+                *ident = ident.wrapping_add(1);
+                match ipv6::fragment(packet.bytes, mtu, *ident) {
+                    Ok(frames) => {
+                        for frame in frames {
+                            batch.push((Some(frame), false));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "dropping oversized or invalid TUN reply");
+                    }
                 }
             };
-            for frame in frames {
-                send_one(&*writer_io, OutgoingPacket::tx(frame)).await?;
+        while let Some(first) = outgoing.recv().await {
+            batch.clear();
+            push_packet(first, &mut batch, &mut ident);
+            while batch.len() < 32 {
+                match outgoing.try_recv() {
+                    Ok(packet) => push_packet(packet, &mut batch, &mut ident),
+                    Err(_) => break,
+                }
+            }
+            if batch.len() == 1 {
+                if let Some((Some(bytes), from_rx)) = batch.pop() {
+                    send_one(&*writer_io, OutgoingPacket { bytes, from_rx }).await?;
+                }
+            } else if !batch.is_empty() {
+                send_batch(&*writer_io, &mut batch, &mut slots).await?;
             }
         }
         Ok::<(), anyhow::Error>(())
@@ -1720,23 +1815,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
         outgoing: transmit,
         mtu: core.config.tun.mtu as usize,
     };
-    let mut config = Config::new(HardwareAddress::Ip);
-    config.random_seed = uuid::Uuid::new_v4().as_u128() as u64;
-    let mut iface = Interface::new(config, &mut device, now());
-    let v4 = "198.18.0.1".parse().unwrap();
-    let v6 = "fdfe:dcba:9876::1".parse().unwrap();
-    iface.update_ip_addrs(|addresses| {
-        addresses
-            .push(IpCidr::new(IpAddress::Ipv4(v4), 32))
-            .unwrap();
-        addresses
-            .push(IpCidr::new(IpAddress::Ipv6(v6), 128))
-            .unwrap();
-    });
-    iface.routes_mut().add_default_ipv4_route(v4).unwrap();
-    iface.routes_mut().add_default_ipv6_route(v6).unwrap();
-    iface.set_any_ip(true);
-    let mut sockets = SocketSet::new(vec![]);
+    let mut smoltcp: Option<SmoltcpStack<'_>> = None;
     let mut tcp_flows: HashMap<Flow, TcpFlow> = HashMap::new();
     let mut udp = UdpTable::new(budget.max_udp, budget.max_udp_per_source);
     let mut direct_udp = direct_udp::DirectUdpTable::new(budget.direct_max_dests);
@@ -1788,6 +1867,11 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
         turns = turns.wrapping_add(1);
         core.packet_turns.store(turns, Ordering::Relaxed);
         phase(Phase::Waiting);
+        clear_expired_backoff(
+            &mut accept_backoff_until,
+            system_tcp.is_some(),
+            Instant::now(),
+        );
         let mut tcp_active = !device.incoming.is_empty();
         tokio::select! {
             biased;
@@ -1799,28 +1883,30 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     None => std::future::pending().await,
                 }
             }, if system_tcp.as_ref().is_some_and(|s| s.listener_v4().is_some())
-                && accept_backoff_until.is_none_or(|until| Instant::now() >= until) =>
+                && accept_backoff_until.is_none() =>
             {
                 match accepted_v4 {
                     Ok((stream, peer)) => {
                         accept_backoff_until = None;
                         if let Some(sys) = system_tcp.as_mut()
-                            && let Some((nat_port, flow)) =
+                            && let Some((nat_port, generation, flow)) =
                                 sys.accept_v4(&stream, peer, Instant::now())
                         {
-                            core.tun_tcp_mode.store(5, Ordering::Relaxed);
+                            core.tun_tcp_mode.store(sys.telemetry_mode(), Ordering::Relaxed);
                             core.tun_native_tcp_accepted.fetch_add(1, Ordering::Relaxed);
                             let core = core.clone();
                             let dns = dns_hijack.matches(flow.target, true);
-                            tasks.spawn(async move {
+                            let handle = tasks.spawn(async move {
                                 let result = tcp_session(core, flow, dns, stream).await;
                                 TaskDone::SystemTcp {
                                     ipv6: false,
                                     nat_port,
+                                    generation,
                                     flow,
                                     result,
                                 }
                             });
+                            sys.attach_session_task(false, nat_port, generation, handle);
                         }
                     }
                     Err(error)
@@ -1849,28 +1935,30 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     None => std::future::pending().await,
                 }
             }, if system_tcp.as_ref().is_some_and(|s| s.listener_v6().is_some())
-                && accept_backoff_until.is_none_or(|until| Instant::now() >= until) =>
+                && accept_backoff_until.is_none() =>
             {
                 match accepted_v6 {
                     Ok((stream, peer)) => {
                         accept_backoff_until = None;
                         if let Some(sys) = system_tcp.as_mut()
-                            && let Some((nat_port, flow)) =
+                            && let Some((nat_port, generation, flow)) =
                                 sys.accept_v6(&stream, peer, Instant::now())
                         {
-                            core.tun_tcp_mode.store(5, Ordering::Relaxed);
+                            core.tun_tcp_mode.store(sys.telemetry_mode(), Ordering::Relaxed);
                             core.tun_native_tcp_accepted.fetch_add(1, Ordering::Relaxed);
                             let core = core.clone();
                             let dns = dns_hijack.matches(flow.target, true);
-                            tasks.spawn(async move {
+                            let handle = tasks.spawn(async move {
                                 let result = tcp_session(core, flow, dns, stream).await;
                                 TaskDone::SystemTcp {
                                     ipv6: true,
                                     nat_port,
+                                    generation,
                                     flow,
                                     result,
                                 }
                             });
+                            sys.attach_session_task(true, nat_port, generation, handle);
                         }
                     }
                     Err(error)
@@ -1947,19 +2035,27 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                             guard.refuses_new_tcp() || at_capacity,
                             Instant::now(),
                         );
+                        core.tun_tcp_mode.store(sys.telemetry_mode(), Ordering::Relaxed);
                         if sys.is_exhausted() {
-                            core.tun_tcp_mode.store(6, Ordering::Relaxed);
                             system_tcp = None;
                         }
                         match action {
-                            PacketAction::NewSynRewritten => {
-                                guard.admitted_tcp();
-                                if let Err(
-                                    mpsc::error::TrySendError::Full(pkt)
-                                    | mpsc::error::TrySendError::Closed(pkt),
-                                ) = device.outgoing.try_send(OutgoingPacket::forwarded(raw))
-                                {
-                                    io.recycle_recv_buffer(pkt.bytes);
+                            PacketAction::NewSynRewritten {
+                                ipv6,
+                                nat_port,
+                                generation,
+                            } => {
+                                match device.outgoing.try_send(OutgoingPacket::forwarded(raw)) {
+                                    Ok(()) => guard.admitted_tcp(),
+                                    Err(
+                                        mpsc::error::TrySendError::Full(pkt)
+                                        | mpsc::error::TrySendError::Closed(pkt),
+                                    ) => {
+                                        io.recycle_recv_buffer(pkt.bytes);
+                                        if let Some(sys) = system_tcp.as_mut() {
+                                            sys.rollback_new_syn(ipv6, nat_port, generation);
+                                        }
+                                    }
                                 }
                                 continue;
                             }
@@ -2004,8 +2100,18 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                             PacketAction::PassThrough => {}
                         }
                     }
+                    if crate::icmp::try_handle_echo_reply(&mut raw) {
+                        if let Err(
+                            mpsc::error::TrySendError::Full(pkt)
+                            | mpsc::error::TrySendError::Closed(pkt),
+                        ) = device.outgoing.try_send(OutgoingPacket::forwarded(raw))
+                        {
+                            io.recycle_recv_buffer(pkt.bytes);
+                        }
+                        continue;
+                    }
                     let packet = &raw[..];
-                let mut forward_to_smoltcp = true;
+                let mut forward_to_smoltcp = false;
                 if let Some((flow, syn, udp_payload)) = sniff_packet(packet) {
                     if !core.config.ipv6 && matches!(flow.target.addr, IpAddress::Ipv6(_)) {
                         io.recycle_recv_buffer(raw);
@@ -2163,6 +2269,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                             }
                         }
                     } else {
+                        forward_to_smoltcp = true;
                         let admit_tcp = syn && !tcp_flows.contains_key(&flow);
                         let at_capacity = tcp_flows.len() + system_tcp.as_ref().map_or(0, |s| s.active_count()) >= budget.max_tcp;
                         if admit_tcp && (guard.refuses_new_tcp() || at_capacity) {
@@ -2182,7 +2289,9 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                             // only every few segments or on its delayed-ACK timer.
                             socket.set_nagle_enabled(false);
                             socket.listen(flow.target)?;
-                            let handle = sockets.add(socket);
+                            let stack = smoltcp
+                                .get_or_insert_with(|| SmoltcpStack::new(&mut device, now(), &core));
+                            let handle = stack.sockets.add(socket);
                             let (input, receiver) = mpsc::channel(budget.tcp_queue);
                             let (sender, output) = mpsc::channel(budget.tcp_queue);
                             let stream = ChannelStream { input: receiver, pending: None, output: Some(PollSender::new(sender)), wake: wake.clone() };
@@ -2198,8 +2307,11 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                             tcp_flows.insert(flow, TcpFlow { handle, input: Some(input), output, pending: None, eof: false, created: Instant::now(), closing_since: None, task });
                         }
                     }
+                } else if is_tcp_ip_packet(packet) {
+                    forward_to_smoltcp = true;
                 }
                     if forward_to_smoltcp {
+                        smoltcp.get_or_insert_with(|| SmoltcpStack::new(&mut device, now(), &core));
                         device.incoming.push_back(INGRESS_POOL.take_slice(packet));
                         tcp_active = true;
                     }
@@ -2307,11 +2419,14 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 let mut tcp_count = tcp_flows.len();
                 for (_, state) in tcp_flows.drain() {
                     state.task.abort();
-                    sockets.get_mut::<tcp::Socket>(state.handle).abort();
-                    sockets.remove(state.handle);
+                    if let Some(stack) = smoltcp.as_mut() {
+                        stack.sockets.get_mut::<tcp::Socket>(state.handle).abort();
+                        stack.sockets.remove(state.handle);
+                    }
                 }
                 if let Some(sys) = system_tcp.as_mut() {
                     tcp_count += sys.clear_all();
+                    smoltcp = None;
                 }
                 tcp_flows.shrink_to_fit();
                 device.incoming = VecDeque::new();
@@ -2344,9 +2459,9 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 );
             }
         }
-        if tcp_active {
+        if tcp_active && let Some(stack) = smoltcp.as_mut() {
             phase(Phase::Smoltcp);
-            poll(&mut iface, now(), &mut device, &mut sockets);
+            poll(&mut stack.iface, now(), &mut device, &mut stack.sockets);
         }
         phase(Phase::Sessions);
         while let Some(result) = finished.take().or_else(|| tasks.try_join_next()) {
@@ -2354,11 +2469,12 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 Ok(TaskDone::SystemTcp {
                     ipv6,
                     nat_port,
+                    generation,
                     flow,
                     result,
                 }) => {
                     if let Some(sys) = system_tcp.as_mut() {
-                        sys.session_finished(ipv6, nat_port, Instant::now());
+                        sys.session_finished(ipv6, nat_port, generation, Instant::now());
                     }
                     if let Err(error) = result {
                         tracing::debug!(source = %flow.source, target = %flow.target, %error, "TUN TCP session failed");
@@ -2377,8 +2493,10 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                             tracing::debug!(source = %flow.source, target = %flow.target, %error, "TUN TCP session failed");
                             tcp_failed += 1;
                             last_tcp_error = Some(format!("{}: {error:#}", flow.target));
-                            if let Some(state) = tcp_flows.get_mut(&flow) {
-                                sockets.get_mut::<tcp::Socket>(state.handle).abort();
+                            if let Some(stack) = smoltcp.as_mut()
+                                && let Some(state) = tcp_flows.get_mut(&flow)
+                            {
+                                stack.sockets.get_mut::<tcp::Socket>(state.handle).abort();
                             }
                         }
                     } else if udp.ended(&flow, generation)
@@ -2532,20 +2650,25 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
             }
         }
         let wake_pending = wake.take_pending();
-        let overdue =
-            !tcp_flows.is_empty() && iface.poll_delay(now(), &sockets) == Some(NetDuration::ZERO);
+        let overdue = !tcp_flows.is_empty()
+            && smoltcp
+                .as_mut()
+                .is_some_and(|s| s.iface.poll_delay(now(), &s.sockets) == Some(NetDuration::ZERO));
         tcp_active |= should_poll_tcp(
             sleep.is_elapsed(),
             !tcp_flows.is_empty(),
             wake_pending,
             overdue,
         );
-        if tcp_active && !tcp_flows.is_empty() {
+        if tcp_active
+            && !tcp_flows.is_empty()
+            && let Some(stack) = smoltcp.as_mut()
+        {
             retired.clear();
             let tcp_pressure =
                 hosted && (tcp_flows.len() >= budget.max_tcp * 3 / 4 || guard.shedding);
             tcp_flows.retain(|_, state| {
-                let socket = sockets.get_mut::<tcp::Socket>(state.handle);
+                let socket = stack.sockets.get_mut::<tcp::Socket>(state.handle);
                 // Keepalive ACKs count as liveness in smoltcp. Do not impose a
                 // separate application-data deadline on an established stream.
                 if matches!(socket.state(), tcp::State::Listen | tcp::State::SynReceived)
@@ -2638,7 +2761,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 }
             });
             for handle in retired.drain(..) {
-                sockets.remove(handle);
+                stack.sockets.remove(handle);
             }
         }
         phase(Phase::Replies);
@@ -2667,16 +2790,22 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                 let _ = permit.send(OutgoingPacket::tx(pkt));
             }
         }
-        if tcp_active {
+        if tcp_active && let Some(stack) = smoltcp.as_mut() {
             phase(Phase::Smoltcp);
-            poll(&mut iface, now(), &mut device, &mut sockets);
+            poll(&mut stack.iface, now(), &mut device, &mut stack.sockets);
         }
-        let mut delay = iface
-            .poll_delay(now(), &sockets)
+        let mut delay = smoltcp
+            .as_mut()
+            .and_then(|s| s.iface.poll_delay(now(), &s.sockets))
             .map_or(IDLE_WAKE, |delay| {
                 Duration::from_micros(delay.total_micros())
             })
             .min(IDLE_WAKE.saturating_sub(last_expiry.elapsed()));
+        clear_expired_backoff(
+            &mut accept_backoff_until,
+            system_tcp.is_some(),
+            Instant::now(),
+        );
         if let Some(until) = accept_backoff_until {
             delay = delay.min(until.saturating_duration_since(Instant::now()));
         }
@@ -3494,5 +3623,22 @@ mod tcp_starvation_tests {
         let pooled = TX_POOL.take(64);
         assert_eq!(pooled.as_ptr(), tx_ptr);
         TX_POOL.put(pooled);
+    }
+
+    #[test]
+    fn clear_expired_backoff_prevents_busy_loop() {
+        let now = Instant::now();
+        let mut backoff = Some(now + Duration::from_millis(50));
+        clear_expired_backoff(&mut backoff, true, now);
+        assert!(backoff.is_some());
+
+        // Reaching the deadline clears the backoff so sleep does not compute Duration::ZERO forever.
+        clear_expired_backoff(&mut backoff, true, now + Duration::from_millis(50));
+        assert!(backoff.is_none());
+
+        // Losing system_tcp also clears any pending backoff.
+        let mut backoff = Some(now + Duration::from_millis(50));
+        clear_expired_backoff(&mut backoff, false, now);
+        assert!(backoff.is_none());
     }
 }

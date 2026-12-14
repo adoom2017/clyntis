@@ -5,15 +5,21 @@ use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use std::net::Ipv4Addr;
 
-const RX_POOL_CAP: usize = 64;
+const RX_POOL_CAP: usize = 128;
 const RX_BUF_DEFAULT_CAP: usize = 2048;
-const RX_BUF_MAX_CAP: usize = 4096;
+const RX_BUF_MAX_CAP: usize = 16384;
 
 pub struct NativeTun {
     device: tun_rs::AsyncDevice,
     system_addrs: Option<SystemTunAddrs>,
-    rx_scratch: tokio::sync::Mutex<Vec<u8>>,
+    mtu_cap: usize,
     rx_pool: std::sync::Mutex<Vec<Vec<u8>>>,
+    #[cfg(target_os = "linux")]
+    vnet_hdr: bool,
+    #[cfg(target_os = "linux")]
+    linux_rx: tokio::sync::Mutex<Option<linux_io::LinuxRxState>>,
+    #[cfg(target_os = "linux")]
+    linux_tx: tokio::sync::Mutex<Option<linux_io::LinuxTxState>>,
 }
 
 impl NativeTun {
@@ -28,6 +34,12 @@ impl NativeTun {
         if buf.capacity() < min_len {
             buf.reserve(min_len);
         }
+        buf
+    }
+
+    fn take_rx_buf_sized(&self, len: usize) -> Vec<u8> {
+        let mut buf = self.take_rx_buf(len);
+        buf.resize(len, 0);
         buf
     }
 }
@@ -77,6 +89,7 @@ fn ensure_windows_tun_loopback_firewall_rule() {
             "protocol=TCP",
             &format!("program={program}"),
             "localip=198.18.0.1,fdfe:dcba:9876::1",
+            "remoteip=198.18.0.2,fdfe:dcba:9876::2",
             "enable=yes",
             "profile=any",
         ])
@@ -107,36 +120,72 @@ impl NativeTun {
         let v4_peer = Some("198.18.0.2");
         #[cfg(not(target_os = "macos"))]
         let v4_peer: Option<&str> = None;
-        let mut builder = tun_rs::DeviceBuilder::new()
-            .mtu(mtu)
-            .ipv4("198.18.0.1", 30, v4_peer);
-        if ipv6 {
-            builder = builder.ipv6("fdfe:dcba:9876::1", 126);
-        }
-        #[cfg(target_os = "macos")]
-        if name != "clyntis" {
-            builder = builder.name(name);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            builder = builder.name(name);
-        }
-        #[cfg(windows)]
-        {
-            builder = builder.wintun_log(false);
-        }
-        let device = builder.build_async().context("cannot open TUN; desktop systems require administrator/root privileges and Windows requires wintun.dll")?;
+
+        #[cfg(target_os = "linux")]
+        let device = {
+            let make_builder = |offload: bool| {
+                let mut builder = tun_rs::DeviceBuilder::new()
+                    .mtu(mtu)
+                    .ipv4("198.18.0.1", 30, v4_peer)
+                    .name(name)
+                    .offload(offload);
+                if ipv6 {
+                    builder = builder.ipv6("fdfe:dcba:9876::1", 126);
+                }
+                builder
+            };
+            match make_builder(true).build_async() {
+                Ok(dev) => dev,
+                Err(err) => {
+                    tracing::info!(
+                        %err,
+                        "Linux TUN IFF_VNET_HDR offload unavailable; falling back to standard TUN"
+                    );
+                    make_builder(false).build_async().context(
+                        "cannot open TUN; desktop systems require administrator/root privileges and Windows requires wintun.dll",
+                    )?
+                }
+            }
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let device = {
+            let mut builder = tun_rs::DeviceBuilder::new()
+                .mtu(mtu)
+                .ipv4("198.18.0.1", 30, v4_peer);
+            if ipv6 {
+                builder = builder.ipv6("fdfe:dcba:9876::1", 126);
+            }
+            #[cfg(target_os = "macos")]
+            if name != "clyntis" {
+                builder = builder.name(name);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                builder = builder.name(name);
+            }
+            #[cfg(windows)]
+            {
+                builder = builder.wintun_log(false);
+            }
+            builder.build_async().context("cannot open TUN; desktop systems require administrator/root privileges and Windows requires wintun.dll")?
+        };
+
         let tun_index = device.if_index().ok();
         let tun_name = device.name().ok();
         #[cfg(target_os = "macos")]
-        if ipv6
-            && let Some(index) = tun_index
-            && let Ok(mut manager) = route_manager::RouteManager::new()
         {
-            let route =
-                route_manager::Route::new("fdfe:dcba:9876::".parse()?, 126).with_if_index(index);
-            if let Err(error) = manager.add(&route) {
-                tracing::debug!(%error, "could not add macOS IPv6 TUN /126 subnet route");
+            use std::os::fd::AsRawFd;
+            darwin_io::tune_utun_socket(device.as_raw_fd(), mtu);
+            if ipv6
+                && let Some(index) = tun_index
+                && let Ok(mut manager) = route_manager::RouteManager::new()
+            {
+                let route = route_manager::Route::new("fdfe:dcba:9876::".parse()?, 126)
+                    .with_if_index(index);
+                if let Err(error) = manager.add(&route) {
+                    tracing::debug!(%error, "could not add macOS IPv6 TUN /126 subnet route");
+                }
             }
         }
         #[cfg(target_os = "linux")]
@@ -146,6 +195,11 @@ impl NativeTun {
                 tracing::debug!(%path, %error, "could not relax Linux TUN rp_filter");
             }
         }
+        let mtu_cap = (mtu as usize).max(RX_BUF_DEFAULT_CAP);
+        #[cfg(target_os = "linux")]
+        let vnet_hdr = device.tcp_gso();
+        #[cfg(target_os = "linux")]
+        tracing::info!(vnet_hdr, "opened Linux TUN device");
         Ok(Self {
             device,
             system_addrs: Some(SystemTunAddrs {
@@ -159,8 +213,16 @@ impl NativeTun {
                 verify_return_path: true,
                 loopback_test: false,
             }),
-            rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65536]),
+            mtu_cap,
             rx_pool: std::sync::Mutex::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            vnet_hdr,
+            #[cfg(target_os = "linux")]
+            linux_rx: tokio::sync::Mutex::new(
+                vnet_hdr.then(|| linux_io::LinuxRxState::new(mtu_cap)),
+            ),
+            #[cfg(target_os = "linux")]
+            linux_tx: tokio::sync::Mutex::new(vnet_hdr.then(linux_io::LinuxTxState::new)),
         })
     }
     #[cfg(not(target_os = "android"))]
@@ -191,14 +253,32 @@ impl NativeTun {
         Ok(Self {
             device: unsafe { tun_rs::AsyncDevice::from_fd(fd.into_raw_fd()) }?,
             system_addrs: None,
-            rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65536]),
+            mtu_cap: 65536,
             rx_pool: std::sync::Mutex::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            vnet_hdr: false,
+            #[cfg(target_os = "linux")]
+            linux_rx: tokio::sync::Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            linux_tx: tokio::sync::Mutex::new(None),
         })
     }
 }
 #[async_trait]
 impl PacketIo for NativeTun {
     async fn recv(&self, packet: &mut [u8]) -> Result<usize> {
+        #[cfg(target_os = "linux")]
+        if self.vnet_hdr {
+            let mut batch = Vec::with_capacity(1);
+            self.recv_many(&mut batch, 1, packet.len()).await?;
+            let Some(pkt) = batch.pop() else {
+                return Ok(0);
+            };
+            let n = pkt.len().min(packet.len());
+            packet[..n].copy_from_slice(&pkt[..n]);
+            self.recycle_recv_buffer(pkt);
+            return Ok(n);
+        }
         #[cfg(windows)]
         loop {
             let size = self.device.recv(packet).await?;
@@ -216,6 +296,19 @@ impl PacketIo for NativeTun {
         }
     }
     async fn send(&self, packet: &[u8]) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.vnet_hdr {
+            let bufs = [
+                std::io::IoSlice::new(&linux_io::ZERO_VNET_HDR),
+                std::io::IoSlice::new(packet),
+            ];
+            let expected = linux_io::ZERO_VNET_HDR.len() + packet.len();
+            ensure!(
+                self.device.send_vectored(&bufs).await? == expected,
+                "short TUN packet write"
+            );
+            return Ok(());
+        }
         ensure!(
             self.device.send(packet).await? == packet.len(),
             "short TUN packet write"
@@ -229,31 +322,134 @@ impl PacketIo for NativeTun {
         &self,
         out: &mut Vec<Vec<u8>>,
         max_packets: usize,
-        _mtu_hint: usize,
+        mtu_hint: usize,
     ) -> Result<()> {
         let limit = max_packets.max(1);
-        let mut scratch = self.rx_scratch.lock().await;
-        let first = self.recv(&mut scratch).await?;
-        let mut buf = self.take_rx_buf(first);
-        buf.extend_from_slice(&scratch[..first]);
-        out.push(buf);
-        while out.len() < limit {
-            match self.device.try_recv(&mut scratch) {
-                Ok(n) => {
-                    #[cfg(windows)]
-                    if windows_local_discovery_packet(&scratch[..n]) {
-                        continue;
-                    }
-                    let mut buf = self.take_rx_buf(n);
-                    buf.extend_from_slice(&scratch[..n]);
-                    out.push(buf);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let buf_len = mtu_hint.max(self.mtu_cap);
+            let batch_limit = limit.min(darwin_io::MAX_BATCH);
+            let mut first = self.take_rx_buf_sized(buf_len);
+            let n = match self.device.recv(&mut first).await {
+                Ok(n) => n,
+                Err(err) => {
+                    self.recycle_recv_buffer(first);
+                    return Err(err.into());
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(err) => return Err(err.into()),
+            };
+            first.truncate(n);
+            out.push(first);
+            if batch_limit > 1 {
+                let rem = batch_limit - 1;
+                let mut batch = Vec::with_capacity(rem);
+                for _ in 0..rem {
+                    batch.push(self.take_rx_buf_sized(buf_len));
+                }
+                match darwin_io::try_recv_batch(self.device.as_raw_fd(), &mut batch) {
+                    Ok(got) => {
+                        for pkt in batch.drain(..got) {
+                            if pkt.is_empty() {
+                                self.recycle_recv_buffer(pkt);
+                            } else {
+                                out.push(pkt);
+                            }
+                        }
+                        for unused in batch {
+                            self.recycle_recv_buffer(unused);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        for unused in batch {
+                            self.recycle_recv_buffer(unused);
+                        }
+                    }
+                    Err(err) => {
+                        for unused in batch {
+                            self.recycle_recv_buffer(unused);
+                        }
+                        return Err(err.into());
+                    }
+                }
             }
+            return Ok(());
         }
-        Ok(())
+        #[cfg(target_os = "linux")]
+        if self.vnet_hdr {
+            let mut rx_guard = self.linux_rx.lock().await;
+            let rx = rx_guard
+                .as_mut()
+                .expect("linux_rx initialized when vnet_hdr is enabled");
+            while out.len() < limit {
+                let Some(pkt) = rx.overflow.pop_front() else {
+                    break;
+                };
+                out.push(pkt);
+            }
+            if out.is_empty() {
+                let n = self
+                    .device
+                    .recv_multiple(&mut rx.orig_buf, &mut rx.split_bufs, &mut rx.sizes, 0)
+                    .await?;
+                for (split_buf, &len) in rx.split_bufs.iter().zip(rx.sizes.iter()).take(n) {
+                    let mut buf = self.take_rx_buf(len);
+                    buf.extend_from_slice(&split_buf[..len]);
+                    if out.len() < limit {
+                        out.push(buf);
+                    } else {
+                        rx.overflow.push_back(buf);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let buf_len = mtu_hint.max(self.mtu_cap);
+            let mut first = self.take_rx_buf_sized(buf_len);
+            let first_len = loop {
+                let n = match self.device.recv(&mut first).await {
+                    Ok(n) => n,
+                    Err(err) => {
+                        self.recycle_recv_buffer(first);
+                        return Err(err.into());
+                    }
+                };
+                #[cfg(windows)]
+                if windows_local_discovery_packet(&first[..n]) {
+                    continue;
+                }
+                break n;
+            };
+            first.truncate(first_len);
+            out.push(first);
+            while out.len() < limit {
+                let mut buf = self.take_rx_buf_sized(buf_len);
+                loop {
+                    match self.device.try_recv(&mut buf) {
+                        Ok(n) => {
+                            #[cfg(windows)]
+                            if windows_local_discovery_packet(&buf[..n]) {
+                                continue;
+                            }
+                            buf.truncate(n);
+                            out.push(buf);
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            self.recycle_recv_buffer(buf);
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            self.recycle_recv_buffer(buf);
+                            return Err(err.into());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
     }
     fn recycle_recv_buffer(&self, mut buf: Vec<u8>) {
         if buf.capacity() > RX_BUF_MAX_CAP {
@@ -266,6 +462,24 @@ impl PacketIo for NativeTun {
         }
     }
     fn try_send_owned(&self, packet: Vec<u8>) -> Result<TrySendPacket> {
+        #[cfg(target_os = "linux")]
+        if self.vnet_hdr {
+            let bufs = [
+                std::io::IoSlice::new(&linux_io::ZERO_VNET_HDR),
+                std::io::IoSlice::new(&packet),
+            ];
+            let expected = linux_io::ZERO_VNET_HDR.len() + packet.len();
+            return match self.device.try_send_vectored(&bufs) {
+                Ok(n) => {
+                    ensure!(n == expected, "short TUN packet write");
+                    Ok(TrySendPacket::Sent(Some(packet)))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    Ok(TrySendPacket::Full(packet))
+                }
+                Err(err) => Err(err.into()),
+            };
+        }
         match self.device.try_send(&packet) {
             Ok(n) => {
                 ensure!(n == packet.len(), "short TUN packet write");
@@ -280,6 +494,352 @@ impl PacketIo for NativeTun {
     async fn send_owned(&self, packet: Vec<u8>) -> Result<Option<Vec<u8>>> {
         self.send(&packet).await?;
         Ok(Some(packet))
+    }
+    async fn send_many_owned(&self, packets: &mut [Option<Vec<u8>>]) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = self.device.as_raw_fd();
+            let mut refs = Vec::with_capacity(packets.len());
+            for slot in packets.iter() {
+                if let Some(pkt) = slot.as_deref() {
+                    refs.push(pkt);
+                }
+            }
+            if refs
+                .iter()
+                .all(|p| p.first().is_some_and(|b| matches!(b >> 4, 4 | 6)))
+            {
+                let mut offset = 0;
+                while offset < refs.len() {
+                    let end = (offset + darwin_io::MAX_BATCH).min(refs.len());
+                    let chunk = &refs[offset..end];
+                    match darwin_io::try_send_batch(fd, chunk) {
+                        Ok(sent) => {
+                            if sent == 0 {
+                                let pkt = chunk[0];
+                                ensure!(
+                                    self.device.send(pkt).await? == pkt.len(),
+                                    "short TUN packet write"
+                                );
+                                offset += 1;
+                            } else {
+                                offset += sent;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            let pkt = chunk[0];
+                            ensure!(
+                                self.device.send(pkt).await? == pkt.len(),
+                                "short TUN packet write"
+                            );
+                            offset += 1;
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                return Ok(());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.vnet_hdr {
+            let count = packets.iter().filter(|s| s.is_some()).count();
+            if count > 1 {
+                let mut tx_guard = self.linux_tx.lock().await;
+                let tx = tx_guard
+                    .as_mut()
+                    .expect("linux_tx initialized when vnet_hdr is enabled");
+                tx.prepare_batch(packets);
+                self.device
+                    .send_multiple(
+                        &mut tx.gro_table,
+                        &mut tx.bufs[..count],
+                        tun_rs::VIRTIO_NET_HDR_LEN,
+                    )
+                    .await?;
+                return Ok(());
+            }
+        }
+        for slot in packets.iter_mut() {
+            let Some(packet) = slot.take() else {
+                continue;
+            };
+            match self.try_send_owned(packet)? {
+                TrySendPacket::Sent(recycled) => *slot = recycled,
+                TrySendPacket::Full(bytes) => *slot = self.send_owned(bytes).await?,
+                TrySendPacket::Closed(bytes) => {
+                    *slot = Some(bytes);
+                    anyhow::bail!("packet channel closed");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod darwin_io {
+    use std::os::fd::RawFd;
+
+    pub(super) const MAX_BATCH: usize = 32;
+    const SYSPROTO_CONTROL: libc::c_int = 2;
+    const UTUN_OPT_MAX_PENDING_PACKETS: libc::c_int = 16;
+    const AF_INET_HDR: [u8; 4] = [0, 0, 0, libc::AF_INET as u8];
+    const AF_INET6_HDR: [u8; 4] = [0, 0, 0, libc::AF_INET6 as u8];
+
+    #[repr(C)]
+    struct MsgHdrX {
+        msg: libc::msghdr,
+        msg_datalen: libc::size_t,
+    }
+
+    unsafe extern "C" {
+        fn recvmsg_x(
+            s: libc::c_int,
+            msgp: *mut MsgHdrX,
+            cnt: libc::c_uint,
+            flags: libc::c_int,
+        ) -> libc::ssize_t;
+        fn sendmsg_x(
+            s: libc::c_int,
+            msgp: *const MsgHdrX,
+            cnt: libc::c_uint,
+            flags: libc::c_int,
+        ) -> libc::ssize_t;
+    }
+
+    pub(super) fn tune_utun_socket(fd: RawFd, mtu: u16) {
+        const SIZES: [libc::c_int; 4] = [
+            8 * 1024 * 1024,
+            4 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1024 * 1024,
+        ];
+        for size in SIZES {
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&size as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+        }
+        let mut rcvbuf: libc::c_int = 0;
+        let mut optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&mut rcvbuf as *mut libc::c_int).cast(),
+                &mut optlen,
+            )
+        };
+        if rc == 0 && rcvbuf > 0 {
+            let pending =
+                ((rcvbuf as usize * 7 / 8) / (mtu as usize + 4)).clamp(1, 64) as libc::c_int;
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    SYSPROTO_CONTROL,
+                    UTUN_OPT_MAX_PENDING_PACKETS,
+                    (&pending as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                tracing::debug!(
+                    error = %std::io::Error::last_os_error(),
+                    pending,
+                    "could not set UTUN_OPT_MAX_PENDING_PACKETS"
+                );
+            }
+        }
+    }
+
+    pub(super) fn try_recv_batch(fd: RawFd, bufs: &mut [Vec<u8>]) -> std::io::Result<usize> {
+        let cnt = bufs.len().min(MAX_BATCH);
+        if cnt == 0 {
+            return Ok(0);
+        }
+        let mut af_hdrs = [[0u8; 4]; MAX_BATCH];
+        let mut iovs: [[libc::iovec; 2]; MAX_BATCH] = unsafe { std::mem::zeroed() };
+        let mut msgs: [MsgHdrX; MAX_BATCH] = unsafe { std::mem::zeroed() };
+        for i in 0..cnt {
+            iovs[i][0] = libc::iovec {
+                iov_base: af_hdrs[i].as_mut_ptr().cast(),
+                iov_len: 4,
+            };
+            iovs[i][1] = libc::iovec {
+                iov_base: bufs[i].as_mut_ptr().cast(),
+                iov_len: bufs[i].len(),
+            };
+            msgs[i].msg.msg_iov = iovs[i].as_mut_ptr();
+            msgs[i].msg.msg_iovlen = 2;
+        }
+        loop {
+            let n = unsafe {
+                recvmsg_x(
+                    fd,
+                    msgs.as_mut_ptr(),
+                    cnt as libc::c_uint,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            let got = (n as usize).min(cnt);
+            for i in 0..got {
+                bufs[i].truncate(msgs[i].msg_datalen.saturating_sub(4));
+            }
+            return Ok(got);
+        }
+    }
+
+    pub(super) fn try_send_batch(fd: RawFd, packets: &[&[u8]]) -> std::io::Result<usize> {
+        let cnt = packets.len().min(MAX_BATCH);
+        if cnt == 0 {
+            return Ok(0);
+        }
+        let mut iovs: [[libc::iovec; 2]; MAX_BATCH] = unsafe { std::mem::zeroed() };
+        let mut msgs: [MsgHdrX; MAX_BATCH] = unsafe { std::mem::zeroed() };
+        for (i, pkt) in packets[..cnt].iter().enumerate() {
+            let hdr = match pkt.first().map(|b| b >> 4) {
+                Some(4) => &AF_INET_HDR,
+                Some(6) => &AF_INET6_HDR,
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "non-IP packet in utun batch",
+                    ));
+                }
+            };
+            iovs[i][0] = libc::iovec {
+                iov_base: hdr.as_ptr().cast_mut().cast(),
+                iov_len: 4,
+            };
+            iovs[i][1] = libc::iovec {
+                iov_base: pkt.as_ptr().cast_mut().cast(),
+                iov_len: pkt.len(),
+            };
+            msgs[i].msg.msg_iov = iovs[i].as_mut_ptr();
+            msgs[i].msg.msg_iovlen = 2;
+        }
+        loop {
+            let n =
+                unsafe { sendmsg_x(fd, msgs.as_ptr(), cnt as libc::c_uint, libc::MSG_DONTWAIT) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_io {
+    use std::collections::VecDeque;
+
+    pub(super) const ZERO_VNET_HDR: [u8; tun_rs::VIRTIO_NET_HDR_LEN] =
+        [0u8; tun_rs::VIRTIO_NET_HDR_LEN];
+
+    pub(super) struct LinuxRxState {
+        pub(super) orig_buf: Vec<u8>,
+        pub(super) split_bufs: Vec<Vec<u8>>,
+        pub(super) sizes: Vec<usize>,
+        pub(super) overflow: VecDeque<Vec<u8>>,
+    }
+
+    impl LinuxRxState {
+        pub(super) fn new(mtu_cap: usize) -> Self {
+            let split_bufs = (0..tun_rs::IDEAL_BATCH_SIZE)
+                .map(|i| vec![0u8; if i == 0 { 65535 } else { mtu_cap.max(4096) }])
+                .collect();
+            Self {
+                orig_buf: vec![0u8; tun_rs::VIRTIO_NET_HDR_LEN + 65535],
+                split_bufs,
+                sizes: vec![0usize; tun_rs::IDEAL_BATCH_SIZE],
+                overflow: VecDeque::new(),
+            }
+        }
+    }
+
+    pub(super) struct LinuxTxState {
+        pub(super) gro_table: tun_rs::GROTable,
+        pub(super) bufs: Vec<Vec<u8>>,
+    }
+
+    impl LinuxTxState {
+        pub(super) fn new() -> Self {
+            Self {
+                gro_table: tun_rs::GROTable::default(),
+                bufs: Vec::new(),
+            }
+        }
+
+        pub(super) fn prepare_batch(&mut self, packets: &[Option<Vec<u8>>]) {
+            let needed = packets.iter().filter(|s| s.is_some()).count();
+            while self.bufs.len() < needed {
+                self.bufs
+                    .push(Vec::with_capacity(tun_rs::VIRTIO_NET_HDR_LEN + 65535));
+            }
+            let mut idx = 0;
+            for pkt in packets.iter().flatten() {
+                let buf = &mut self.bufs[idx];
+                buf.clear();
+                buf.extend_from_slice(&ZERO_VNET_HDR);
+                buf.extend_from_slice(pkt);
+                idx += 1;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod darwin_io_tests {
+    use super::darwin_io;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    #[test]
+    fn recvmsg_x_and_sendmsg_x_roundtrip_datagrams() {
+        let mut fds = [-1i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        let tx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let rx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        use std::os::fd::AsRawFd;
+
+        let p1 = [0x45u8, 0, 0, 20, 1, 2, 3, 4];
+        let p2 = [0x60u8, 0, 0, 0, 0, 8, 58, 64];
+        let p3 = [0x45u8, 0, 0, 28, 9, 8, 7, 6, 5, 4];
+        let sent = darwin_io::try_send_batch(tx.as_raw_fd(), &[&p1, &p2, &p3]).unwrap();
+        assert_eq!(sent, 3);
+
+        let mut bufs = vec![vec![0u8; 64]; 4];
+        let got = darwin_io::try_recv_batch(rx.as_raw_fd(), &mut bufs).unwrap();
+        assert_eq!(got, 3);
+        assert_eq!(bufs[0], p1);
+        assert_eq!(bufs[1], p2);
+        assert_eq!(bufs[2], p3);
+
+        let err = darwin_io::try_recv_batch(rx.as_raw_fd(), &mut bufs).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
     }
 }
 

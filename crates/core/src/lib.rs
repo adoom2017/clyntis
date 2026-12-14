@@ -16,6 +16,7 @@ pub use mitm::{check_authority, describe_authority, generate_authority};
 pub fn mitm_check_host() -> &'static str {
     mitm::CHECK_HOST
 }
+mod icmp;
 mod ntp;
 mod packet;
 mod profile;
@@ -91,6 +92,7 @@ pub struct Core {
     pub(crate) tun_tcp_mode: AtomicU32,
     pub tun_native_tcp_accepted: AtomicU64,
     pub tun_smoltcp_tcp_accepted: AtomicU64,
+    pub tun_smoltcp_initialized: std::sync::atomic::AtomicBool,
     slots: Arc<tokio::sync::Semaphore>,
     lifecycle: Mutex<bool>,
     pub events: tokio::sync::broadcast::Sender<String>,
@@ -650,6 +652,7 @@ impl Core {
             tun_tcp_mode: AtomicU32::new(0),
             tun_native_tcp_accepted: AtomicU64::new(0),
             tun_smoltcp_tcp_accepted: AtomicU64::new(0),
+            tun_smoltcp_initialized: std::sync::atomic::AtomicBool::new(false),
             slots: Arc::new(tokio::sync::Semaphore::new(inbound::CONNECTION_SLOTS)),
             lifecycle: Mutex::new(false),
             events,

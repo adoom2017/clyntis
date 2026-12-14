@@ -251,17 +251,20 @@ impl PacketIo for HostPackets {
         self.notify_output();
         Ok(())
     }
-    // On iOS, bind the native listener to the utun interface index (IP_BOUND_IF /
-    // IPV6_BOUND_IF) once setTunnelNetworkSettings has assigned 198.18.0.2.
-    // In simulator or unit tests without an active utun interface, fall back cleanly
-    // to userspace smoltcp.
+    // On Apple hosted tunnels (iOS / macOS NetworkExtension), bind the native
+    // listener to the utun interface index (IP_BOUND_IF / IPV6_BOUND_IF) once
+    // setTunnelNetworkSettings has assigned 198.18.0.2. Non-Apple or
+    // unconfigured hosts return None in production to avoid opening an unbound
+    // wildcard listener, falling back cleanly to userspace smoltcp.
     fn system_tun_addrs(&self) -> Option<SystemTunAddrs> {
-        #[cfg(target_os = "ios")]
-        let tun_index = Some(clyntis_platform::find_interface_index_for_ipv4(
-            std::net::Ipv4Addr::new(198, 18, 0, 2),
-        )?);
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_vendor = "apple")]
+        let tun_index =
+            clyntis_platform::find_interface_index_for_ipv4(std::net::Ipv4Addr::new(198, 18, 0, 2));
+        #[cfg(not(target_vendor = "apple"))]
         let tun_index = None;
+
+        #[cfg(not(test))]
+        let tun_index = Some(tun_index?);
 
         Some(SystemTunAddrs {
             local_v4: std::net::Ipv4Addr::new(198, 18, 0, 2),
@@ -316,6 +319,43 @@ impl PacketIo for HostPackets {
         }
         self.notify_output();
         Ok(None)
+    }
+    async fn send_many_owned(&self, packets: &mut [Option<Vec<u8>>]) -> Result<()> {
+        let mut queued = 0usize;
+        for slot in packets.iter_mut() {
+            let Some(packet) = slot.take() else {
+                continue;
+            };
+            match self.output.try_send(packet) {
+                Ok(()) => {
+                    queued += 1;
+                }
+                Err(mpsc::error::TrySendError::Full(pkt)) => {
+                    // Flush any already-queued packets so the host wakes and drains
+                    // before we await channel capacity (prevents deadlock).
+                    if queued > 0 {
+                        self.notify_output();
+                        queued = 0;
+                    }
+                    if let Err(err) = self.output.send(pkt).await {
+                        self.outbound_pool.recycle(err.0);
+                        anyhow::bail!("packet channel closed");
+                    }
+                    queued += 1;
+                }
+                Err(mpsc::error::TrySendError::Closed(pkt)) => {
+                    if queued > 0 {
+                        self.notify_output();
+                    }
+                    *slot = Some(pkt);
+                    anyhow::bail!("packet channel closed");
+                }
+            }
+        }
+        if queued > 0 {
+            self.notify_output();
+        }
+        Ok(())
     }
 }
 pub(crate) struct PacketsOut {
@@ -903,5 +943,76 @@ mod wake_tests {
             let val = rt.block_on(async { tokio::task::spawn_blocking(|| 42).await.unwrap() });
             assert_eq!(val, 42);
         }
+    }
+
+    #[tokio::test]
+    async fn send_many_owned_coalesces_notifications_and_handles_backpressure() {
+        struct NotifyCtx {
+            count: std::sync::atomic::AtomicUsize,
+            waker: tokio::sync::Notify,
+        }
+        unsafe extern "C" fn on_notify(ctx: *mut c_void) {
+            let ctx = unsafe { &*(ctx as *const NotifyCtx) };
+            ctx.count.fetch_add(1, Ordering::Relaxed);
+            ctx.waker.notify_one();
+        }
+
+        let ctx = Box::new(NotifyCtx {
+            count: std::sync::atomic::AtomicUsize::new(0),
+            waker: tokio::sync::Notify::new(),
+        });
+        let (_in_tx, in_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let wake = Arc::new(PacketWake::default());
+        let io = HostPackets {
+            input: tokio::sync::Mutex::new(in_rx),
+            output: out_tx,
+            hooks: HostHooks {
+                protect: None,
+                notify: Some(on_notify),
+                context: (&*ctx as *const NotifyCtx) as usize,
+                gate: Arc::new(std::sync::RwLock::new(true)),
+            },
+            wake: wake.clone(),
+            inbound_pool: PacketPool::new(),
+            outbound_pool: PacketPool::new(),
+            progress: Arc::new(PacketProgress {
+                started: Instant::now(),
+                last_input_ms: AtomicU64::new(u64::MAX),
+                last_output_ms: AtomicU64::new(u64::MAX),
+            }),
+        };
+
+        // 1. Batch of 3 packets with room in channel triggers exactly 1 host notification.
+        let mut batch = vec![Some(vec![1]), Some(vec![2]), Some(vec![3])];
+        io.send_many_owned(&mut batch).await.unwrap();
+        assert!(batch.iter().all(Option::is_none));
+        assert_eq!(ctx.count.load(Ordering::Relaxed), 1);
+        for expected in [1u8, 2, 3] {
+            assert_eq!(out_rx.recv().await.unwrap(), vec![expected]);
+        }
+        wake.emptied();
+
+        // 2. Backpressure: channel capacity is 4, sending 6 packets flushes and awaits
+        // without deadlocking when a consumer drains on notify.
+        let consumer = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while got.len() < 6 {
+                while let Ok(pkt) = out_rx.try_recv() {
+                    got.push(pkt[0]);
+                }
+                if got.len() < 6 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            got
+        });
+        let mut big_batch = (10u8..16).map(|b| Some(vec![b])).collect::<Vec<_>>();
+        tokio::time::timeout(Duration::from_secs(2), io.send_many_owned(&mut big_batch))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(big_batch.iter().all(Option::is_none));
+        assert_eq!(consumer.await.unwrap(), vec![10, 11, 12, 13, 14, 15]);
     }
 }

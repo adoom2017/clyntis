@@ -120,6 +120,13 @@ fn keepalive(idle: u64) -> socket2::TcpKeepalive {
     let keepalive = keepalive.with_retries(KEEPALIVE_PROBES);
     keepalive
 }
+
+/// Applies platform-appropriate TCP keepalive probes to an accepted/connected stream.
+pub fn configure_tcp_keepalive(stream: &tokio::net::TcpStream, idle_secs: u64) -> Result<()> {
+    let sock = socket2::SockRef::from(stream);
+    sock.set_tcp_keepalive(&keepalive(idle_secs))?;
+    Ok(())
+}
 pub fn udp_bind(addr: SocketAddr, hooks: &dyn PlatformHooks) -> Result<tokio::net::UdpSocket> {
     udp_bind_for(addr, None, hooks)
 }
@@ -151,8 +158,10 @@ pub struct SystemTunAddrs {
     /// OS interface name for `SO_BINDTODEVICE` on Linux.
     pub tun_name: Option<String>,
     /// True when local listeners must bind `0.0.0.0` / `[::]` (iOS
-    /// NetworkExtension starts the core before `setTunnelNetworkSettings`
-    /// assigns `198.18.0.2` / `fdfe:dcba:9876::2`, and toggles IPv6 dynamically).
+    /// NetworkExtension starts the core after `setTunnelNetworkSettings`
+    /// assigns `198.18.0.2` / `fdfe:dcba:9876::2` and resolves `tun_index`
+    /// for `IP_BOUND_IF`/`IPV6_BOUND_IF`, while `bind_unspecified` keeps IPv6
+    /// listeners working across dynamic IPv6 toggles on network changes).
     pub bind_unspecified: bool,
     /// When true, `TcpNatTable` starts in `ReturnPath::Unconfirmed` and falls
     /// back cleanly to userspace TCP if local kernel SYN-ACK does not return.
@@ -297,6 +306,26 @@ pub trait PacketIo: Send + Sync {
     async fn send_owned(&self, packet: Vec<u8>) -> Result<Option<Vec<u8>>> {
         self.send(&packet).await?;
         Ok(Some(packet))
+    }
+    /// Sends a batch of raw IP packets. Each `Some(buf)` slot contains a packet
+    /// to transmit; implementations that copy/write via a syscall leave `Some(buf)`
+    /// in place for caller recycling, while implementations that transfer ownership
+    /// `.take()` the slot leaving `None`.
+    async fn send_many_owned(&self, packets: &mut [Option<Vec<u8>>]) -> Result<()> {
+        for slot in packets.iter_mut() {
+            let Some(packet) = slot.take() else {
+                continue;
+            };
+            match self.try_send_owned(packet)? {
+                TrySendPacket::Sent(recycled) => *slot = recycled,
+                TrySendPacket::Full(bytes) => *slot = self.send_owned(bytes).await?,
+                TrySendPacket::Closed(bytes) => {
+                    *slot = Some(bytes);
+                    anyhow::bail!("packet channel closed");
+                }
+            }
+        }
+        Ok(())
     }
 }
 

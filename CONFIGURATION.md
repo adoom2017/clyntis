@@ -512,10 +512,12 @@ left) logs a warning and keeps listening.
 ## TUN and recovery
 
 TUN is disabled unless `tun.enable: true` is set in the configuration. `tun.stack`
-defaults to `mixed`. On macOS, Windows, and iOS, all stack values use userspace
-smoltcp for TCP. On Linux, `mixed` and `system` use native TCP loopback/NAT when
-the listener binds successfully, while `gvisor` and `mips` use smoltcp. UDP runs
-in userspace for every stack value. TUN changes system routes, so run it only on a machine where you have administrator
+defaults to `mixed`. On Linux, macOS, Windows, and iOS, `mixed` and `system`
+use native TCP loopback/NAT bound to the TUN interface when the listener binds
+successfully, falling back automatically to userspace smoltcp if binding fails
+or no native `SYN-ACK` returns; `gvisor` and `mips` always use userspace
+smoltcp. UDP runs in userspace for every stack value. TUN changes system routes,
+so run it only on a machine where you have administrator
 or root access. On macOS the capture routes use the nonzero subranges used by
 sing-tun's Darwin `BuildAutoRouteRanges` (IPv4 starts at `1.0.0.0/8`, IPv6 at
 `100::/8`). Zero-address `/1` routes are avoided because XNU treats their

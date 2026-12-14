@@ -1865,4 +1865,79 @@ mod tun_bench {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn mixed_mode_handles_icmp_echo_and_tcp_without_initializing_smoltcp() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (device, host_io) = KernelLoopbackPacketIo::new();
+            let mut config = CoreConfig::default();
+            config.tun.enable = true;
+            config.tun.stack = "mixed".into();
+            config.ipv6 = true;
+            let core = Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+            let running = core.start_with_packets(Some(device)).await.unwrap();
+
+            // 1. IPv4 ICMP Echo Request -> native Echo Reply
+            let mut echo4 = vec![0u8; 32];
+            write_ipv4_header(&mut echo4[..20], [198, 18, 0, 2], [1, 1, 1, 1], 1, 12);
+            echo4[20] = 8;
+            echo4[24..28].copy_from_slice(&[0x12, 0x34, 0x00, 0x01]);
+            echo4[28..32].copy_from_slice(b"ping");
+            let sum4 = checksum(&echo4[20..], 0);
+            echo4[22..24].copy_from_slice(&sum4.to_be_bytes());
+            host_io.send(&echo4).await.unwrap();
+            let mut reply4 = vec![0u8; 128];
+            let n4 = host_io.recv(&mut reply4).await.unwrap();
+            reply4.truncate(n4);
+            assert_eq!(&reply4[12..16], &[1, 1, 1, 1]);
+            assert_eq!(&reply4[16..20], &[198, 18, 0, 2]);
+            assert_eq!(reply4[20], 0);
+            assert_eq!(&reply4[28..], b"ping");
+
+            // 2. IPv6 ICMPv6 Echo Request -> native Echo Reply
+            let src6: std::net::Ipv6Addr = "fdfe:dcba:9876::2".parse().unwrap();
+            let dst6: std::net::Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
+            let mut echo6 = vec![0u8; 52];
+            write_ipv6_header(&mut echo6[..40], src6.octets(), dst6.octets(), 58, 12);
+            echo6[40] = 128;
+            echo6[44..48].copy_from_slice(&[0xaa, 0xbb, 0x00, 0x02]);
+            echo6[48..52].copy_from_slice(b"v6ok");
+            let pseudo6 = partial_sum(&src6.octets()) + partial_sum(&dst6.octets()) + 12u32 + 58u32;
+            let sum6 = checksum(&echo6[40..], pseudo6);
+            echo6[42..44].copy_from_slice(&sum6.to_be_bytes());
+            host_io.send(&echo6).await.unwrap();
+            let mut reply6 = vec![0u8; 128];
+            let n6 = host_io.recv(&mut reply6).await.unwrap();
+            reply6.truncate(n6);
+            assert_eq!(&reply6[8..24], &dst6.octets());
+            assert_eq!(&reply6[24..40], &src6.octets());
+            assert_eq!(reply6[40], 129);
+            assert_eq!(&reply6[48..], b"v6ok");
+
+            // 3. Native TCP loopback flow
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = listener.local_addr().unwrap();
+            let oracle = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 7];
+                stream.read_exact(&mut buf).await.unwrap();
+                stream.write_all(&buf).await.unwrap();
+            });
+            let got = client(host_io, target, b"no-smol".to_vec(), true).await;
+            assert_eq!(got, b"no-smol");
+            oracle.await.unwrap();
+
+            assert!(
+                !core.tun_smoltcp_initialized.load(Ordering::Relaxed),
+                "smoltcp must remain uninitialized in pure mixed mode"
+            );
+            assert!(
+                core.tun_native_tcp_accepted.load(Ordering::Relaxed) >= 1,
+                "native TCP should have handled the connection"
+            );
+            running.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
 }
