@@ -169,9 +169,13 @@ fn server_hello(bytes: &[u8]) -> Option<bool> {
     Some(version == Some(true) && (0x1301..=0x1304).contains(&suite))
 }
 
+const VISION_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 pub struct VisionStream<S> {
     inner: ResponseStream<RecordStream<S>>,
     id: [u8; 16],
+    initial_header: Vec<u8>,
+    header_timer: Option<Pin<Box<tokio::time::Sleep>>>,
     read_header: Vec<u8>,
     read_first: bool,
     content: usize,
@@ -188,16 +192,31 @@ pub struct VisionStream<S> {
 }
 impl<S: AsyncRead + AsyncWrite + Unpin> VisionStream<S> {
     pub fn new(inner: RecordStream<S>, id: uuid::Uuid) -> io::Result<Self> {
+        Self::new_with_header(inner, id, Vec::new())
+    }
+
+    pub fn new_with_header(
+        inner: RecordStream<S>,
+        id: uuid::Uuid,
+        initial_header: Vec<u8>,
+    ) -> io::Result<Self> {
         if !inner.tls13() {
             return Err(io::Error::other("Vision requires outer TLS 1.3"));
         }
-        Ok(Self::framed(inner, id))
+        Ok(Self::framed_with_header(inner, id, initial_header))
     }
 
+    #[cfg(feature = "fuzzing")]
     fn framed(inner: RecordStream<S>, id: uuid::Uuid) -> Self {
+        Self::framed_with_header(inner, id, Vec::new())
+    }
+
+    fn framed_with_header(inner: RecordStream<S>, id: uuid::Uuid, initial_header: Vec<u8>) -> Self {
         Self {
             inner: ResponseStream::new(inner),
             id: *id.as_bytes(),
+            initial_header,
+            header_timer: None,
             read_header: vec![],
             read_first: true,
             content: 0,
@@ -214,6 +233,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionStream<S> {
                 ..Default::default()
             },
             failed: false,
+        }
+    }
+
+    fn take_initial_header_into_pending(&mut self) {
+        if !self.initial_header.is_empty() {
+            self.header_timer = None;
+            self.pending.extend_from_slice(&self.initial_header);
+            self.initial_header = Vec::new();
+        }
+    }
+
+    fn compute_padding(&self, content_len: usize) -> usize {
+        let max_padding = (8192usize - 21).saturating_sub(content_len);
+        if content_len < 900 && self.sniff.tls {
+            (900 - content_len + rand::thread_rng().gen_range(0..500)).min(max_padding)
+        } else {
+            rand::thread_rng().gen_range(0..256).min(max_padding)
+        }
+    }
+
+    fn queue_empty_header_frame(&mut self, command: u8) {
+        self.take_initial_header_into_pending();
+        let padding = rand::thread_rng()
+            .gen_range(900usize..1400usize)
+            .min(8192 - 21);
+        if self.write_first {
+            self.pending.extend_from_slice(&self.id);
+            self.write_first = false;
+        }
+        self.pending.push(command);
+        self.pending.extend_from_slice(&0u16.to_be_bytes());
+        self.pending
+            .extend_from_slice(&(padding as u16).to_be_bytes());
+        self.pending.resize(self.pending.len() + padding, 0);
+        if command != 0 {
+            self.write_plain = true;
+            self.sniff.release();
         }
     }
     fn flush_frame(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -285,6 +341,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionStream<S> {
         }
         if this.failed {
             return Poll::Ready(Err(io::Error::other("invalid Vision stream")));
+        }
+        if !this.initial_header.is_empty() {
+            let timer = this
+                .header_timer
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(VISION_HEADER_TIMEOUT)));
+            if std::future::Future::poll(timer.as_mut(), cx).is_ready() {
+                this.header_timer = None;
+                this.queue_empty_header_frame(0);
+            }
         }
         // Writes accepted into our bounded frame buffer must not wait for a
         // second application write before reaching the peer.
@@ -423,13 +488,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         } else {
             0
         };
-        let padding = if bytes.len() >= 900 {
-            0
-        } else if this.sniff.tls {
-            900 - bytes.len() + rand::thread_rng().gen_range(0..500)
-        } else {
-            rand::thread_rng().gen_range(0..256)
-        };
+        let padding = this.compute_padding(bytes.len());
+        this.take_initial_header_into_pending();
         if this.write_first {
             this.pending.extend_from_slice(&this.id);
             this.write_first = false;
@@ -449,10 +509,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         Poll::Ready(Ok(bytes.len()))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().flush_frame(cx)
+        let this = self.get_mut();
+        if !this.initial_header.is_empty() {
+            this.queue_empty_header_frame(0);
+        }
+        this.flush_frame(cx)
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if !this.initial_header.is_empty() {
+            this.queue_empty_header_frame(1);
+        }
         ready!(this.flush_frame(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
@@ -628,5 +695,84 @@ mod tests {
         assert_eq!(&out, b"hiraw");
         assert!(client.read_plain);
         assert_eq!(client.read_header.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn vision_coalesces_vless_header_with_first_padded_write() {
+        let (client_socket, mut server_socket) = tokio::io::duplex(256 * 1024);
+        let id = uuid::Uuid::from_u128(0x112233445566778899aabbccddeeff00);
+        let header = vec![0xaa, 0xbb, 0xcc, 0xdd];
+        let mut client = VisionStream::new_with_header(
+            crate::record::RecordStream::test_tls13_plain(client_socket),
+            id,
+            header.clone(),
+        )
+        .unwrap();
+
+        client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        client.flush().await.unwrap();
+
+        // A single read on the server receives both the VLESS header and the first padded Vision frame.
+        let mut buf = vec![0u8; 4096];
+        let n = server_socket.read(&mut buf).await.unwrap();
+        assert!(n > header.len() + 21 + 16);
+        assert_eq!(&buf[..4], &header);
+        assert_eq!(&buf[4..20], id.as_bytes());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vision_flushes_vless_header_with_empty_padding_after_timeout_for_server_first() {
+        let (client_socket, mut server_socket) = tokio::io::duplex(256 * 1024);
+        let id = uuid::Uuid::from_u128(0x112233445566778899aabbccddeeff01);
+        let header = vec![0x11, 0x22, 0x33, 0x44];
+        let mut client = VisionStream::new_with_header(
+            crate::record::RecordStream::test_tls13_plain(client_socket),
+            id,
+            header.clone(),
+        )
+        .unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let n = server_socket.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..4], &header);
+            assert_eq!(&buf[4..20], id.as_bytes());
+            assert_eq!(buf[20], 0); // command Continue
+            assert_eq!(u16::from_be_bytes([buf[21], buf[22]]), 0); // empty content
+            let padding = u16::from_be_bytes([buf[23], buf[24]]) as usize;
+            assert!((900..1400).contains(&padding));
+            assert_eq!(n, 4 + 21 + padding);
+            let mut reply = vec![0u8, 0];
+            reply.extend_from_slice(id.as_bytes());
+            reply.extend_from_slice(&frame(false, 1, b"Hi", 0));
+            server_socket.write_all(&reply).await.unwrap();
+        });
+
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"Hi");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vision_adds_short_random_padding_for_payloads_at_or_above_900_bytes() {
+        let (client_socket, _server_socket) = tokio::io::duplex(256 * 1024);
+        let stream = VisionStream::new(
+            crate::record::RecordStream::test_tls13_plain(client_socket),
+            uuid::Uuid::nil(),
+        )
+        .unwrap();
+        let mut any_nonzero = false;
+        for _ in 0..32 {
+            let pad = stream.compute_padding(1024);
+            assert!(pad < 256);
+            if pad > 0 {
+                any_nonzero = true;
+            }
+        }
+        assert!(
+            any_nonzero,
+            "expected short random padding for >= 900B writes"
+        );
     }
 }

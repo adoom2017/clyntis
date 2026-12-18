@@ -25,6 +25,22 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     )
     .await
 }
+fn is_vision_flow(flow: &str) -> bool {
+    matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443")
+}
+
+fn wire_flow(flow: &str) -> &str {
+    if flow == "xtls-rprx-vision-udp443" {
+        "xtls-rprx-vision"
+    } else {
+        flow
+    }
+}
+
+fn is_tcp_network(network: &str) -> bool {
+    matches!(network, "tcp" | "raw")
+}
+
 pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: S,
     proxy: &clyntis_config::Proxy,
@@ -39,7 +55,7 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
         "expected VLESS proxy"
     );
     ensure!(
-        proxy.flow.is_empty() || proxy.flow == "xtls-rprx-vision",
+        proxy.flow.is_empty() || is_vision_flow(&proxy.flow),
         "unsupported VLESS flow"
     );
     ensure!(
@@ -47,7 +63,7 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
         "Vision UDP requires XUDP command 3"
     );
     let id = proxy.uuid.context("VLESS uuid missing")?;
-    let header = request(id, target, command, &proxy.flow)?;
+    let header = request(id, target, command, wire_flow(&proxy.flow))?;
     let socket: BoxStream = Box::new(socket);
     let secure = proxy.tls || proxy.reality_opts.is_some();
     let name = proxy
@@ -82,18 +98,18 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
         skip_cert_verify = proxy.skip_cert_verify,
         "connecting VLESS transport"
     );
-    if proxy.flow == "xtls-rprx-vision" {
+    if is_vision_flow(&proxy.flow) {
         ensure!(
-            proxy.network == "tcp" && secure,
+            is_tcp_network(&proxy.network) && secure,
             "Vision requires TCP with TLS 1.3"
         );
-        let mut stream = crate::tls::SecureConnector::new(clock)
+        let stream = crate::tls::SecureConnector::new(clock)
             .connect_xtls(socket, &tls)
             .await?;
         ensure!(stream.tls13(), "Vision requires outer TLS 1.3");
-        stream.write_all(&header).await?;
-        stream.flush().await?;
-        return Ok(Box::new(crate::vision::VisionStream::new(stream, id)?));
+        return Ok(Box::new(crate::vision::VisionStream::new_with_header(
+            stream, id, header,
+        )?));
     }
     let connector = crate::tls::SecureConnector::new(clock);
     if proxy.network == "grpc" {
@@ -135,7 +151,7 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     let authority = Target::new(&proxy.server, proxy.port)?.to_string();
     let mut consumed = 0;
     match proxy.network.as_str() {
-        "tcp" => {}
+        "tcp" | "raw" => {}
         "ws" => {
             let connected =
                 crate::websocket::connect(stream, &authority, &proxy.ws_opts, &header).await?;

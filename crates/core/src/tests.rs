@@ -978,6 +978,30 @@ async fn proxy_status_reports_details_and_the_last_probe() {
     assert!(status["checked"].as_u64().is_some());
 }
 
+#[tokio::test]
+async fn xtls_vision_rejects_udp443_unless_udp443_flow_is_configured() {
+    let config = clyntis_config::Config::parse(
+        b"proxies:\n  - {name: v1, type: vless, server: 127.0.0.1, port: 9, uuid: 11111111-1111-4111-8111-111111111111, tls: true, flow: xtls-rprx-vision}\n  - {name: v2, type: vless, server: 127.0.0.1, port: 9, uuid: 11111111-1111-4111-8111-111111111111, tls: true, flow: xtls-rprx-vision-udp443}\nrules: ['MATCH,v1']\n",
+    )
+    .unwrap();
+    let core = Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+    let err = core
+        .datagram_inner(&Target::new("1.1.1.1", 443).unwrap(), "v1", None)
+        .await
+        .err()
+        .expect("xtls-rprx-vision must reject UDP/443")
+        .to_string();
+    assert!(err.contains("UDP/443"), "{err}");
+
+    let err_udp443 = core
+        .datagram_inner(&Target::new("1.1.1.1", 443).unwrap(), "v2", None)
+        .await
+        .err()
+        .expect("port 9 refuses connection")
+        .to_string();
+    assert!(!err_udp443.contains("UDP/443"), "{err_udp443}");
+}
+
 #[test]
 fn url_test_switches_when_the_current_member_fails() {
     let round = |direct: Option<u64>, tailscale: Option<u64>| {

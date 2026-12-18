@@ -258,6 +258,18 @@ fn parse_vless_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping, No
     map.insert(Value::from("uuid"), Value::from(uri.userinfo.clone()));
     map.insert(Value::from("udp"), Value::from(true));
 
+    if let Some(enc) = uri
+        .query
+        .get("encryption")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        ensure!(
+            enc.eq_ignore_ascii_case("none"),
+            "unsupported VLESS encryption: {enc}"
+        );
+    }
+
     let security = uri
         .query
         .get("security")
@@ -282,6 +294,24 @@ fn parse_vless_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping, No
             .filter(|s| !s.is_empty())
         {
             reality.insert(Value::from("short-id"), Value::from(sid));
+        }
+        if let Some(spx) = uri
+            .query
+            .get("spx")
+            .or_else(|| uri.query.get("spiderx"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            reality.insert(Value::from("spider-x"), Value::from(spx));
+        }
+        if let Some(pqv) = uri
+            .query
+            .get("pqv")
+            .or_else(|| uri.query.get("mldsa65verify"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            reality.insert(Value::from("mldsa65-verify"), Value::from(pqv));
         }
         map.insert(Value::from("reality-opts"), Value::Mapping(reality));
     } else if security == "tls" {
@@ -326,23 +356,27 @@ fn parse_vless_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping, No
         }
     }
 
-    let net = uri
+    let net = match uri
         .query
         .get("type")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "tcp".into());
+        .as_deref()
+    {
+        None | Some("tcp") | Some("raw") => "tcp".to_owned(),
+        Some(other) => other.to_owned(),
+    };
     ensure!(
         matches!(net.as_str(), "tcp" | "ws" | "grpc"),
         "unsupported VLESS transport {net}"
     );
     map.insert(Value::from("network"), Value::from(net.clone()));
 
-    if let Some(flow) = uri.query.get("flow").map(|s| s.trim()) {
-        let normalized = flow.strip_suffix("-udp443").unwrap_or(flow);
-        if normalized == "xtls-rprx-vision" && net == "tcp" {
-            map.insert(Value::from("flow"), Value::from("xtls-rprx-vision"));
-        }
+    if let Some(flow) = uri.query.get("flow").map(|s| s.trim())
+        && matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443")
+        && net == "tcp"
+    {
+        map.insert(Value::from("flow"), Value::from(flow));
     }
 
     if net == "ws" {
@@ -672,10 +706,9 @@ fn proxy_to_uri(proxy: &Proxy) -> Result<Option<String>> {
     match proxy.kind {
         ProxyKind::Vless => {
             let uuid = proxy.uuid.context("VLESS node missing uuid")?;
-            let network = if proxy.network.is_empty() {
-                "tcp"
-            } else {
-                proxy.network.as_str()
+            let network = match proxy.network.as_str() {
+                "" | "raw" => "tcp",
+                other => other,
             };
             let mut query = vec![
                 "encryption=none".to_owned(),
@@ -689,6 +722,12 @@ fn proxy_to_uri(proxy: &Proxy) -> Result<Option<String>> {
                 query.push(format!("pbk={}", percent_encode(&reality.public_key)));
                 if !reality.short_id.is_empty() {
                     query.push(format!("sid={}", percent_encode(&reality.short_id)));
+                }
+                if let Some(spx) = reality.spider_x.as_deref().filter(|s| !s.is_empty()) {
+                    query.push(format!("spx={}", percent_encode(spx)));
+                }
+                if let Some(pqv) = reality.mldsa65_verify.as_deref().filter(|s| !s.is_empty()) {
+                    query.push(format!("pqv={}", percent_encode(pqv)));
                 }
             } else if proxy.tls {
                 query.push("security=tls".to_owned());
@@ -1400,5 +1439,32 @@ mod tests {
 
         // Removing the last remaining node is refused.
         assert!(update_nodes(&cleaned, &["Proxy (2)".into()], None).is_err());
+    }
+
+    #[test]
+    fn parses_raw_udp443_spx_pqv_and_rejects_vless_encryption() {
+        let pqv = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([5u8; 1952]);
+        let pbk_padded = base64::engine::general_purpose::STANDARD.encode([3u8; 32]);
+        let link = format!(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?encryption=none&flow=xtls-rprx-vision-udp443&security=reality&sni=www.apple.com&fp=chrome&pbk={pbk_padded}&sid=a1b2&spx=%2Flogin&pqv={pqv}&type=raw#RawNode"
+        );
+        let res = import_links(&link, AutoRouting::Whitelist).unwrap();
+        assert!(res.skipped.is_empty(), "{:?}", res.skipped);
+        let cfg = Config::parse(res.yaml.as_bytes()).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.network, "tcp");
+        assert_eq!(p.flow, "xtls-rprx-vision-udp443");
+        let r = p.reality_opts.as_ref().unwrap();
+        assert_eq!(r.spider_x.as_deref(), Some("/login"));
+        assert_eq!(r.mldsa65_verify.as_deref(), Some(pqv.as_str()));
+
+        let exported = export_links(&res.yaml, None).unwrap();
+        assert!(exported.text.contains("flow=xtls-rprx-vision-udp443"));
+        assert!(exported.text.contains("spx=%2Flogin"));
+        assert!(exported.text.contains(&format!("pqv={pqv}")));
+
+        let encrypted_link = "vless://11111111-1111-4111-8111-111111111111@example.com:443?encryption=mlkem768x25519plus.native.0rtt&security=none&type=raw#Enc";
+        let err = import_links(encrypted_link, AutoRouting::Whitelist).unwrap_err();
+        assert!(err.to_string().contains("unsupported VLESS encryption"));
     }
 }

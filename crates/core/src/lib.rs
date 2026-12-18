@@ -2188,9 +2188,17 @@ impl Core {
         ensure!(proxy.udp, "UDP disabled");
         match proxy.kind {
             ProxyKind::Vless => {
+                if proxy.flow == "xtls-rprx-vision" && target.port == 443 {
+                    bail!(
+                        "XTLS Vision rejects UDP/443 traffic (use xtls-rprx-vision-udp443 to allow)"
+                    );
+                }
                 let xudp = proxy.xudp
                     || proxy.packet_encoding.as_deref() == Some("xudp")
-                    || proxy.flow == "xtls-rprx-vision";
+                    || matches!(
+                        proxy.flow.as_str(),
+                        "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
+                    );
                 if xudp {
                     let multiplexer = {
                         let mut pool = self.xudp_pool.lock().await;

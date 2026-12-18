@@ -332,18 +332,51 @@ pub enum ProxyKind {
     Trojan,
     Tailscale,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Decodes a Base64 key used in REALITY (`public-key`, `mldsa65-verify`),
+/// accepting URL-safe or standard Base64, with or without `=` padding.
+pub fn decode_reality_base64(raw: &str) -> Result<Vec<u8>> {
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+    };
+    let s = raw.trim();
+    URL_SAFE_NO_PAD
+        .decode(s)
+        .or_else(|_| URL_SAFE.decode(s))
+        .or_else(|_| STANDARD_NO_PAD.decode(s))
+        .or_else(|_| STANDARD.decode(s))
+        .context("invalid base64 encoding")
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Reality {
+    #[serde(alias = "publicKey")]
     pub public_key: String,
     /// Optional, as in mihomo; empty means an all-zero short ID.
-    #[serde(default)]
+    #[serde(default, alias = "shortId")]
     pub short_id: String,
     /// mihomo's switch for the X25519MLKEM768 key share. Absent keeps the
     /// browser profile's shares (the patched BoringSSL reuses the X25519 secret
     /// so old and new servers authenticate); `false` removes the hybrid share.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support_x25519mlkem768: Option<bool>,
+    /// Xray-core v25.7+ ML-DSA-65 post-quantum server certificate verification key (1952 bytes, base64).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "mldsa65Verify",
+        alias = "pqv"
+    )]
+    pub mldsa65_verify: Option<String>,
+    /// Initial path for Xray-core's HTTP/2 decoy spider fallback when a non-REALITY cert is returned.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "spiderX",
+        alias = "spx"
+    )]
+    pub spider_x: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -604,8 +637,9 @@ impl Config {
                 p.name
             );
             ensure!(
-                p.kind != ProxyKind::Vless || ["tcp", "ws", "grpc"].contains(&p.network.as_str()),
-                "proxy {}: VLESS network must be tcp, ws, or grpc",
+                p.kind != ProxyKind::Vless
+                    || ["tcp", "raw", "ws", "grpc"].contains(&p.network.as_str()),
+                "proxy {}: VLESS network must be tcp, raw, ws, or grpc",
                 p.name
             );
             match p.kind {
@@ -635,13 +669,17 @@ impl Config {
                     );
                     ensure!(p.uuid.is_some(), "proxy {}: uuid required", p.name);
                     ensure!(
-                        p.flow.is_empty() || p.flow == "xtls-rprx-vision",
+                        p.flow.is_empty()
+                            || matches!(
+                                p.flow.as_str(),
+                                "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
+                            ),
                         "unsupported flow for {}",
                         p.name
                     );
                     ensure!(
-                        p.flow.is_empty() || p.network == "tcp",
-                        "Vision only supports network tcp"
+                        p.flow.is_empty() || matches!(p.network.as_str(), "tcp" | "raw"),
+                        "Vision only supports network tcp or raw"
                     );
                     ensure!(
                         p.ws_opts.max_early_data <= 65535,
@@ -685,12 +723,9 @@ impl Config {
                         "Vision requires TLS 1.3"
                     );
                     if let Some(r) = &p.reality_opts {
-                        use base64::Engine;
                         ensure!(
-                            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                                .decode(&r.public_key)?
-                                .len()
-                                == 32,
+                            decode_reality_base64(&r.public_key)
+                                .is_ok_and(|bytes| bytes.len() == 32),
                             "reality public-key must be 32 bytes"
                         );
                         ensure!(
@@ -699,6 +734,23 @@ impl Config {
                                 && r.short_id.bytes().all(|b| b.is_ascii_hexdigit()),
                             "invalid reality short-id"
                         );
+                        if let Some(pqv) =
+                            r.mldsa65_verify.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            ensure!(
+                                decode_reality_base64(pqv).is_ok_and(|bytes| bytes.len() == 1952),
+                                "reality mldsa65-verify must be 1952 bytes"
+                            );
+                        }
+                        if let Some(spx) = r.spider_x.as_deref().filter(|s| !s.is_empty()) {
+                            ensure!(
+                                spx.starts_with('/')
+                                    && !spx
+                                        .bytes()
+                                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()),
+                                "invalid reality spider-x"
+                            );
+                        }
                     }
                     if let Some(enc) = &p.packet_encoding {
                         ensure!(
@@ -1331,5 +1383,27 @@ mod tailscale_tests {
             assert_eq!(parsed.tun.stack, stack);
         }
         assert!(Config::parse(b"tun: {enable: true, stack: unknown}\n").is_err());
+    }
+
+    #[test]
+    fn vless_reality_accepts_raw_udp443_tolerant_base64_mldsa65_and_spider_x() {
+        use base64::Engine;
+        let pqv = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 1952]);
+        let pbk_padded = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        let yaml = format!(
+            "proxies:\n  - name: r1\n    type: vless\n    server: 1.2.3.4\n    port: 443\n    uuid: 11111111-1111-4111-8111-111111111111\n    network: raw\n    tls: true\n    flow: xtls-rprx-vision-udp443\n    reality-opts:\n      public-key: '{pbk_padded}'\n      short-id: '0102'\n      mldsa65-verify: '{pqv}'\n      spider-x: /login\n"
+        );
+        let cfg = Config::parse(yaml.as_bytes()).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.network, "raw");
+        assert_eq!(p.flow, "xtls-rprx-vision-udp443");
+        let r = p.reality_opts.as_ref().unwrap();
+        assert_eq!(r.mldsa65_verify.as_deref(), Some(pqv.as_str()));
+        assert_eq!(r.spider_x.as_deref(), Some("/login"));
+
+        let bad_pqv = yaml.replace(&pqv, "AQID");
+        assert!(Config::parse(bad_pqv.as_bytes()).is_err());
+        let bad_spx = yaml.replace("/login", "login");
+        assert!(Config::parse(bad_spx.as_bytes()).is_err());
     }
 }

@@ -1321,10 +1321,57 @@ impl SecureConnector {
             .await
             .map_err(|error| anyhow::anyhow!("TLS handshake failed: {error}"))?;
         if let Some(guard) = &guard {
-            guard.verify_peer(tls.ssl())?;
+            match guard.verify_peer(tls.ssl())? {
+                crate::reality::RealityAuth::Verified => {}
+                crate::reality::RealityAuth::NotReality => {
+                    let server_name = normalize_server_name(&config.server_name);
+                    if verify_real_peer_chain(tls.ssl(), server_name, &self.clock) {
+                        tracing::warn!(
+                            server_name,
+                            "REALITY: received real certificate (potential MITM or redirection)"
+                        );
+                        let spider_x = guard.spider_x().to_owned();
+                        let host = server_name.to_owned();
+                        tokio::spawn(crate::reality::spider_fallback(tls, host, spider_x));
+                        let jitter_ms = rand::Rng::gen_range(&mut rand::thread_rng(), 50..=200);
+                        tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
+                        anyhow::bail!(
+                            "REALITY: received real certificate (potential MITM or redirection)"
+                        );
+                    }
+                    anyhow::bail!("REALITY server authentication rejected");
+                }
+            }
         }
         Ok(RecordStream::tls(tls, guard))
     }
+}
+
+fn verify_real_peer_chain(ssl: &boring::ssl::SslRef, server_name: &str, clock: &Clock) -> bool {
+    let Some(leaf) = ssl.peer_certificate() else {
+        return false;
+    };
+    let Some(chain) = ssl.peer_cert_chain() else {
+        return false;
+    };
+    let Ok(trust) = roots() else {
+        return false;
+    };
+    let Ok(mut ctx) = boring::x509::X509StoreContext::new() else {
+        return false;
+    };
+    ctx.init(trust, &leaf, chain, |store_ctx| {
+        if let Ok(ip) = server_name.parse::<std::net::IpAddr>() {
+            store_ctx.verify_param_mut().set_ip(ip)?;
+        } else {
+            store_ctx.verify_param_mut().set_host(server_name)?;
+        }
+        if let Some(now) = clock.unix_seconds() {
+            store_ctx.verify_param_mut().set_time(now as _);
+        }
+        store_ctx.verify_cert()
+    })
+    .unwrap_or(false)
 }
 
 /// The DNS names a certificate is for: its subject alternative names, else
@@ -1523,6 +1570,7 @@ mod tests {
                     public_key: "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM".into(),
                     short_id: String::new(),
                     support_x25519mlkem768: switch,
+                    ..Default::default()
                 }),
             )
             .await;
@@ -1543,6 +1591,7 @@ mod tests {
                 public_key: "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM".into(),
                 short_id: "01020304".into(),
                 support_x25519mlkem768: None,
+                ..Default::default()
             }),
         )
         .await;
@@ -2049,6 +2098,7 @@ mod tests {
             public_key: "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM".into(),
             short_id: "01020304".into(),
             support_x25519mlkem768: None,
+            ..Default::default()
         };
         let reality_config = TlsConnectConfig {
             server_name: "reality.test".into(),
