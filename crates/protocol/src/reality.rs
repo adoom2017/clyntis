@@ -396,7 +396,60 @@ pub(crate) fn install(
     Ok(RealityGuard { state })
 }
 
-const SPIDER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpiderProfileHeaders {
+    user_agent: &'static str,
+    accept: &'static str,
+    accept_language: &'static str,
+    sec_fetch_user: Option<&'static str>,
+}
+
+fn spider_headers(profile: crate::tls::TlsFingerprint) -> SpiderProfileHeaders {
+    use crate::tls::TlsFingerprint;
+    match profile {
+        TlsFingerprint::Firefox => SpiderProfileHeaders {
+            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0",
+            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            accept_language: "en-US,en;q=0.5",
+            sec_fetch_user: Some("?1"),
+        },
+        TlsFingerprint::Safari => SpiderProfileHeaders {
+            user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15",
+            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            accept_language: "en-US,en;q=0.9",
+            sec_fetch_user: None,
+        },
+        TlsFingerprint::Ios => SpiderProfileHeaders {
+            user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Mobile/15E148 Safari/604.1",
+            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            accept_language: "en-US,en;q=0.9",
+            sec_fetch_user: None,
+        },
+        TlsFingerprint::Android => SpiderProfileHeaders {
+            user_agent: "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36",
+            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+            accept_language: "en-US,en;q=0.9",
+            sec_fetch_user: Some("?1"),
+        },
+        TlsFingerprint::Edge => SpiderProfileHeaders {
+            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0",
+            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+            accept_language: "en-US,en;q=0.9",
+            sec_fetch_user: Some("?1"),
+        },
+        TlsFingerprint::Chrome
+        | TlsFingerprint::_360
+        | TlsFingerprint::Qq
+        | TlsFingerprint::Random
+        | TlsFingerprint::Randomized
+        | TlsFingerprint::Native => SpiderProfileHeaders {
+            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+            accept_language: "en-US,en;q=0.9",
+            sec_fetch_user: Some("?1"),
+        },
+    }
+}
 
 fn extract_spider_paths(body: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(body);
@@ -409,7 +462,11 @@ fn extract_spider_paths(body: &[u8]) -> Vec<String> {
         };
         let href = &rest[..end];
         rest = &rest[end + 1..];
-        if href.starts_with('/') && !href.starts_with("//") && !href.contains('.') {
+        if href.starts_with('/')
+            && !href.starts_with("//")
+            && !href.contains('.')
+            && !href.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
             let clean = href.to_owned();
             if !paths.contains(&clean) {
                 paths.push(clean);
@@ -427,13 +484,211 @@ fn spider_padding_cookie() -> String {
     format!("padding={}", "0".repeat(len))
 }
 
+fn build_h1_request(
+    path: &str,
+    server_name: &str,
+    headers: SpiderProfileHeaders,
+    referer: Option<&str>,
+    connection: &str,
+) -> String {
+    let cookie = spider_padding_cookie();
+    let sec_fetch_site = if referer.is_some() {
+        "same-origin"
+    } else {
+        "none"
+    };
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {server_name}\r\nUser-Agent: {}\r\nAccept: {}\r\nAccept-Language: {}\r\nSec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Site: {sec_fetch_site}\r\n",
+        headers.user_agent, headers.accept, headers.accept_language
+    );
+    if let Some(user) = headers.sec_fetch_user {
+        req.push_str(&format!("Sec-Fetch-User: {user}\r\n"));
+    }
+    if let Some(ref_url) = referer {
+        req.push_str(&format!("Referer: {ref_url}\r\n"));
+    }
+    req.push_str(&format!(
+        "Cookie: {cookie}\r\nConnection: {connection}\r\n\r\n"
+    ));
+    req
+}
+
+async fn read_http1_response<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    max_body: usize,
+) -> Result<(Vec<u8>, bool)> {
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    let mut raw = Vec::new();
+    let mut scratch = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if raw.len() >= MAX_HEADER_BYTES {
+            anyhow::bail!("HTTP/1.1 response headers exceed limit");
+        }
+        let n = stream.read(&mut scratch).await?;
+        if n == 0 {
+            return Ok((Vec::new(), false));
+        }
+        raw.extend_from_slice(&scratch[..n]);
+    };
+    let header_str = String::from_utf8_lossy(&raw[..header_end]);
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut server_close = false;
+    for line in header_str.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            if let Ok(len) = value.parse::<usize>() {
+                content_length = Some(len);
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if value.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        } else if name.eq_ignore_ascii_case("connection")
+            && value.to_ascii_lowercase().contains("close")
+        {
+            server_close = true;
+        }
+    }
+
+    let mut leftover = raw.split_off(header_end);
+    if chunked {
+        let mut body = Vec::new();
+        let mut consumed_cleanly = false;
+        loop {
+            let line_end = loop {
+                if let Some(pos) = leftover.windows(2).position(|w| w == b"\r\n") {
+                    break pos;
+                }
+                if leftover.len() > 1024 {
+                    return Ok((body, false));
+                }
+                let n = stream.read(&mut scratch).await?;
+                if n == 0 {
+                    return Ok((body, false));
+                }
+                leftover.extend_from_slice(&scratch[..n]);
+            };
+            let size_line = String::from_utf8_lossy(&leftover[..line_end]);
+            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            let Ok(chunk_size) = usize::from_str_radix(size_hex, 16) else {
+                return Ok((body, false));
+            };
+            leftover.drain(..line_end + 2);
+            if chunk_size == 0 {
+                // Consume terminating CRLF (and any optional trailers).
+                loop {
+                    if leftover.starts_with(b"\r\n")
+                        || leftover.windows(4).any(|w| w == b"\r\n\r\n")
+                    {
+                        consumed_cleanly = true;
+                        break;
+                    }
+                    if leftover.len() > 4096 {
+                        break;
+                    }
+                    let n = stream.read(&mut scratch).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    leftover.extend_from_slice(&scratch[..n]);
+                }
+                break;
+            }
+            if chunk_size > max_body {
+                return Ok((body, false));
+            }
+            while leftover.len() < chunk_size + 2 {
+                let n = stream.read(&mut scratch).await?;
+                if n == 0 {
+                    return Ok((body, false));
+                }
+                leftover.extend_from_slice(&scratch[..n]);
+            }
+            let take = chunk_size.min(max_body.saturating_sub(body.len()));
+            body.extend_from_slice(&leftover[..take]);
+            leftover.drain(..chunk_size + 2);
+            if body.len() >= max_body {
+                return Ok((body, false));
+            }
+        }
+        return Ok((body, consumed_cleanly && !server_close));
+    }
+
+    if let Some(len) = content_length {
+        if len > max_body {
+            let mut body = Vec::with_capacity(max_body);
+            let take = leftover.len().min(max_body);
+            body.extend_from_slice(&leftover[..take]);
+            while body.len() < max_body {
+                let want = (max_body - body.len()).min(scratch.len());
+                let n = stream.read(&mut scratch[..want]).await?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&scratch[..n]);
+            }
+            return Ok((body, false));
+        }
+        while leftover.len() < len {
+            let want = (len - leftover.len()).min(scratch.len());
+            let n = stream.read(&mut scratch[..want]).await?;
+            if n == 0 {
+                return Ok((leftover, false));
+            }
+            leftover.extend_from_slice(&scratch[..n]);
+        }
+        leftover.truncate(len);
+        return Ok((leftover, !server_close));
+    }
+
+    let mut body = Vec::new();
+    let take = leftover.len().min(max_body);
+    body.extend_from_slice(&leftover[..take]);
+    while body.len() < max_body {
+        let want = (max_body - body.len()).min(scratch.len());
+        match stream.read(&mut scratch[..want]).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&scratch[..n]),
+        }
+    }
+    Ok((body, false))
+}
+
 /// Mimics Xray-core's decoy browser fetch when a REALITY handshake receives a
 /// genuine TLS certificate from the target or a MITM, avoiding immediate
 /// connection teardown fingerprinting.
 pub(crate) async fn spider_fallback<S>(
+    tls: tokio_boring::SslStream<S>,
+    server_name: String,
+    spider_x: String,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    spider_fallback_with_profile(
+        tls,
+        server_name,
+        spider_x,
+        crate::tls::TlsFingerprint::Chrome,
+    )
+    .await;
+}
+
+/// Profile-aware REALITY decoy browser crawl matching `User-Agent`, `Accept`,
+/// and `Sec-Fetch-*` headers to the active TLS fingerprint across both HTTP/2
+/// and HTTP/1.1.
+pub async fn spider_fallback_with_profile<S>(
     mut tls: tokio_boring::SslStream<S>,
     server_name: String,
     spider_x: String,
+    profile: crate::tls::TlsFingerprint,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -442,6 +697,8 @@ pub(crate) async fn spider_fallback<S>(
     } else {
         "/".to_owned()
     };
+    let headers = spider_headers(profile);
+    let first_uri = format!("https://{server_name}{initial_path}");
     let is_h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
     let _ = tokio::time::timeout(Duration::from_secs(10), async move {
         if is_h2 {
@@ -449,14 +706,20 @@ pub(crate) async fn spider_fallback<S>(
             let conn_task = tokio::spawn(async move {
                 let _ = conn.await;
             });
-            let first_uri = format!("https://{server_name}{initial_path}");
-            let req = http::Request::builder()
+            let mut builder = http::Request::builder()
                 .method("GET")
                 .uri(&first_uri)
-                .header("user-agent", SPIDER_UA)
-                .header("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                .header("cookie", spider_padding_cookie())
-                .body(())?;
+                .header("user-agent", headers.user_agent)
+                .header("accept", headers.accept)
+                .header("accept-language", headers.accept_language)
+                .header("sec-fetch-dest", "document")
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-site", "none")
+                .header("cookie", spider_padding_cookie());
+            if let Some(user) = headers.sec_fetch_user {
+                builder = builder.header("sec-fetch-user", user);
+            }
+            let req = builder.body(())?;
             let (resp_fut, _) = send_req.send_request(req, true)?;
             let mut body_bytes = Vec::new();
             if let Ok(resp) = resp_fut.await {
@@ -474,13 +737,21 @@ pub(crate) async fn spider_fallback<S>(
                 let delay_ms = rand::thread_rng().gen_range(50..=150);
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 let uri = format!("https://{server_name}{follow}");
-                if let Ok(req) = http::Request::builder()
+                let mut follow_builder = http::Request::builder()
                     .method("GET")
                     .uri(&uri)
-                    .header("user-agent", SPIDER_UA)
+                    .header("user-agent", headers.user_agent)
+                    .header("accept", headers.accept)
+                    .header("accept-language", headers.accept_language)
                     .header("referer", &first_uri)
-                    .header("cookie", spider_padding_cookie())
-                    .body(())
+                    .header("sec-fetch-dest", "document")
+                    .header("sec-fetch-mode", "navigate")
+                    .header("sec-fetch-site", "same-origin")
+                    .header("cookie", spider_padding_cookie());
+                if let Some(user) = headers.sec_fetch_user {
+                    follow_builder = follow_builder.header("sec-fetch-user", user);
+                }
+                if let Ok(req) = follow_builder.body(())
                     && let Ok((resp_fut, _)) = send_req.send_request(req, true)
                     && let Ok(resp) = resp_fut.await
                 {
@@ -497,18 +768,31 @@ pub(crate) async fn spider_fallback<S>(
             }
             conn_task.abort();
         } else {
-            let cookie = spider_padding_cookie();
-            let req = format!(
-                "GET {initial_path} HTTP/1.1\r\nHost: {server_name}\r\nUser-Agent: {SPIDER_UA}\r\nAccept: */*\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
-            );
+            let req = build_h1_request(&initial_path, &server_name, headers, None, "keep-alive");
             tls.write_all(req.as_bytes()).await?;
             tls.flush().await?;
-            let mut buf = [0u8; 4096];
-            let mut drained = 0usize;
-            while drained < 64 * 1024 {
-                match tls.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => drained += n,
+            let (body_bytes, can_keep_alive) = read_http1_response(&mut tls, 256 * 1024).await?;
+            if can_keep_alive {
+                let paths = extract_spider_paths(&body_bytes);
+                for (idx, follow) in paths.iter().enumerate() {
+                    let delay_ms = rand::thread_rng().gen_range(50..=150);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let conn_hdr = if idx + 1 == paths.len() {
+                        "close"
+                    } else {
+                        "keep-alive"
+                    };
+                    let follow_req =
+                        build_h1_request(follow, &server_name, headers, Some(&first_uri), conn_hdr);
+                    if tls.write_all(follow_req.as_bytes()).await.is_err()
+                        || tls.flush().await.is_err()
+                    {
+                        break;
+                    }
+                    match read_http1_response(&mut tls, 64 * 1024).await {
+                        Ok((_, true)) => {}
+                        _ => break,
+                    }
                 }
             }
         }
@@ -694,5 +978,132 @@ mod tests {
         let received = server_task.await.unwrap();
         assert!(received.starts_with("GET /custom-spider HTTP/1.1\r\n"));
         assert!(received.contains("Cookie: padding="));
+    }
+
+    #[test]
+    fn spider_headers_match_browser_profiles() {
+        use crate::tls::TlsFingerprint;
+        assert!(
+            spider_headers(TlsFingerprint::Chrome)
+                .user_agent
+                .contains("Chrome/149")
+        );
+        assert!(
+            spider_headers(TlsFingerprint::Firefox)
+                .user_agent
+                .contains("Firefox/151")
+        );
+        assert!(
+            spider_headers(TlsFingerprint::Safari)
+                .user_agent
+                .contains("Version/26.4 Safari")
+        );
+        assert!(
+            spider_headers(TlsFingerprint::Ios)
+                .user_agent
+                .contains("iPhone")
+        );
+        assert!(
+            spider_headers(TlsFingerprint::Edge)
+                .user_agent
+                .contains("Edg/148")
+        );
+        assert!(
+            spider_headers(TlsFingerprint::Android)
+                .user_agent
+                .contains("Android")
+        );
+    }
+
+    #[tokio::test]
+    async fn spider_fallback_with_profile_crawls_http1_links_with_profile_ua() {
+        use boring::{
+            pkey::PKey,
+            ssl::{SslAcceptor, SslMethod, SslVerifyMode, SslVersion},
+            x509::X509,
+        };
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let x509 = X509::from_der(cert.cert.der().as_ref()).unwrap();
+        let pkey = PKey::private_key_from_pkcs8(&cert.signing_key.serialize_der()).unwrap();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor.set_certificate(&x509).unwrap();
+        acceptor.set_private_key(&pkey).unwrap();
+        acceptor
+            .set_min_proto_version(Some(SslVersion::TLS1_3))
+            .unwrap();
+        let acceptor = acceptor.build();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut srv = tokio_boring::accept(&acceptor, server_io).await.unwrap();
+            let mut requests = Vec::new();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            for idx in 0..3 {
+                let end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    let n = srv.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "unexpected EOF before request {idx}");
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let req = String::from_utf8_lossy(&buf[..end]).into_owned();
+                buf.drain(..end);
+                requests.push(req);
+                if idx == 0 {
+                    // Use chunked encoding on the first response with 3 same-origin links
+                    // (crawler must follow at most 2).
+                    let html =
+                        "<a href=\"/about\">a</a><a href=\"/docs\">d</a><a href=\"/extra\">e</a>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{:x}\r\n{html}\r\n0\r\n\r\n",
+                        html.len()
+                    );
+                    srv.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let conn = if idx == 2 { "close" } else { "keep-alive" };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: {conn}\r\n\r\nok"
+                    );
+                    srv.write_all(resp.as_bytes()).await.unwrap();
+                }
+                srv.flush().await.unwrap();
+            }
+            requests
+        });
+
+        let mut connector = boring::ssl::SslConnector::builder(SslMethod::tls()).unwrap();
+        connector.set_verify(SslVerifyMode::NONE);
+        let mut cfg = connector.build().configure().unwrap();
+        cfg.set_verify_hostname(false);
+        let ssl = cfg.into_ssl("localhost").unwrap();
+        let tls = tokio_boring::SslStreamBuilder::new(ssl, client_io)
+            .connect()
+            .await
+            .unwrap();
+
+        spider_fallback_with_profile(
+            tls,
+            "localhost".into(),
+            "/start".into(),
+            crate::tls::TlsFingerprint::Firefox,
+        )
+        .await;
+
+        let requests = server_task.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with("GET /start HTTP/1.1\r\n"));
+        assert!(requests[0].contains("Firefox/151.0"));
+        assert!(requests[0].contains("Sec-Fetch-Site: none\r\n"));
+
+        assert!(requests[1].starts_with("GET /about HTTP/1.1\r\n"));
+        assert!(requests[1].contains("Firefox/151.0"));
+        assert!(requests[1].contains("Referer: https://localhost/start\r\n"));
+        assert!(requests[1].contains("Sec-Fetch-Site: same-origin\r\n"));
+
+        assert!(requests[2].starts_with("GET /docs HTTP/1.1\r\n"));
+        assert!(requests[2].contains("Referer: https://localhost/start\r\n"));
+        assert!(requests[2].contains("Connection: close\r\n"));
     }
 }

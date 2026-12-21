@@ -34,6 +34,11 @@ const END_DEADLINE: Duration = Duration::from_secs(10);
 /// END frames waiting or being written at once. Closes beyond it skip the
 /// frame rather than queue without bound behind a stalled writer.
 const MAX_PENDING_ENDS: usize = 32;
+/// Maximum concurrent UDP sessions multiplexed on one physical XUDP stream.
+pub const MAX_SESSIONS_PER_MUX: usize = 128;
+/// Idle write interval after which an active multiplexer emits a `KEEPALIVE`
+/// frame (`status = 0x04`) so NATs and server `connIdle` timers do not drop it.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 struct Writer {
     stream: WriteHalf<BoxStream>,
@@ -96,6 +101,7 @@ struct Shared {
     writer: Mutex<MuxWriter>,
     routes: StdMutex<Routes>,
     next_id: AtomicU16,
+    max_sessions: usize,
     alive: AtomicBool,
     /// Cancelled when the stream fails or the last owner leaves: pending END
     /// frames stop and release the stream.
@@ -103,16 +109,22 @@ struct Shared {
     pending_ends: AtomicUsize,
     pending_writes: AtomicUsize,
     needs_flush: AtomicBool,
+    last_activity: StdMutex<tokio::time::Instant>,
 }
 
 /// One physical VLESS command-3 stream shared by independent UDP flows.
 pub struct Multiplexer {
     shared: Arc<Shared>,
     reader: tokio::task::AbortHandle,
+    keepalive: tokio::task::AbortHandle,
 }
 
 impl Multiplexer {
     pub fn new(stream: BoxStream) -> Arc<Self> {
+        Self::with_max_sessions(stream, MAX_SESSIONS_PER_MUX)
+    }
+
+    pub fn with_max_sessions(stream: BoxStream, max_sessions: usize) -> Arc<Self> {
         let (reader, writer) = tokio::io::split(stream);
         let shared = Arc::new(Shared {
             writer: Mutex::new(MuxWriter {
@@ -120,23 +132,44 @@ impl Multiplexer {
                 buf: Vec::new(),
             }),
             routes: StdMutex::new(Routes::default()),
-            next_id: AtomicU16::new(0),
+            next_id: AtomicU16::new(1),
+            max_sessions: max_sessions.max(1),
             alive: AtomicBool::new(true),
             closed: CancellationToken::new(),
             pending_ends: AtomicUsize::new(0),
             pending_writes: AtomicUsize::new(0),
             needs_flush: AtomicBool::new(false),
+            last_activity: StdMutex::new(tokio::time::Instant::now()),
         });
         let reader = tokio::spawn(read_multiplexed(reader, Arc::downgrade(&shared))).abort_handle();
-        Arc::new(Self { shared, reader })
+        let keepalive = tokio::spawn(keepalive_loop(Arc::downgrade(&shared))).abort_handle();
+        Arc::new(Self {
+            shared,
+            reader,
+            keepalive,
+        })
     }
 
     pub fn is_alive(&self) -> bool {
         self.shared.alive.load(Ordering::Acquire)
     }
 
+    pub fn active_sessions(&self) -> usize {
+        self.shared
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .len()
+    }
+
+    pub fn is_at_capacity(&self) -> bool {
+        self.active_sessions() >= self.shared.max_sessions
+    }
+
     pub fn close(&self) {
         self.reader.abort();
+        self.keepalive.abort();
         fail_multiplexer(&self.shared, "XUDP multiplexer closed");
     }
 
@@ -149,10 +182,16 @@ impl Multiplexer {
         let (sender, receiver) = mpsc::channel(64);
         let mut routes = self.shared.routes.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(self.is_alive(), "XUDP multiplexer is closed");
+        ensure!(
+            routes.active.len() < self.shared.max_sessions,
+            "XUDP multiplexer session capacity reached ({})",
+            self.shared.max_sessions
+        );
         let id = (0..=u16::MAX)
             .find_map(|_| {
                 let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-                (!routes.active.contains_key(&id) && !routes.closing.contains(&id)).then_some(id)
+                (id != 0 && !routes.active.contains_key(&id) && !routes.closing.contains(&id))
+                    .then_some(id)
             })
             .ok_or_else(|| anyhow::anyhow!("XUDP session ID space exhausted"))?;
         let closed = Arc::new(AtomicBool::new(false));
@@ -168,12 +207,12 @@ impl Multiplexer {
         Ok(MuxSession {
             mux: self.clone(),
             id,
-            target,
             global_id,
             closed,
             send: Mutex::new(MuxSendState {
                 first: true,
                 usable: true,
+                last_target: None,
             }),
             receiver: Mutex::new(receiver),
         })
@@ -183,19 +222,56 @@ impl Multiplexer {
 impl Drop for Multiplexer {
     fn drop(&mut self) {
         self.reader.abort();
+        self.keepalive.abort();
         fail_multiplexer(&self.shared, "XUDP multiplexer dropped");
+    }
+}
+
+/// Manages multiple [`Multiplexer`] streams for a proxy endpoint so a new
+/// stream is opened once existing multiplexers reach [`MAX_SESSIONS_PER_MUX`].
+#[derive(Default)]
+pub struct MuxPool {
+    streams: Vec<Weak<Multiplexer>>,
+}
+
+impl MuxPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Prunes closed multiplexers and returns an alive multiplexer with spare
+    /// session capacity, if one exists.
+    pub fn get_available(&mut self) -> Option<Arc<Multiplexer>> {
+        self.streams
+            .retain(|weak| weak.upgrade().is_some_and(|mux| mux.is_alive()));
+        self.streams
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|mux| mux.is_alive() && !mux.is_at_capacity())
+    }
+
+    /// Registers a newly dialed multiplexer in the pool.
+    pub fn insert(&mut self, mux: &Arc<Multiplexer>) {
+        self.streams.push(Arc::downgrade(mux));
+    }
+
+    /// Closes and clears every live multiplexer tracked by this pool.
+    pub fn close_all(&mut self) {
+        for mux in self.streams.drain(..).filter_map(|w| w.upgrade()) {
+            mux.close();
+        }
     }
 }
 
 struct MuxSendState {
     first: bool,
     usable: bool,
+    last_target: Option<Target>,
 }
 
 pub struct MuxSession {
     mux: Arc<Multiplexer>,
     id: u16,
-    target: Target,
     global_id: Option<[u8; 8]>,
     closed: Arc<AtomicBool>,
     send: Mutex<MuxSendState>,
@@ -391,15 +467,88 @@ impl Drop for PendingWrite<'_> {
     }
 }
 
+async fn keepalive_loop(shared: Weak<Shared>) {
+    let mut next_check = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
+    loop {
+        let (closed, deadline) = {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            if !shared.alive.load(Ordering::Acquire) {
+                return;
+            }
+            let last = *shared
+                .last_activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                shared.closed.clone(),
+                (last + KEEPALIVE_INTERVAL).max(next_check),
+            )
+        };
+        tokio::select! {
+            _ = closed.cancelled() => return,
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        if !shared.alive.load(Ordering::Acquire) {
+            return;
+        }
+        let last = *shared
+            .last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.elapsed() < KEEPALIVE_INTERVAL {
+            next_check = last + KEEPALIVE_INTERVAL;
+            continue;
+        }
+        let Ok(mut writer) = shared.writer.try_lock() else {
+            // Another task holds the writer; defer keepalive rather than spinning.
+            next_check = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
+            continue;
+        };
+        if !shared.alive.load(Ordering::Acquire) {
+            return;
+        }
+        let mut attempt = WriteAttempt {
+            shared: shared.clone(),
+            committed: false,
+        };
+        let frame = [0, 4, 0, 0, KEEPALIVE, 0];
+        let write_result = tokio::select! {
+            _ = shared.closed.cancelled() => return,
+            res = tokio::time::timeout(END_DEADLINE, async {
+                writer.stream.write_all(&frame).await?;
+                writer.stream.flush().await
+            }) => res,
+        };
+        match write_result {
+            Ok(Ok(())) => {
+                attempt.committed = true;
+                shared.needs_flush.store(false, Ordering::Release);
+                let now = tokio::time::Instant::now();
+                *shared
+                    .last_activity
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = now;
+                next_check = now + KEEPALIVE_INTERVAL;
+            }
+            _ => return,
+        }
+    }
+}
+
 #[async_trait]
 impl Datagram for MuxSession {
     async fn send(&self, target: &Target, payload: &[u8]) -> Result<()> {
-        ensure!(target == &self.target, "XUDP session target changed");
         ensure!(self.mux.is_alive(), "XUDP multiplexer is closed");
         ensure!(!self.closed.load(Ordering::Acquire), "XUDP session closed");
         ensure!(payload.len() <= MAX_PAYLOAD, "XUDP payload exceeds limit");
         let mut state = self.send.lock().await;
         ensure!(state.usable, "XUDP writer interrupted or closed");
+        let include_addr = state.first || state.last_target.as_ref() != Some(target);
         let pending = PendingWrite::enter(&self.mux.shared);
         let mut writer = self.mux.shared.writer.lock().await;
         pending.mark_acquired();
@@ -411,6 +560,7 @@ impl Datagram for MuxSession {
             target,
             payload,
             state.first,
+            include_addr,
             self.global_id,
         )?;
         state.usable = false;
@@ -425,7 +575,14 @@ impl Datagram for MuxSession {
             self.mux.shared.needs_flush.store(false, Ordering::Release);
         }
         attempt.committed = true;
+        *self
+            .mux
+            .shared
+            .last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
         state.first = false;
+        state.last_target = Some(target.clone());
         state.usable = true;
         Ok(())
     }
@@ -509,6 +666,10 @@ async fn send_end(shared: &Arc<Shared>, id: u16) {
     let frame = [0, 4, (id >> 8) as u8, id as u8, END, 0];
     if writer.stream.write_all(&frame).await.is_ok() && writer.stream.flush().await.is_ok() {
         attempt.committed = true;
+        *shared
+            .last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
     }
 }
 
@@ -518,17 +679,26 @@ fn write_packet(
     target: &Target,
     payload: &[u8],
     first: bool,
+    include_addr: bool,
     global_id: Option<[u8; 8]>,
 ) -> Result<()> {
     ensure!(payload.len() <= MAX_PAYLOAD, "XUDP payload exceeds limit");
     frame.clear();
-    frame.reserve(32 + target.host.len() + payload.len());
+    let header_reserve = if first || include_addr {
+        32 + target.host.len()
+    } else {
+        8
+    };
+    frame.reserve(header_reserve + payload.len());
     frame.extend_from_slice(&[0, 0]);
     frame.extend_from_slice(&session_id.to_be_bytes());
-    frame.extend_from_slice(&[if first { NEW } else { KEEP }, DATA, UDP]);
-    vless::encode_address(target, frame)?;
-    if first && let Some(global_id) = global_id {
-        frame.extend_from_slice(&global_id);
+    frame.extend_from_slice(&[if first { NEW } else { KEEP }, DATA]);
+    if first || include_addr {
+        frame.push(UDP);
+        vless::encode_address(target, frame)?;
+        if first && let Some(global_id) = global_id {
+            frame.extend_from_slice(&global_id);
+        }
     }
     let size = (frame.len() - 2) as u16;
     frame[..2].copy_from_slice(&size.to_be_bytes());
@@ -546,7 +716,9 @@ fn packet(
     global_id: Option<[u8; 8]>,
 ) -> Result<Vec<u8>> {
     let mut frame = Vec::new();
-    write_packet(&mut frame, session_id, target, payload, first, global_id)?;
+    write_packet(
+        &mut frame, session_id, target, payload, first, true, global_id,
+    )?;
     Ok(frame)
 }
 
@@ -595,7 +767,7 @@ impl Datagram for Session {
         let mut writer = self.writer.lock().await;
         let w = &mut *writer;
         ensure!(w.usable, "XUDP writer interrupted or closed");
-        write_packet(&mut w.buf, SESSION_ID, target, payload, w.first, None)?;
+        write_packet(&mut w.buf, SESSION_ID, target, payload, w.first, true, None)?;
         // An interrupted frame cannot be retried on this byte stream. Mark it
         // unusable before the first await, including when the future is dropped.
         w.usable = false;
@@ -696,6 +868,8 @@ mod tests {
         let second_target = Target::new("example.com", 443).unwrap();
         let first = mux.session(first_target.clone(), Some([11; 8])).unwrap();
         let second = mux.session(second_target.clone(), Some([22; 8])).unwrap();
+        let first_reply_target = first_target.clone();
+        let second_reply_target = second_target.clone();
         let peer_task = tokio::spawn(async move {
             let mut received = Vec::new();
             for _ in 0..2 {
@@ -716,25 +890,39 @@ mod tests {
             assert_eq!(received[0].1, [11; 8]);
             assert_eq!(received[1].1, [22; 8]);
             peer.write_all(
-                &packet(received[1].0, &second_target, b"second-reply", false, None).unwrap(),
+                &packet(
+                    received[1].0,
+                    &second_reply_target,
+                    b"second-reply",
+                    false,
+                    None,
+                )
+                .unwrap(),
             )
             .await
             .unwrap();
             peer.write_all(
-                &packet(received[0].0, &first_target, b"first-reply", false, None).unwrap(),
+                &packet(
+                    received[0].0,
+                    &first_reply_target,
+                    b"first-reply",
+                    false,
+                    None,
+                )
+                .unwrap(),
             )
             .await
             .unwrap();
         });
-        first.send(&first.target, b"first").await.unwrap();
-        second.send(&second.target, b"second").await.unwrap();
+        first.send(&first_target, b"first").await.unwrap();
+        second.send(&second_target, b"second").await.unwrap();
         assert_eq!(
             first.recv().await.unwrap(),
-            (first.target.clone(), b"first-reply".to_vec())
+            (first_target, b"first-reply".to_vec())
         );
         assert_eq!(
             second.recv().await.unwrap(),
-            (second.target.clone(), b"second-reply".to_vec())
+            (second_target, b"second-reply".to_vec())
         );
         peer_task.await.unwrap();
     }
@@ -945,23 +1133,23 @@ mod tests {
         let flushes = Arc::new(AtomicUsize::new(0));
         let mux = Multiplexer::new(Box::new(CountingStream { written, flushes }));
         let target = Target::new("1.1.1.1", 53).unwrap();
-        let s0 = mux.session(target.clone(), None).unwrap();
-        assert_eq!(s0.id, 0);
+        let s1 = mux.session(target.clone(), None).unwrap();
+        assert_eq!(s1.id, 1);
 
         let busy = mux.shared.writer.lock().await;
-        drop(s0);
-        // Reset next_id to 0 to simulate u16 wraparound while END for id 0 is still pending.
-        mux.shared.next_id.store(0, Ordering::Relaxed);
+        drop(s1);
+        // Reset next_id to 1 to simulate u16 wraparound while END for id 1 is still pending.
+        mux.shared.next_id.store(1, Ordering::Relaxed);
         let s_next = mux.session(target.clone(), None).unwrap();
-        assert_ne!(s_next.id, 0);
+        assert_ne!(s_next.id, 1);
         drop(busy);
 
         while mux.shared.pending_ends.load(Ordering::Acquire) > 0 {
             tokio::task::yield_now().await;
         }
-        mux.shared.next_id.store(0, Ordering::Relaxed);
+        mux.shared.next_id.store(1, Ordering::Relaxed);
         let s_reused = mux.session(target, None).unwrap();
-        assert_eq!(s_reused.id, 0);
+        assert_eq!(s_reused.id, 1);
     }
 
     #[tokio::test]
@@ -1098,5 +1286,155 @@ mod tests {
             (target_b.clone(), b"b-reply-2".to_vec())
         );
         peer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn next_id_starts_at_one_and_skips_zero_on_wraparound() {
+        let (local, _peer) = tokio::io::duplex(4096);
+        let mux = Multiplexer::new(Box::new(local));
+        let target = Target::new("1.1.1.1", 53).unwrap();
+
+        let first = mux.session(target.clone(), None).unwrap();
+        assert_eq!(first.id, 1);
+        drop(first);
+        while mux.shared.pending_ends.load(Ordering::Acquire) > 0 {
+            tokio::task::yield_now().await;
+        }
+
+        mux.shared.next_id.store(u16::MAX, Ordering::Relaxed);
+        let max_s = mux.session(target.clone(), None).unwrap();
+        assert_eq!(max_s.id, u16::MAX);
+        // Next allocation wraps past 0 directly to 1 (never allocating 0).
+        let wrapped = mux.session(target, None).unwrap();
+        assert_eq!(wrapped.id, 1);
+        assert_ne!(wrapped.id, 0);
+    }
+
+    #[tokio::test]
+    async fn mux_session_uses_compact_keep_and_supports_dynamic_target_updates() {
+        let (local, mut peer) = tokio::io::duplex(64 * 1024);
+        let mux = Multiplexer::new(Box::new(local));
+        let target_a = Target::new("1.1.1.1", 53).unwrap();
+        let target_b = Target::new("8.8.8.8", 5353).unwrap();
+        let session = mux.session(target_a.clone(), Some([0x77; 8])).unwrap();
+        assert_eq!(session.id, 1);
+
+        let expected_a = target_a.clone();
+        let expected_b = target_b.clone();
+        let peer_task = tokio::spawn(async move {
+            // Frame 1: NEW with address + global_id.
+            let len1 = peer.read_u16().await.unwrap() as usize;
+            let mut m1 = vec![0u8; len1];
+            peer.read_exact(&mut m1).await.unwrap();
+            let plen1 = peer.read_u16().await.unwrap() as usize;
+            let mut p1 = vec![0u8; plen1];
+            peer.read_exact(&mut p1).await.unwrap();
+            assert_eq!(u16::from_be_bytes([m1[0], m1[1]]), 1);
+            assert_eq!(m1[2], NEW);
+            assert_eq!(m1[3], DATA);
+            assert_eq!(m1[4], UDP);
+            let (addr1, consumed1) = vless::decode_address(&m1[5..]).unwrap();
+            assert_eq!(addr1, expected_a);
+            assert_eq!(&m1[5 + consumed1..], &[0x77; 8]);
+            assert_eq!(p1, b"pkt-1");
+
+            // Frame 2: same target -> compact 4-byte KEEP (no network/address).
+            let len2 = peer.read_u16().await.unwrap() as usize;
+            assert_eq!(len2, 4, "unchanged KEEP must omit address (4B metadata)");
+            let mut m2 = vec![0u8; len2];
+            peer.read_exact(&mut m2).await.unwrap();
+            let plen2 = peer.read_u16().await.unwrap() as usize;
+            let mut p2 = vec![0u8; plen2];
+            peer.read_exact(&mut p2).await.unwrap();
+            let parsed2 = multiplexed_metadata(&m2).unwrap();
+            assert_eq!(parsed2.id, 1);
+            assert_eq!(parsed2.status, KEEP);
+            assert!(parsed2.data);
+            assert!(parsed2.target.is_none());
+            assert_eq!(p2, b"pkt-2");
+
+            // Frame 3: switched target -> KEEP carrying [UDP + new address].
+            let len3 = peer.read_u16().await.unwrap() as usize;
+            assert!(len3 > 4, "changed target KEEP must encode new destination");
+            let mut m3 = vec![0u8; len3];
+            peer.read_exact(&mut m3).await.unwrap();
+            let plen3 = peer.read_u16().await.unwrap() as usize;
+            let mut p3 = vec![0u8; plen3];
+            peer.read_exact(&mut p3).await.unwrap();
+            let parsed3 = multiplexed_metadata(&m3).unwrap();
+            assert_eq!(parsed3.id, 1);
+            assert_eq!(parsed3.status, KEEP);
+            assert!(parsed3.data);
+            assert_eq!(parsed3.target, Some(expected_b));
+            assert_eq!(p3, b"pkt-3");
+
+            // Frame 4: same new target again -> compact 4-byte KEEP!
+            let len4 = peer.read_u16().await.unwrap() as usize;
+            assert_eq!(
+                len4, 4,
+                "subsequent packet to new target must be compact 4B KEEP"
+            );
+            let mut m4 = vec![0u8; len4];
+            peer.read_exact(&mut m4).await.unwrap();
+            let plen4 = peer.read_u16().await.unwrap() as usize;
+            let mut p4 = vec![0u8; plen4];
+            peer.read_exact(&mut p4).await.unwrap();
+            let parsed4 = multiplexed_metadata(&m4).unwrap();
+            assert_eq!(parsed4.id, 1);
+            assert_eq!(parsed4.status, KEEP);
+            assert!(parsed4.target.is_none());
+            assert_eq!(p4, b"pkt-4");
+        });
+
+        session.send(&target_a, b"pkt-1").await.unwrap();
+        session.send(&target_a, b"pkt-2").await.unwrap();
+        session.send(&target_b, b"pkt-3").await.unwrap();
+        session.send(&target_b, b"pkt-4").await.unwrap();
+        peer_task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multiplexer_sends_periodic_keepalive_when_idle() {
+        let (local, mut peer) = tokio::io::duplex(4096);
+        let _mux = Multiplexer::new(Box::new(local));
+
+        tokio::time::advance(KEEPALIVE_INTERVAL + Duration::from_secs(1)).await;
+        let mut frame = [0u8; 6];
+        peer.read_exact(&mut frame).await.unwrap();
+        assert_eq!(frame, [0, 4, 0, 0, KEEPALIVE, 0]);
+        let parsed = multiplexed_metadata(&frame[2..]).unwrap();
+        assert_eq!(parsed.status, KEEPALIVE);
+        assert!(!parsed.data);
+        assert!(!parsed.error);
+        assert!(parsed.target.is_none());
+    }
+
+    #[tokio::test]
+    async fn multiplexer_enforces_session_capacity_and_pool_opens_second_stream() {
+        let (local1, _peer1) = tokio::io::duplex(4096);
+        let mux1 = Multiplexer::with_max_sessions(Box::new(local1), 2);
+        let mut pool = MuxPool::new();
+        pool.insert(&mux1);
+
+        let target = Target::new("1.1.1.1", 53).unwrap();
+        let _s1 = mux1.session(target.clone(), None).unwrap();
+        assert!(!mux1.is_at_capacity());
+        assert!(pool.get_available().is_some());
+
+        let _s2 = mux1.session(target.clone(), None).unwrap();
+        assert_eq!(mux1.active_sessions(), 2);
+        assert!(mux1.is_at_capacity());
+        assert!(mux1.session(target.clone(), None).is_err());
+        assert!(
+            pool.get_available().is_none(),
+            "pool should require opening a second mux stream when full"
+        );
+
+        let (local2, _peer2) = tokio::io::duplex(4096);
+        let mux2 = Multiplexer::with_max_sessions(Box::new(local2), 2);
+        pool.insert(&mux2);
+        let avail = pool.get_available().expect("second mux stream available");
+        let _s3 = avail.session(target, None).unwrap();
+        assert_eq!(mux2.active_sessions(), 1);
     }
 }

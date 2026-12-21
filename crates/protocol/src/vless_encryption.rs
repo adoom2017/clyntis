@@ -1905,7 +1905,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for CommonStream<S> {
                             )));
                         }
                     };
-                    this.client_cache = None;
                     let header = *hdr;
                     this.read_state = ReadState::Body {
                         header,
@@ -1918,7 +1917,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for CommonStream<S> {
                     buf: body,
                     filled,
                 } => {
-                    ready!(poll_fill_exact(&mut this.inner, cx, body, filled, false))?;
+                    if let Err(err) =
+                        ready!(poll_fill_exact(&mut this.inner, cx, body, filled, false))
+                    {
+                        if let Some(client) = this.client_cache.take() {
+                            client.invalidate_ticket_if_matching(&this.united_key);
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "new handshake needed",
+                            )));
+                        }
+                        return Poll::Ready(Err(err));
+                    }
                     let peer_aead = this
                         .peer_aead
                         .as_mut()
@@ -1934,9 +1944,24 @@ impl<S: AsyncRead + Unpin> AsyncRead for CommonStream<S> {
                     } else {
                         None
                     };
-                    let plain = peer_aead
-                        .open(None, body, header)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    let plain = match peer_aead.open(None, body, header) {
+                        Ok(plain) => {
+                            // First chunk authenticated: 0-RTT ticket is confirmed valid.
+                            // Release client_cache handle so later stream errors do not evict it.
+                            this.client_cache = None;
+                            plain
+                        }
+                        Err(e) => {
+                            if let Some(client) = this.client_cache.take() {
+                                client.invalidate_ticket_if_matching(&this.united_key);
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "new handshake needed",
+                                )));
+                            }
+                            return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
+                        }
+                    };
                     if let Some(next) = new_aead {
                         *peer_aead = next;
                     }
@@ -2280,6 +2305,97 @@ mod tests {
 
         // Connection 3: client automatically falls back to 1-RTT and succeeds!
         run_roundtrip(&server, &client, 1024).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn body_aead_failure_on_0rtt_invalidates_ticket_and_authenticated_chunk_retains_it()
+    -> Result<()> {
+        let (server_cfg, client_cfg) = make_keypair_configs("native", "0rtt", true, false);
+        let server = Arc::new(ServerInstance::from_config(&server_cfg)?);
+        let client = Arc::new(ClientInstance::from_config(&client_cfg)?);
+
+        // 1. Populate a valid 0-RTT ticket via 1-RTT.
+        run_roundtrip(&server, &client, 256).await?;
+        let ticket_expire = client.cache.read().unwrap().as_ref().unwrap().expire;
+        assert!(ticket_expire > SystemTime::now());
+
+        // 2. On 0-RTT, peer sends 16-byte ServerRandom + valid TLS record header
+        //    ([23, 3, 3, 0, 32]) + 32 bytes of garbage body that fails AEAD open.
+        //    Ticket MUST be invalidated rather than falsely retained.
+        let (c_io, mut s_io) = tokio::io::duplex(64 * 1024);
+        let fake_peer = tokio::spawn(async move {
+            let mut drain = [0u8; 512];
+            let _ = s_io.read(&mut drain).await?;
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&[0x42u8; 16]); // ServerRandom
+            resp.extend_from_slice(&encode_header(32)); // Passes decode_header!
+            resp.extend_from_slice(&[0xdeu8; 32]); // Garbage ciphertext/tag
+            s_io.write_all(&resp).await?;
+            s_io.flush().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut c = client.handshake(c_io).await?;
+        c.write_all(b"0rtt-probe").await?;
+        c.flush().await?;
+        let mut out = [0u8; 16];
+        let err = c.read(&mut out).await.unwrap_err();
+        assert!(
+            err.to_string().contains("new handshake needed"),
+            "expected ticket invalidation on Body AEAD failure, got: {err}"
+        );
+        fake_peer.await??;
+        assert_eq!(
+            client.cache.read().unwrap().as_ref().unwrap().expire,
+            SystemTime::UNIX_EPOCH,
+            "cached ticket must be invalidated after first-chunk Body AEAD failure"
+        );
+
+        // 3. Recover via 1-RTT to obtain a fresh ticket, then verify that after
+        //    the first 0-RTT chunk authenticates, a later corrupted chunk fails
+        //    without evicting the valid cached ticket.
+        run_roundtrip(&server, &client, 256).await?;
+        let fresh_expire = client.cache.read().unwrap().as_ref().unwrap().expire;
+        assert!(fresh_expire > SystemTime::now());
+
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let srv = Arc::clone(&server);
+        let server_task = tokio::spawn(async move {
+            let mut s = srv.handshake(s_io).await?;
+            let mut got = [0u8; 5];
+            s.read_exact(&mut got).await?;
+            s.write_all(b"ok123").await?;
+            s.flush().await?;
+            // Corrupt a second record directly on the underlying transport.
+            let mut raw_corrupt = Vec::new();
+            raw_corrupt.extend_from_slice(&encode_header(24));
+            raw_corrupt.extend_from_slice(&[0x55u8; 24]);
+            s.inner.write_all(&raw_corrupt).await?;
+            s.inner.flush().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut c = client.handshake(c_io).await?;
+        c.write_all(b"hello").await?;
+        c.flush().await?;
+        let mut first = [0u8; 5];
+        c.read_exact(&mut first).await?;
+        assert_eq!(&first, b"ok123");
+        assert!(
+            c.client_cache.is_none(),
+            "client_cache handle should be cleared after first chunk authenticates"
+        );
+        let mut second = [0u8; 8];
+        let err = c.read(&mut second).await.unwrap_err();
+        assert!(
+            !err.to_string().contains("new handshake needed"),
+            "subsequent AEAD error should not be misclassified as expired ticket: {err}"
+        );
+        server_task.await??;
+        assert_eq!(
+            client.cache.read().unwrap().as_ref().unwrap().expire,
+            fresh_expire,
+            "valid 0-RTT ticket must remain cached after later mid-stream corruption"
+        );
         Ok(())
     }
 }

@@ -8,9 +8,94 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// RFC 8446 §4.1.3 HelloRetryRequest random sentinel.
+const HRR_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerHelloKind {
+    Tls13,
+    Other,
+    HelloRetryRequest,
+}
+
+#[derive(Default)]
+struct UplinkTlsRecords {
+    header: [u8; 5],
+    header_len: usize,
+    remaining_payload: usize,
+    failed: bool,
+}
+
+impl UplinkTlsRecords {
+    fn reset(&mut self) {
+        self.header = [0; 5];
+        self.header_len = 0;
+        self.remaining_payload = 0;
+        self.failed = false;
+    }
+
+    /// Incrementally parses TLS record headers on client uplink writes, tracking
+    /// record boundaries across split writes (<3B headers) and coalesced records
+    /// (e.g. Handshake / CCS followed by `0x17 0x03 0x03`). Returns `true` if
+    /// this write completes or contains an Application Data (`0x17 0x03 0x03`)
+    /// record header.
+    fn observe(&mut self, mut bytes: &[u8]) -> bool {
+        if self.failed {
+            return false;
+        }
+        let mut found_app_data = false;
+        while !bytes.is_empty() {
+            if self.remaining_payload > 0 {
+                let skip = bytes.len().min(self.remaining_payload);
+                self.remaining_payload -= skip;
+                bytes = &bytes[skip..];
+                continue;
+            }
+            let prev_len = self.header_len;
+            let need = 5 - self.header_len;
+            let take = bytes.len().min(need);
+            self.header[self.header_len..self.header_len + take].copy_from_slice(&bytes[..take]);
+            self.header_len += take;
+            bytes = &bytes[take..];
+
+            if self.header_len >= 1 && !(20..=23).contains(&self.header[0]) {
+                self.failed = true;
+                return found_app_data;
+            }
+            if self.header_len >= 2 && self.header[1] != 3 {
+                self.failed = true;
+                return found_app_data;
+            }
+            if self.header_len >= 3 {
+                if self.header[2] > 4 {
+                    self.failed = true;
+                    return found_app_data;
+                }
+                if prev_len < 3 && self.header[..3] == [0x17, 0x03, 0x03] {
+                    found_app_data = true;
+                }
+            }
+            if self.header_len == 5 {
+                let len = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
+                if len > 18432 {
+                    self.failed = true;
+                    return found_app_data;
+                }
+                self.remaining_payload = len;
+                self.header_len = 0;
+            }
+        }
+        found_app_data
+    }
+}
+
 #[derive(Default)]
 struct InnerTls {
     client: Vec<u8>,
+    uplink: UplinkTlsRecords,
     server: TlsHello,
     tls: bool,
     tls13: bool,
@@ -20,7 +105,14 @@ impl InnerTls {
     fn release(&mut self) {
         self.remaining = 0;
         self.client = Vec::new();
+        self.uplink.reset();
         self.server.finish();
+    }
+
+    fn observe_client(&mut self, bytes: &[u8]) -> bool {
+        let is_app_data = self.uplink.observe(bytes);
+        self.observe(bytes, false);
+        is_app_data
     }
 
     fn observe(&mut self, bytes: &[u8], server: bool) {
@@ -58,6 +150,8 @@ impl InnerTls {
 struct TlsHello {
     record: Vec<u8>,
     handshake: Vec<u8>,
+    saw_hrr: bool,
+    saw_ccs: bool,
     done: bool,
 }
 impl TlsHello {
@@ -68,7 +162,51 @@ impl TlsHello {
     }
 
     fn observe(&mut self, mut bytes: &[u8]) -> Option<bool> {
-        while !bytes.is_empty() && !self.done {
+        loop {
+            if self.done {
+                return None;
+            }
+            if self.handshake.len() >= 4 {
+                if self.handshake[0] != 2 {
+                    self.finish();
+                    return None;
+                }
+                let length = u32::from_be_bytes([
+                    0,
+                    self.handshake[1],
+                    self.handshake[2],
+                    self.handshake[3],
+                ]) as usize;
+                if length > 18428 {
+                    self.finish();
+                    return None;
+                }
+                if self.handshake.len() >= length + 4 {
+                    let result = server_hello(&self.handshake[4..length + 4]);
+                    match result {
+                        Some(ServerHelloKind::HelloRetryRequest) if !self.saw_hrr => {
+                            self.saw_hrr = true;
+                            self.handshake.drain(..length + 4);
+                            continue;
+                        }
+                        Some(ServerHelloKind::Tls13) => {
+                            self.finish();
+                            return Some(true);
+                        }
+                        Some(ServerHelloKind::Other) => {
+                            self.finish();
+                            return Some(false);
+                        }
+                        _ => {
+                            self.finish();
+                            return None;
+                        }
+                    }
+                }
+            }
+            if bytes.is_empty() {
+                return None;
+            }
             let need = if self.record.len() < 5 {
                 5
             } else {
@@ -82,6 +220,28 @@ impl TlsHello {
             self.record.extend_from_slice(&bytes[..count]);
             bytes = &bytes[count..];
             if self.record.len() < 5 {
+                continue;
+            }
+            if self.record[0] == 20 {
+                // RFC 8446 middlebox compatibility dummy ChangeCipherSpec (e.g.
+                // after HelloRetryRequest and before the real ServerHello).
+                if !self.handshake.is_empty()
+                    || self.saw_ccs
+                    || self.record[1] != 3
+                    || u16::from_be_bytes([self.record[3], self.record[4]]) != 1
+                {
+                    self.finish();
+                    return None;
+                }
+                if self.record.len() < 6 {
+                    continue;
+                }
+                if self.record[5] != 1 {
+                    self.finish();
+                    return None;
+                }
+                self.saw_ccs = true;
+                self.record.clear();
                 continue;
             }
             if self.record[0] != 22 || self.record[1] != 3 {
@@ -98,34 +258,15 @@ impl TlsHello {
                 self.finish();
                 return None;
             }
-            if self.handshake.len() < 4 {
-                continue;
-            }
-            if self.handshake[0] != 2 {
-                self.finish();
-                return None;
-            }
-            let length =
-                u32::from_be_bytes([0, self.handshake[1], self.handshake[2], self.handshake[3]])
-                    as usize;
-            if length > 18428 {
-                self.finish();
-                return None;
-            }
-            if self.handshake.len() >= length + 4 {
-                let result = server_hello(&self.handshake[4..length + 4]);
-                self.finish();
-                return result;
-            }
         }
-        None
     }
 }
 
-fn server_hello(bytes: &[u8]) -> Option<bool> {
+fn server_hello(bytes: &[u8]) -> Option<ServerHelloKind> {
     if bytes.len() < 38 || bytes[..2] != [3, 3] {
         return None;
     }
+    let is_hrr = bytes[2..34] == HRR_RANDOM;
     let session_len = bytes[34] as usize;
     if session_len > 32 {
         return None;
@@ -136,7 +277,11 @@ fn server_hello(bytes: &[u8]) -> Option<bool> {
     }
     let suite = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
     if offset + 3 == bytes.len() {
-        return Some(false);
+        return if is_hrr {
+            None
+        } else {
+            Some(ServerHelloKind::Other)
+        };
     }
     if offset + 5 > bytes.len() {
         return None;
@@ -166,7 +311,14 @@ fn server_hello(bytes: &[u8]) -> Option<bool> {
         }
         cursor += n;
     }
-    Some(version == Some(true) && (0x1301..=0x1304).contains(&suite))
+    if is_hrr {
+        return (version == Some(true)).then_some(ServerHelloKind::HelloRetryRequest);
+    }
+    if version == Some(true) && (0x1301..=0x1304).contains(&suite) {
+        Some(ServerHelloKind::Tls13)
+    } else {
+        Some(ServerHelloKind::Other)
+    }
 }
 
 const VISION_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -476,9 +628,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
             return Poll::Ready(Ok(0));
         }
         let bytes = &bytes[..bytes.len().min(8192 - 21)];
-        this.sniff.observe(bytes, false);
-        let is_app_data = bytes.starts_with(b"\x17\x03\x03")
-            || bytes.starts_with(b"\x14\x03\x03\x00\x01\x01\x17\x03\x03");
+        let is_app_data = this.sniff.observe_client(bytes);
         let command = if this.sniff.tls && !this.sniff.server.done {
             if this.sniff.remaining == 0 { 1 } else { 0 }
         } else if this.sniff.tls && is_app_data {
@@ -774,5 +924,202 @@ mod tests {
             any_nonzero,
             "expected short random padding for >= 900B writes"
         );
+    }
+
+    fn hello_with_random(suite: u16, tls13: bool, random: [u8; 32]) -> Vec<u8> {
+        let mut body = vec![3, 3];
+        body.extend_from_slice(&random);
+        body.push(0);
+        body.extend_from_slice(&suite.to_be_bytes());
+        body.push(0);
+        if tls13 {
+            body.extend_from_slice(&[0, 6, 0, 43, 0, 2, 3, 4]);
+        } else {
+            body.extend_from_slice(&[0, 0]);
+        }
+        let mut handshake = vec![2, 0, 0, body.len() as u8];
+        handshake.extend(body);
+        handshake
+    }
+
+    fn client_hello_record() -> Vec<u8> {
+        let mut handshake = vec![1, 0, 0, 4, 3, 3, 0, 0];
+        let mut record = vec![22, 3, 1];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.append(&mut handshake);
+        record
+    }
+
+    fn app_data_record(payload: &[u8]) -> Vec<u8> {
+        let mut record = vec![0x17, 0x03, 0x03];
+        record.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        record.extend_from_slice(payload);
+        record
+    }
+
+    async fn read_vision_frame(server: &mut DuplexStream, first: bool) -> (u8, Vec<u8>) {
+        if first {
+            let mut uuid_buf = [0u8; 16];
+            server.read_exact(&mut uuid_buf).await.unwrap();
+        }
+        let mut hdr = [0u8; 5];
+        server.read_exact(&mut hdr).await.unwrap();
+        let command = hdr[0];
+        let content_len = u16::from_be_bytes([hdr[1], hdr[2]]) as usize;
+        let padding_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        let mut content = vec![0u8; content_len];
+        server.read_exact(&mut content).await.unwrap();
+        let mut pad = vec![0u8; padding_len];
+        server.read_exact(&mut pad).await.unwrap();
+        (command, content)
+    }
+
+    #[test]
+    fn inner_hrr_with_optional_ccs_waits_for_real_server_hello() {
+        let hrr = tls_record(&hello_with_random(0x1301, true, HRR_RANDOM));
+        let ccs = [0x14u8, 0x03, 0x03, 0x00, 0x01, 0x01];
+        let real_tls13 = tls_record(&hello(0x1302, true));
+
+        // 1. HRR alone does NOT finalize server sniffing or set tls13.
+        let mut sniff = InnerTls {
+            remaining: 65536,
+            ..Default::default()
+        };
+        sniff.observe(&hrr, true);
+        assert!(!sniff.tls13, "HRR must not set tls13");
+        assert!(!sniff.server.done, "HRR must keep server parser active");
+
+        // 2. CCS followed by real TLS 1.3 ServerHello completes detection (1-byte chunks).
+        let mut rest = Vec::new();
+        rest.extend_from_slice(&ccs);
+        rest.extend_from_slice(&real_tls13);
+        for b in &rest {
+            sniff.observe(&[*b], true);
+        }
+        assert!(sniff.tls);
+        assert!(sniff.tls13);
+        assert!(sniff.server.done);
+
+        // 3. HRR followed by non-TLS1.3 (or 0x1305) real ServerHello sets tls=true, tls13=false.
+        let mut sniff_other = InnerTls {
+            remaining: 65536,
+            ..Default::default()
+        };
+        let mut stream_other = Vec::new();
+        stream_other.extend_from_slice(&hrr);
+        stream_other.extend_from_slice(&ccs);
+        stream_other.extend_from_slice(&tls_record(&hello(0xc02f, false)));
+        sniff_other.observe(&stream_other, true);
+        assert!(sniff_other.tls);
+        assert!(!sniff_other.tls13);
+        assert!(sniff_other.server.done);
+
+        // 4. Duplicate HRR is rejected and finishes parser without setting tls13.
+        let mut dup = TlsHello::default();
+        let mut two_hrrs = Vec::new();
+        two_hrrs.extend_from_slice(&hrr);
+        two_hrrs.extend_from_slice(&hrr);
+        assert_eq!(dup.observe(&two_hrrs), None);
+        assert!(dup.done);
+    }
+
+    #[tokio::test]
+    async fn vision_handles_inner_hrr_and_split_app_data_header_writes() {
+        let (mut client, mut server) = pair().await;
+
+        // 1. Client sends ClientHello1.
+        let ch1 = client_hello_record();
+        client.write_all(&ch1).await.unwrap();
+        client.flush().await.unwrap();
+        let (cmd, content) = read_vision_frame(&mut server, true).await;
+        assert_eq!(cmd, 0);
+        assert_eq!(content, ch1);
+
+        // 2. Server sends HRR + CCS wrapped in Vision frames.
+        let mut hrr_payload = tls_record(&hello_with_random(0x1301, true, HRR_RANDOM));
+        hrr_payload.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        let mut downlink = vec![0u8, 0];
+        downlink.extend(frame(true, 0, &hrr_payload, 4));
+        server.write_all(&downlink).await.unwrap();
+        server.flush().await.unwrap();
+        let mut read_back = vec![0u8; hrr_payload.len()];
+        client.read_exact(&mut read_back).await.unwrap();
+        assert_eq!(read_back, hrr_payload);
+        assert!(!client.sniff.tls13);
+        assert!(!client.sniff.server.done);
+
+        // 3. Client sends CCS + ClientHello2; must remain in command=0 because HRR isn't final.
+        let mut ch2 = vec![0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
+        ch2.extend(client_hello_record());
+        client.write_all(&ch2).await.unwrap();
+        client.flush().await.unwrap();
+        let (cmd, _) = read_vision_frame(&mut server, false).await;
+        assert_eq!(cmd, 0, "ClientHello2 after HRR must keep padding");
+
+        // 4. Server sends real TLS 1.3 ServerHello.
+        let real_sh = tls_record(&hello(0x1301, true));
+        server
+            .write_all(&frame(false, 0, &real_sh, 4))
+            .await
+            .unwrap();
+        server.flush().await.unwrap();
+        let mut sh_buf = vec![0u8; real_sh.len()];
+        client.read_exact(&mut sh_buf).await.unwrap();
+        assert!(client.sniff.tls13);
+        assert!(client.sniff.server.done);
+
+        // 5. Client writes Application Data split across <3-byte chunks: [0x17, 0x03] then [0x03, ...].
+        let app = app_data_record(b"finished-and-data");
+        client.write_all(&app[..2]).await.unwrap();
+        client.flush().await.unwrap();
+        let (cmd, part1) = read_vision_frame(&mut server, false).await;
+        assert_eq!(cmd, 0);
+        assert_eq!(part1, &app[..2]);
+
+        client.write_all(&app[2..]).await.unwrap();
+        client.flush().await.unwrap();
+        let (cmd, part2) = read_vision_frame(&mut server, false).await;
+        assert_eq!(
+            cmd, 2,
+            "split 0x17 0x03 0x03 header must transition cleanly to command=2 direct copy"
+        );
+        assert_eq!(part2, &app[2..]);
+        assert!(client.write_plain);
+    }
+
+    #[tokio::test]
+    async fn vision_detects_coalesced_handshake_ccs_and_app_data_in_single_write() {
+        let (mut client, mut server) = pair().await;
+
+        // ClientHello1 + TLS 1.3 ServerHello.
+        let ch1 = client_hello_record();
+        client.write_all(&ch1).await.unwrap();
+        client.flush().await.unwrap();
+        let (cmd, _) = read_vision_frame(&mut server, true).await;
+        assert_eq!(cmd, 0);
+
+        let real_sh = tls_record(&hello(0x1301, true));
+        let mut downlink = vec![0u8, 0];
+        downlink.extend(frame(true, 0, &real_sh, 2));
+        server.write_all(&downlink).await.unwrap();
+        server.flush().await.unwrap();
+        let mut sh_buf = vec![0u8; real_sh.len()];
+        client.read_exact(&mut sh_buf).await.unwrap();
+        assert!(client.sniff.tls13 && client.sniff.server.done);
+
+        // Coalesce a preceding Handshake record + CCS record + Application Data record in one write.
+        let mut coalesced = tls_record(&[0x0b, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00]);
+        coalesced.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        coalesced.extend_from_slice(&app_data_record(b"encrypted-finished"));
+
+        client.write_all(&coalesced).await.unwrap();
+        client.flush().await.unwrap();
+        let (cmd, content) = read_vision_frame(&mut server, false).await;
+        assert_eq!(
+            cmd, 2,
+            "coalesced Handshake+CCS+AppData write must switch directly to command=2"
+        );
+        assert_eq!(content, coalesced);
+        assert!(client.write_plain);
     }
 }

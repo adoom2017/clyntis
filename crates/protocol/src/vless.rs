@@ -62,6 +62,33 @@ fn is_tcp_network(network: &str) -> bool {
     matches!(network, "tcp" | "raw")
 }
 
+fn ws_default_host(proxy: &clyntis_config::Proxy, secure: bool) -> Result<String> {
+    let host = proxy
+        .servername
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            proxy
+                .sni
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(proxy.server.as_str());
+    let target = Target::new(host, proxy.port)?;
+    let default_port = if secure { 443 } else { 80 };
+    if target.port == default_port {
+        if target.host.contains(':') {
+            Ok(format!("[{}]", target.host))
+        } else {
+            Ok(target.host)
+        }
+    } else {
+        Ok(target.to_string())
+    }
+}
+
 pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: S,
     proxy: &clyntis_config::Proxy,
@@ -256,11 +283,11 @@ where
     } else {
         socket
     };
-    let authority = Target::new(&proxy.server, proxy.port)?.to_string();
     let mut consumed = 0;
     match proxy.network.as_str() {
         "tcp" | "raw" => {}
         "ws" => {
+            let authority = ws_default_host(proxy, secure)?;
             let early = if encryption.is_some() {
                 &[][..]
             } else {
@@ -1283,6 +1310,104 @@ mod tests {
             "VLESS+gRPC+TLS with TlsExtras must send :scheme: https"
         );
         srv.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn ws_default_host_uses_sni_strips_default_port_and_preserves_non_default_and_ipv6()
+    -> Result<()> {
+        let mut proxy = clyntis_config::Config::parse(
+            b"proxies:\n- name: ws-host\n  type: vless\n  server: 192.0.2.10\n  port: 443\n  uuid: 11223344-5566-7788-99aa-bbccddeeff00\n  network: ws\n  tls: true\n  servername: cdn.example\n",
+        )?
+        .proxies
+        .remove(0);
+
+        // TLS + default 443 -> strips :443, uses servername.
+        assert_eq!(ws_default_host(&proxy, true)?, "cdn.example");
+        // TLS + non-default port -> keeps :8443.
+        proxy.port = 8443;
+        assert_eq!(ws_default_host(&proxy, true)?, "cdn.example:8443");
+        // Fallback from empty servername to sni.
+        proxy.servername = Some("  ".into());
+        proxy.sni = Some("sni.example".into());
+        proxy.port = 443;
+        assert_eq!(ws_default_host(&proxy, true)?, "sni.example");
+        // Plain TCP + default 80 -> strips :80, falls back to server.
+        proxy.servername = None;
+        proxy.sni = None;
+        proxy.server = "origin.example".into();
+        proxy.port = 80;
+        assert_eq!(ws_default_host(&proxy, false)?, "origin.example");
+        // Plain TCP + non-default port -> keeps :8080.
+        proxy.port = 8080;
+        assert_eq!(ws_default_host(&proxy, false)?, "origin.example:8080");
+        // IPv6 literal keeps brackets with both default and non-default ports.
+        proxy.server = "2001:db8::1".into();
+        proxy.port = 443;
+        assert_eq!(ws_default_host(&proxy, true)?, "[2001:db8::1]");
+        proxy.port = 8443;
+        assert_eq!(ws_default_host(&proxy, true)?, "[2001:db8::1]:8443");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn websocket_omitted_host_header_defaults_to_servername_without_default_port()
+    -> Result<()> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use sha1::{Digest as _, Sha1};
+        let mut proxy = clyntis_config::Config::parse(
+            b"proxies:\n- name: ws-default-host\n  type: vless\n  server: 192.0.2.20\n  port: 80\n  uuid: 11223344-5566-7788-99aa-bbccddeeff00\n  network: ws\n  servername: front.example\n  ws-opts:\n    path: /ws\n",
+        )?
+        .proxies
+        .remove(0);
+        proxy.tls = false;
+        let target = Target::new("example.com", 80)?;
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut headers = Vec::new();
+            while !headers.windows(4).any(|b| b == b"\r\n\r\n") {
+                headers.push(server.read_u8().await?);
+            }
+            let headers = String::from_utf8(headers)?;
+            ensure!(
+                headers.contains("\r\nHost: front.example\r\n"),
+                "expected stripped default-port servername Host header, got:\n{headers}"
+            );
+            let key = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .context("missing WebSocket key")?;
+            let accept = STANDARD.encode(Sha1::digest(
+                format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+            ));
+            server
+                .write_all(
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            // Drain client's VLESS header binary WebSocket frame before closing.
+            ensure!(server.read_u8().await? == 0x82);
+            let marker = server.read_u8().await?;
+            let length = match marker & 0x7f {
+                v @ 0..=125 => usize::from(v),
+                126 => usize::from(server.read_u16().await?),
+                _ => server.read_u64().await? as usize,
+            };
+            let mut mask = [0u8; 4];
+            server.read_exact(&mut mask).await?;
+            let mut payload = vec![0u8; length];
+            server.read_exact(&mut payload).await?;
+            server.write_all(&[0x82, 4, 0, 0, b'o', b'k']).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut stream = connect(client, &proxy, &target, 1).await?;
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"ok");
+        server_task.await??;
         Ok(())
     }
 }
