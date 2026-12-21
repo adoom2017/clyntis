@@ -1185,6 +1185,9 @@ pub async fn query_doh3(
 }
 
 #[cfg(test)]
+pub(crate) use tests::test_quic_server;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1437,7 +1440,8 @@ mod tests {
         }
     }
 
-    fn test_quic_server(
+    #[cfg(test)]
+    pub(crate) fn test_quic_server(
         host: &str,
         alpn: &'static [u8],
     ) -> Result<(quinn::Endpoint, SocketAddr, String, [u8; 32])> {

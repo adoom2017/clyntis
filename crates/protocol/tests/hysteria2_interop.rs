@@ -54,6 +54,12 @@ fn options(port: u16) -> Options {
         custom_ca_pem: None,
         ech_config_list: None,
         compact: false,
+        fast_open: false,
+        stream_receive_window: None,
+        connection_receive_window: None,
+        cwnd: None,
+        udp_mtu: None,
+        handshake_timeout: clyntis_protocol::hysteria2::DEFAULT_HANDSHAKE_TIMEOUT,
     }
 }
 

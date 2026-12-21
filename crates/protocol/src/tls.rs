@@ -21,11 +21,14 @@ use rand::seq::SliceRandom;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
+    net::SocketAddr,
+    pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    task::{Context, Poll},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Default)]
@@ -195,13 +198,16 @@ pub struct BrowserProfile {
 
 const CHROMIUM_CIPHERS: &str = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
 const FIREFOX_CIPHERS: &str = "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
+const SAFARI_CIPHERS: &str = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES256-SHA:ECDHE-RSA-AES128-SHA:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA:AES128-SHA";
 const CHROMIUM_SIGALGS: &str = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512";
 const FIREFOX_SIGALGS: &str = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:ecdsa_sha1:rsa_pkcs1_sha1";
+const SAFARI_SIGALGS: &str = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:ecdsa_sha1:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1";
 /// TLS group code points used in key-share lists.
 const X25519_MLKEM768: u16 = 0x11ec;
 const X25519: u16 = 29;
 const KEY_SHARES_CHROME: &[u16] = &[0x11ec, 29];
 const KEY_SHARES_FIREFOX: &[u16] = &[0x11ec, 29, 23];
+const KEY_SHARES_SAFARI: &[u16] = &[0x11ec, 29];
 const KEY_SHARES_CLASSIC: &[u16] = &[29, 23];
 const KEY_SHARES_P256_FIRST: &[u16] = &[23, 29];
 const KEY_SHARE_X25519: &[u16] = &[29];
@@ -210,8 +216,9 @@ const FIREFOX_EXTENSIONS: &[u16] = &[
 ];
 const CHROMIUM_TLS13_CIPHERS: &[u16] = &[0x1301, 0x1302, 0x1303];
 const FIREFOX_TLS13_CIPHERS: &[u16] = &[0x1301, 0x1303, 0x1302];
+const ALT_TLS13_CIPHERS: &[u16] = &[0x1302, 0x1301, 0x1303];
 const FIREFOX_DELEGATED_CREDENTIAL_SIGALGS: &[u16] = &[0x0403, 0x0503, 0x0603, 0x0203];
-const SAFARI_EXTENSIONS: &[u16] = &[0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 43, 45];
+const SAFARI_EXTENSIONS: &[u16] = &[0, 23, 65281, 10, 11, 16, 5, 13, 18, 51, 45, 43, 27];
 const CHROMIUM_LEGACY_EXTENSIONS: &[u16] = &[0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 43, 45];
 
 fn profile(kind: TlsFingerprint) -> BrowserProfile {
@@ -264,23 +271,23 @@ fn profile(kind: TlsFingerprint) -> BrowserProfile {
         TlsFingerprint::Safari => (
             "safari",
             "26.4",
-            CHROMIUM_CIPHERS,
-            "X25519:P-256:P-384:P-521",
+            SAFARI_CIPHERS,
+            "X25519MLKEM768:X25519:P-256:P-384:P-521",
             true,
             false,
             false,
-            KEY_SHARES_CLASSIC,
+            KEY_SHARES_SAFARI,
             SAFARI_EXTENSIONS,
         ),
         TlsFingerprint::Ios => (
             "ios",
             "Safari 26.4",
-            CHROMIUM_CIPHERS,
-            "X25519:P-256:P-384:P-521",
+            SAFARI_CIPHERS,
+            "X25519MLKEM768:X25519:P-256:P-384:P-521",
             true,
             false,
             false,
-            KEY_SHARES_CLASSIC,
+            KEY_SHARES_SAFARI,
             SAFARI_EXTENSIONS,
         ),
         TlsFingerprint::_360 => (
@@ -329,10 +336,10 @@ fn profile(kind: TlsFingerprint) -> BrowserProfile {
         ),
         TlsFingerprint::Random => unreachable!(),
     };
-    let sigalgs = if kind == TlsFingerprint::Firefox {
-        FIREFOX_SIGALGS
-    } else {
-        CHROMIUM_SIGALGS
+    let sigalgs = match kind {
+        TlsFingerprint::Firefox => FIREFOX_SIGALGS,
+        TlsFingerprint::Safari | TlsFingerprint::Ios => SAFARI_SIGALGS,
+        _ => CHROMIUM_SIGALGS,
     };
     let certificate_compression = match kind {
         TlsFingerprint::Firefox => &[
@@ -381,9 +388,9 @@ fn profile(kind: TlsFingerprint) -> BrowserProfile {
             "bbaf12e4f0e0a9dee376d9ddbdc25d259f6f714e200ab2780f71c6332ec1d261"
         }
         TlsFingerprint::Safari => {
-            "c35bfbbe9a2e6922623761f28f0c2a5a7d6fef9ea7b7e9f698f13beb19a50fe2"
+            "2c1be1d61a5894dceecf19b118e4e172fdea08e76891d7090b38499856552fac"
         }
-        TlsFingerprint::Ios => "c35bfbbe9a2e6922623761f28f0c2a5a7d6fef9ea7b7e9f698f13beb19a50fe2",
+        TlsFingerprint::Ios => "2c1be1d61a5894dceecf19b118e4e172fdea08e76891d7090b38499856552fac",
         TlsFingerprint::Edge => "6c909d834bd3a689b7b7d61c52963700cb7b1f1ab0b09184261131ebac86636b",
         TlsFingerprint::_360 => "02185a57acbe8c5f282b94b81403320e0d4aa2ea9000ec7da1d54318ce41a4d0",
         TlsFingerprint::Qq => "02185a57acbe8c5f282b94b81403320e0d4aa2ea9000ec7da1d54318ce41a4d0",
@@ -440,18 +447,61 @@ fn randomized_profile() -> BrowserProfile {
 
 fn randomized_profile_with_rng(rng: &mut impl rand::Rng) -> BrowserProfile {
     let mut selected = profile(TlsFingerprint::Randomized);
-    selected.tls.cipher_list = *[CHROMIUM_CIPHERS, FIREFOX_CIPHERS].choose(rng).unwrap();
-    // Key shares must be an ordered subsequence of the supported groups.
-    // Keep each randomized group order paired with its two-share order.
-    let (curves, shares) = *[
-        ("X25519:P-256:P-384", KEY_SHARES_CLASSIC),
-        ("X25519:P-384:P-256", KEY_SHARES_CLASSIC),
-        ("P-256:X25519:P-384", KEY_SHARES_P256_FIRST),
+    selected.tls.cipher_list = *[CHROMIUM_CIPHERS, FIREFOX_CIPHERS, SAFARI_CIPHERS]
+        .choose(rng)
+        .unwrap();
+    selected.tls.tls13_ciphers = *[
+        CHROMIUM_TLS13_CIPHERS,
+        FIREFOX_TLS13_CIPHERS,
+        ALT_TLS13_CIPHERS,
     ]
     .choose(rng)
     .unwrap();
+    selected.tls.sigalgs = *[CHROMIUM_SIGALGS, FIREFOX_SIGALGS, SAFARI_SIGALGS]
+        .choose(rng)
+        .unwrap();
+    // Key shares must be an ordered subsequence of the supported groups.
+    // Include both PQ (X25519MLKEM768) and classic-only group orders.
+    const CURVE_SHARE_OPTIONS: &[(&str, &[&[u16]])] = &[
+        (
+            "X25519MLKEM768:X25519:P-256:P-384",
+            &[KEY_SHARES_CHROME, KEY_SHARE_X25519],
+        ),
+        (
+            "X25519MLKEM768:X25519:P-256:P-384:P-521",
+            &[KEY_SHARES_FIREFOX, KEY_SHARES_SAFARI, KEY_SHARE_X25519],
+        ),
+        (
+            "X25519:P-256:P-384",
+            &[KEY_SHARES_CLASSIC, KEY_SHARE_X25519],
+        ),
+        (
+            "X25519:P-384:P-256",
+            &[KEY_SHARES_CLASSIC, KEY_SHARE_X25519],
+        ),
+        (
+            "P-256:X25519:P-384",
+            &[KEY_SHARES_P256_FIRST, KEY_SHARE_X25519],
+        ),
+    ];
+    let (curves, share_choices) = CURVE_SHARE_OPTIONS.choose(rng).unwrap();
     selected.tls.curves = curves;
-    selected.tls.key_shares = *[shares, KEY_SHARE_X25519].choose(rng).unwrap();
+    selected.tls.key_shares = share_choices.choose(rng).unwrap();
+    selected.tls.grease = rng.gen_bool(0.5);
+    selected.tls.permute_extensions = true;
+    selected.tls.extension_order = &[];
+    const CERT_COMPRESSIONS: &[&[CertificateCompression]] = &[
+        &[],
+        &[CertificateCompression::Zlib],
+        &[CertificateCompression::Brotli],
+        &[CertificateCompression::Zlib, CertificateCompression::Brotli],
+    ];
+    selected.tls.certificate_compression = CERT_COMPRESSIONS.choose(rng).unwrap();
+    selected.tls.ech_grease = rng.gen_bool(0.5);
+    selected.tls.session_ticket = rng.gen_bool(0.5);
+    selected.tls.signed_cert_timestamps = rng.gen_bool(0.75);
+    selected.tls.record_size_limit = if rng.gen_bool(0.3) { 0x4001 } else { 0 };
+    selected.tls.empty_trust_anchors = rng.gen_bool(0.3);
     selected
 }
 
@@ -1492,6 +1542,63 @@ where
         .map_err(|error| classify_client_handshake_error(&error))
 }
 
+/// Direct TLS stream holding an optional REALITY guard without the
+/// per-record yield overhead of `RecordBoundedStream`.
+struct GuardedTlsStream<S> {
+    // Fields drop in declaration order: SSL must go before callback guard state.
+    stream: tokio_boring::SslStream<S>,
+    _reality: Option<crate::reality::RealityGuard>,
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncRead
+    for GuardedTlsStream<S>
+{
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite
+    for GuardedTlsStream<S>
+{
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
+
+type RealityState = (
+    Arc<Mutex<Option<crate::reality::RealityGuard>>>,
+    Arc<RealityVerifyOutcome>,
+);
+
 #[derive(Default)]
 struct RealityVerifyOutcome {
     verified_reality: AtomicBool,
@@ -1510,91 +1617,11 @@ impl SecureConnector {
         self.clock.clone()
     }
 
-    pub async fn connect(&self, stream: BoxStream, config: &TlsConnectConfig) -> Result<BoxStream> {
-        self.connect_with_extras(stream, config, &TlsExtras::default())
-            .await
-    }
-
-    pub async fn connect_with_extras(
+    fn prepare_ssl_with_reality(
         &self,
-        stream: BoxStream,
         config: &TlsConnectConfig,
         extras: &TlsExtras,
-    ) -> Result<BoxStream> {
-        if config.reality.is_some() {
-            return Ok(Box::new(
-                self.connect_xtls_with_extras(stream, config, extras)
-                    .await?,
-            ));
-        }
-        let (ssl, selected) = configure_ssl_with_extras(config, &self.clock, true, extras, None)?;
-        tracing::debug!(
-            tls_profile = selected.name,
-            browser_version = selected.browser_version,
-            "using BoringSSL TLS profile"
-        );
-        let tls = tokio_boring::SslStreamBuilder::new(ssl, DebugStream(stream))
-            .connect()
-            .await
-            .map_err(|error| anyhow::Error::new(classify_upstream_handshake_error(&error)))?;
-        Ok(Box::new(tls))
-    }
-
-    /// Connects verifying the certificate chain but not the server name;
-    /// `names_ok` judges the certificate's DNS names instead. For servers
-    /// whose clients accept names that do not strictly match.
-    pub async fn connect_with_names(
-        &self,
-        stream: BoxStream,
-        config: &TlsConnectConfig,
-        names_ok: impl FnOnce(&[String]) -> bool,
-    ) -> Result<BoxStream> {
-        ensure!(
-            config.verify_cert && config.reality.is_none(),
-            "name checks need a verified chain"
-        );
-        // The chain is still verified against the roots; only the name check
-        // is left to `names_ok`.
-        let (ssl, _) =
-            configure_ssl_with_extras(config, &self.clock, false, &TlsExtras::default(), None)?;
-        let tls = tokio_boring::SslStreamBuilder::new(ssl, DebugStream(stream))
-            .connect()
-            .await
-            .map_err(|error| anyhow::Error::new(classify_upstream_handshake_error(&error)))?;
-        let names = tls
-            .ssl()
-            .peer_certificate()
-            .map(|cert| certificate_names(&cert))
-            .unwrap_or_default();
-        if !names_ok(&names) {
-            return Err(anyhow::Error::new(TlsHandshakeError {
-                kind: TlsHandshakeErrorKind::CertificateInvalid,
-                message: format!(
-                    "TLS handshake failed: certificate names {names:?} do not cover {}",
-                    config.server_name
-                ),
-                io_kind: None,
-                ssl_reasons: Vec::new(),
-            }));
-        }
-        Ok(Box::new(tls))
-    }
-
-    pub async fn connect_xtls(
-        &self,
-        stream: BoxStream,
-        config: &TlsConnectConfig,
-    ) -> Result<RecordStream<BoxStream>> {
-        self.connect_xtls_with_extras(stream, config, &TlsExtras::default())
-            .await
-    }
-
-    pub async fn connect_xtls_with_extras(
-        &self,
-        stream: BoxStream,
-        config: &TlsConnectConfig,
-        extras: &TlsExtras,
-    ) -> Result<RecordStream<BoxStream>> {
+    ) -> Result<(boring::ssl::Ssl, BrowserProfile, Option<RealityState>)> {
         let custom_store = extras
             .custom_ca_pem
             .as_deref()
@@ -1653,35 +1680,145 @@ impl SecureConnector {
             browser_version = selected.browser_version,
             "using BoringSSL TLS profile"
         );
+        Ok((ssl, selected, reality_state))
+    }
+
+    async fn finish_reality_handshake<S>(
+        tls: tokio_boring::SslStream<S>,
+        config: &TlsConnectConfig,
+        reality_state: Option<RealityState>,
+    ) -> Result<(
+        tokio_boring::SslStream<S>,
+        Option<crate::reality::RealityGuard>,
+    )>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let Some((guard_slot, outcome)) = reality_state else {
+            return Ok((tls, None));
+        };
+        let guard = guard_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if outcome.verified_reality.load(Ordering::Acquire) {
+            return Ok((tls, guard));
+        }
+        if outcome.verified_real_ca.load(Ordering::Acquire) {
+            let server_name = normalize_server_name(&config.server_name);
+            tracing::warn!(
+                server_name,
+                "REALITY: received real certificate (potential MITM or redirection)"
+            );
+            let spider_x = guard
+                .as_ref()
+                .map(|g| g.spider_x().to_owned())
+                .unwrap_or_else(|| "/".to_owned());
+            let host = server_name.to_owned();
+            tokio::spawn(crate::reality::spider_fallback(tls, host, spider_x));
+            let jitter_ms = rand::Rng::gen_range(&mut rand::thread_rng(), 50..=200);
+            tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+            return Err(anyhow::Error::new(TlsHandshakeError {
+                kind: TlsHandshakeErrorKind::CertificateInvalid,
+                message: "REALITY: received real certificate (potential MITM or redirection)"
+                    .into(),
+                io_kind: None,
+                ssl_reasons: Vec::new(),
+            }));
+        }
+        Err(anyhow::Error::new(TlsHandshakeError {
+            kind: TlsHandshakeErrorKind::CertificateInvalid,
+            message: "REALITY server authentication rejected".into(),
+            io_kind: None,
+            ssl_reasons: Vec::new(),
+        }))
+    }
+
+    pub async fn connect(&self, stream: BoxStream, config: &TlsConnectConfig) -> Result<BoxStream> {
+        self.connect_with_extras(stream, config, &TlsExtras::default())
+            .await
+    }
+
+    pub async fn connect_with_extras(
+        &self,
+        stream: BoxStream,
+        config: &TlsConnectConfig,
+        extras: &TlsExtras,
+    ) -> Result<BoxStream> {
+        let (ssl, _, reality_state) = self.prepare_ssl_with_reality(config, extras)?;
+        let tls = tokio_boring::SslStreamBuilder::new(ssl, DebugStream(stream))
+            .connect()
+            .await
+            .map_err(|error| anyhow::Error::new(classify_upstream_handshake_error(&error)))?;
+        let (tls, guard) = Self::finish_reality_handshake(tls, config, reality_state).await?;
+        if guard.is_some() {
+            Ok(Box::new(GuardedTlsStream {
+                stream: tls,
+                _reality: guard,
+            }))
+        } else {
+            Ok(Box::new(tls))
+        }
+    }
+
+    /// Connects verifying the certificate chain but not the server name;
+    /// `names_ok` judges the certificate's DNS names instead. For servers
+    /// whose clients accept names that do not strictly match.
+    pub async fn connect_with_names(
+        &self,
+        stream: BoxStream,
+        config: &TlsConnectConfig,
+        names_ok: impl FnOnce(&[String]) -> bool,
+    ) -> Result<BoxStream> {
+        ensure!(
+            config.verify_cert && config.reality.is_none(),
+            "name checks need a verified chain"
+        );
+        // The chain is still verified against the roots; only the name check
+        // is left to `names_ok`.
+        let (ssl, _) =
+            configure_ssl_with_extras(config, &self.clock, false, &TlsExtras::default(), None)?;
+        let tls = tokio_boring::SslStreamBuilder::new(ssl, DebugStream(stream))
+            .connect()
+            .await
+            .map_err(|error| anyhow::Error::new(classify_upstream_handshake_error(&error)))?;
+        let names = tls
+            .ssl()
+            .peer_certificate()
+            .map(|cert| certificate_names(&cert))
+            .unwrap_or_default();
+        if !names_ok(&names) {
+            return Err(anyhow::Error::new(TlsHandshakeError {
+                kind: TlsHandshakeErrorKind::CertificateInvalid,
+                message: format!(
+                    "TLS handshake failed: certificate names {names:?} do not cover {}",
+                    config.server_name
+                ),
+                io_kind: None,
+                ssl_reasons: Vec::new(),
+            }));
+        }
+        Ok(Box::new(tls))
+    }
+
+    pub async fn connect_xtls(
+        &self,
+        stream: BoxStream,
+        config: &TlsConnectConfig,
+    ) -> Result<RecordStream<BoxStream>> {
+        self.connect_xtls_with_extras(stream, config, &TlsExtras::default())
+            .await
+    }
+
+    pub async fn connect_xtls_with_extras(
+        &self,
+        stream: BoxStream,
+        config: &TlsConnectConfig,
+        extras: &TlsExtras,
+    ) -> Result<RecordStream<BoxStream>> {
+        let (ssl, _, reality_state) = self.prepare_ssl_with_reality(config, extras)?;
         let tls = tokio_boring::SslStreamBuilder::new(ssl, RecordBoundedStream::new(stream))
             .connect()
             .await
             .map_err(|error| anyhow::anyhow!("TLS handshake failed: {error}"))?;
-        let guard = if let Some((guard_slot, outcome)) = reality_state {
-            let guard = guard_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if outcome.verified_reality.load(Ordering::Acquire) {
-                guard
-            } else if outcome.verified_real_ca.load(Ordering::Acquire) {
-                let server_name = normalize_server_name(&config.server_name);
-                tracing::warn!(
-                    server_name,
-                    "REALITY: received real certificate (potential MITM or redirection)"
-                );
-                let spider_x = guard
-                    .as_ref()
-                    .map(|g| g.spider_x().to_owned())
-                    .unwrap_or_else(|| "/".to_owned());
-                let host = server_name.to_owned();
-                tokio::spawn(crate::reality::spider_fallback(tls, host, spider_x));
-                let jitter_ms = rand::Rng::gen_range(&mut rand::thread_rng(), 50..=200);
-                tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
-                anyhow::bail!("REALITY: received real certificate (potential MITM or redirection)");
-            } else {
-                anyhow::bail!("REALITY server authentication rejected");
-            }
-        } else {
-            None
-        };
+        let (tls, guard) = Self::finish_reality_handshake(tls, config, reality_state).await?;
         Ok(RecordStream::tls(tls, guard))
     }
 }
@@ -1763,6 +1900,164 @@ pub async fn connect_with_extras(
     SecureConnector::new(clock)
         .connect_with_extras(stream, config, extras)
         .await
+}
+
+const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Sends a single DNS-over-HTTP/2 (DoH2, RFC 8484) POST query over TLS with
+/// ALPN `"h2"`.
+#[allow(clippy::too_many_arguments)]
+pub async fn query_doh2(
+    addrs: &[SocketAddr],
+    server_name: &str,
+    authority: &str,
+    path: &str,
+    query: &[u8],
+    timeout: Duration,
+    insecure: bool,
+    custom_ca: Option<&[u8]>,
+    ech_config: Option<&[u8]>,
+    hooks: &dyn clyntis_platform::PlatformHooks,
+    clock: Arc<Clock>,
+) -> Result<Vec<u8>> {
+    ensure!(!addrs.is_empty(), "no DoH2 server address");
+    ensure!(
+        !query.is_empty() && query.len() <= MAX_DNS_MESSAGE,
+        "invalid DNS query length"
+    );
+    let normalized_path = if path.is_empty() {
+        "/dns-query".to_owned()
+    } else if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    let tls_config = TlsConnectConfig {
+        server_name: server_name.to_owned(),
+        alpn: vec!["h2".to_owned()],
+        verify_cert: !insecure,
+        fingerprint: TlsFingerprint::Chrome,
+        reality: None,
+    };
+    let extras = TlsExtras {
+        pin_sha256: None,
+        custom_ca_pem: custom_ca.map(ToOwned::to_owned),
+        ech_config_list: ech_config.map(ToOwned::to_owned),
+    };
+    tokio::time::timeout(timeout, async {
+        let mut last_err = anyhow::anyhow!("no DoH2 server address");
+        let mut connected = None;
+        for &addr in addrs.iter().take(4) {
+            let tcp = match clyntis_platform::tcp_connect(addr, hooks).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    last_err = err.context("DoH2 TCP connect");
+                    continue;
+                }
+            };
+            let (ssl, _) = match configure_ssl_with_extras(&tls_config, &clock, true, &extras, None)
+            {
+                Ok(built) => built,
+                Err(err) => {
+                    last_err = err;
+                    continue;
+                }
+            };
+            let tls = match tokio_boring::SslStreamBuilder::new(ssl, DebugStream(tcp))
+                .connect()
+                .await
+            {
+                Ok(stream) => stream,
+                Err(err) => {
+                    last_err = anyhow::Error::new(classify_upstream_handshake_error(&err));
+                    continue;
+                }
+            };
+            if tls.ssl().selected_alpn_protocol() != Some(b"h2") {
+                last_err = anyhow::anyhow!("DoH2 server did not negotiate ALPN h2");
+                continue;
+            }
+            connected = Some(tls);
+            break;
+        }
+        let tls = match connected {
+            Some(stream) => stream,
+            None => return Err(last_err),
+        };
+        let (sender, connection) = h2::client::handshake(tls)
+            .await
+            .context("DoH2 HTTP/2 handshake")?;
+        let _driver = AbortOnDrop(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
+        let mut sender = sender
+            .ready()
+            .await
+            .context("DoH2 HTTP/2 sender readiness")?;
+        let request = http::Request::post(format!("https://{authority}{normalized_path}"))
+            .header(http::header::CONTENT_TYPE, "application/dns-message")
+            .header(http::header::ACCEPT, "application/dns-message")
+            .header(http::header::CONTENT_LENGTH, query.len().to_string())
+            .body(())?;
+        let (response_fut, mut send_stream) = sender
+            .send_request(request, false)
+            .context("DoH2 send request")?;
+        let mut offset = 0usize;
+        while offset < query.len() {
+            let remaining = query.len() - offset;
+            send_stream.reserve_capacity(remaining);
+            let cap = loop {
+                if send_stream.capacity() > 0 {
+                    break send_stream.capacity().min(remaining);
+                }
+                match std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await {
+                    Some(Ok(_)) => {}
+                    Some(Err(err)) => {
+                        return Err(anyhow::Error::new(err).context("DoH2 send capacity"));
+                    }
+                    None => anyhow::bail!("DoH2 send stream closed unexpectedly"),
+                }
+            };
+            let end = offset + cap;
+            let eos = end == query.len();
+            send_stream
+                .send_data(bytes::Bytes::copy_from_slice(&query[offset..end]), eos)
+                .context("DoH2 send body")?;
+            offset = end;
+        }
+        let response = response_fut.await.context("DoH2 response")?;
+        ensure!(
+            response.status() == http::StatusCode::OK,
+            "DoH2 server returned HTTP {}",
+            response.status()
+        );
+        let mut body = response.into_body();
+        let mut resp = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.context("DoH2 read body")?;
+            ensure!(
+                resp.len() + chunk.len() <= MAX_DNS_MESSAGE,
+                "DoH2 response exceeds DNS size limit"
+            );
+            resp.extend_from_slice(&chunk);
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        ensure!(
+            resp.len() >= 12,
+            "DoH2 response too short ({} bytes)",
+            resp.len()
+        );
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("DoH2 query timed out"))?
 }
 
 #[cfg(test)]
@@ -1981,9 +2276,29 @@ mod tests {
         use rand::SeedableRng;
         let mut rng = rand::rngs::StdRng::seed_from_u64(0);
         let mut combinations = std::collections::BTreeSet::new();
-        for _ in 0..128 {
+        let mut ciphers = std::collections::BTreeSet::new();
+        let mut tls13_orders = std::collections::BTreeSet::new();
+        let mut grease_values = std::collections::BTreeSet::new();
+        let mut extension_variants = std::collections::BTreeSet::new();
+        let mut saw_pq = false;
+        let mut saw_classic_only = false;
+        for _ in 0..256 {
             let selected = randomized_profile_with_rng(&mut rng);
             combinations.insert((selected.tls.curves, selected.tls.key_shares));
+            ciphers.insert(selected.tls.cipher_list);
+            tls13_orders.insert(selected.tls.tls13_ciphers);
+            grease_values.insert(selected.tls.grease);
+            extension_variants.insert((
+                selected.tls.certificate_compression.len(),
+                selected.tls.ech_grease,
+                selected.tls.session_ticket,
+                selected.tls.record_size_limit,
+            ));
+            if selected.tls.curves.contains("X25519MLKEM768") {
+                saw_pq = true;
+            } else {
+                saw_classic_only = true;
+            }
             for quic in [false, true] {
                 let connector =
                     build_connector(&selected, &["h3".into()], false, false, None, None).unwrap();
@@ -2007,9 +2322,93 @@ mod tests {
         }
         assert_eq!(
             combinations.len(),
-            6,
-            "exercise all three group orders and both share choices"
+            11,
+            "exercise all PQ and classic group orders and key-share choices"
         );
+        assert_eq!(
+            ciphers.len(),
+            3,
+            "exercise Chromium, Firefox, Safari cipher lists"
+        );
+        assert_eq!(
+            tls13_orders.len(),
+            3,
+            "exercise multiple TLS 1.3 cipher orders"
+        );
+        assert_eq!(grease_values.len(), 2, "exercise GREASE on and off");
+        assert!(
+            extension_variants.len() >= 8,
+            "exercise varied extension sets, got {}",
+            extension_variants.len()
+        );
+        assert!(saw_pq && saw_classic_only);
+    }
+
+    #[tokio::test]
+    async fn safari_and_ios_client_hello_match_authentic_profile() {
+        for fingerprint in [TlsFingerprint::Safari, TlsFingerprint::Ios] {
+            let hello = capture(fingerprint).await;
+            let ciphers: Vec<u16> = hello
+                .ciphers
+                .iter()
+                .copied()
+                .filter(|v| !grease(*v))
+                .collect();
+            assert_eq!(
+                ciphers,
+                [
+                    0x1301, 0x1302, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a,
+                    0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035, 0x002f,
+                ],
+                "{fingerprint:?} must use authentic Safari cipher list"
+            );
+            let ext_ids: Vec<u16> = hello
+                .extensions
+                .iter()
+                .map(|(kind, _)| *kind)
+                .filter(|kind| !grease(*kind))
+                .collect();
+            assert_eq!(ext_ids, SAFARI_EXTENSIONS, "{fingerprint:?}");
+            assert!(
+                ext_ids.contains(&27),
+                "Safari must advertise compress_certificate (27)"
+            );
+            assert!(
+                !ext_ids.contains(&35),
+                "Safari must omit disabled session_ticket (35)"
+            );
+            assert_eq!(
+                hello.extension(27),
+                [2, 0, 1],
+                "Safari zlib cert compression"
+            );
+            let groups: Vec<u16> = u16s(&hello.extension(10)[2..])
+                .into_iter()
+                .filter(|v| !grease(*v))
+                .collect();
+            assert_eq!(groups, [0x11ec, 29, 23, 24, 25]);
+            let shares = hello.extension(51);
+            let mut offset = 2;
+            let mut key_shares = Vec::new();
+            while offset + 4 <= shares.len() {
+                let group = u16::from_be_bytes([shares[offset], shares[offset + 1]]);
+                let len = u16::from_be_bytes([shares[offset + 2], shares[offset + 3]]) as usize;
+                if !grease(group) {
+                    key_shares.push((group, len));
+                }
+                offset += 4 + len;
+            }
+            assert_eq!(key_shares, [(0x11ec, 1216), (29, 32)]);
+            let sigalgs = u16s(&hello.extension(13)[2..]);
+            assert!(
+                sigalgs.contains(&0x0603),
+                "Safari sigalgs must include ecdsa_secp521r1_sha512"
+            );
+            assert!(
+                sigalgs.contains(&0x0203),
+                "Safari sigalgs must include ecdsa_sha1"
+            );
+        }
     }
 
     #[test]
@@ -2908,6 +3307,211 @@ mod tests {
         assert_eq!(extras.pin_sha256.unwrap()[0], 0xaa);
         assert!(String::from_utf8_lossy(extras.custom_ca_pem.as_deref().unwrap()).contains("FILE"));
         assert_eq!(extras.ech_config_list.as_deref(), Some(&[1, 2, 3, 4][..]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_vision_reality_connect_preserves_structured_errors_and_spider_fallback()
+    -> Result<()> {
+        // 1. Forged cert fails mid-handshake with structured TlsHandshakeError::CertificateInvalid.
+        let server = test_acceptor("forged-direct.example", |b| {
+            b.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+            Ok(())
+        })?;
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let accept = tokio::spawn(async move { accept_classified(&server, peer).await });
+
+        let config = TlsConnectConfig {
+            server_name: "forged-direct.example".into(),
+            alpn: vec!["h2".into()],
+            verify_cert: true,
+            fingerprint: TlsFingerprint::Chrome,
+            reality: Some(clyntis_config::Reality {
+                public_key: "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM".into(),
+                short_id: "01020304".into(),
+                ..Default::default()
+            }),
+        };
+        let err = SecureConnector::default()
+            .connect(Box::new(client), &config)
+            .await
+            .err()
+            .expect("forged cert must fail mid-handshake");
+        let classified = err
+            .downcast_ref::<TlsHandshakeError>()
+            .expect("non-Vision REALITY must preserve structured TlsHandshakeError");
+        assert_eq!(classified.kind, TlsHandshakeErrorKind::CertificateInvalid);
+        let server_err = accept.await?.expect_err("server must see alert");
+        assert_eq!(server_err.kind, ClientTlsErrorKind::CertificateRefused);
+
+        // 2. CA-valid decoy cert completes direct SslStream handshake, runs spiderX,
+        //    and returns structured TlsHandshakeError::CertificateInvalid.
+        let (decoy_server, ca_pem, _) = ca_signed_server("decoy-direct.example")?;
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut tls = tokio_boring::accept(&decoy_server, peer).await.unwrap();
+            let mut req = vec![0u8; 1024];
+            let n = tls.read(&mut req).await.unwrap();
+            let text = String::from_utf8_lossy(&req[..n]).into_owned();
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut tls,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )
+            .await;
+            let _ = tokio::io::AsyncWriteExt::flush(&mut tls).await;
+            text
+        });
+        let decoy_cfg = TlsConnectConfig {
+            server_name: "decoy-direct.example".into(),
+            alpn: vec!["http/1.1".into()],
+            verify_cert: true,
+            fingerprint: TlsFingerprint::Safari,
+            reality: Some(clyntis_config::Reality {
+                public_key: "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM".into(),
+                short_id: "01020304".into(),
+                spider_x: Some("/direct-spider".into()),
+                ..Default::default()
+            }),
+        };
+        let extras = TlsExtras {
+            custom_ca_pem: Some(ca_pem.into_bytes()),
+            ..Default::default()
+        };
+        let err = SecureConnector::default()
+            .connect_with_extras(Box::new(client), &decoy_cfg, &extras)
+            .await
+            .err()
+            .expect("CA-valid non-REALITY cert must return error");
+        let classified = err
+            .downcast_ref::<TlsHandshakeError>()
+            .expect("spiderX fallback error must be structured TlsHandshakeError");
+        assert_eq!(classified.kind, TlsHandshakeErrorKind::CertificateInvalid);
+        assert!(classified.message.contains("received real certificate"));
+        let spider_req = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("spiderX request timed out")?;
+        assert!(spider_req.starts_with("GET /direct-spider HTTP/1.1\r\n"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn query_doh2_end_to_end_over_localhost_http2() -> Result<()> {
+        use boring::ssl::AlpnError;
+
+        let ca_key = rcgen::KeyPair::generate()?;
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "DoH2 Test Root CA");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key)?;
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+        let leaf_key = rcgen::KeyPair::generate()?;
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["doh2.example".into()])?;
+        leaf_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "doh2.example");
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer)?;
+        let x509 = X509::from_der(leaf_cert.der().as_ref())?;
+        let pkey = PKey::private_key_from_pkcs8(&leaf_key.serialize_der())?;
+        let ca_pem =
+            pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, ca_cert.der())?;
+
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+        builder.set_certificate(&x509)?;
+        builder.set_private_key(&pkey)?;
+        builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+        builder.set_alpn_select_callback(|_, client| {
+            let mut off = 0;
+            while off < client.len() {
+                let len = usize::from(client[off]);
+                let proto = &client[off + 1..off + 1 + len];
+                if proto == b"h2" {
+                    return Ok(proto);
+                }
+                off += 1 + len;
+            }
+            Err(AlpnError::NOACK)
+        });
+        let acceptor = builder.build();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let query = vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        let expected_resp = vec![
+            0x00, 0x00, 0x81, 0x80, 0x00, 0x01, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1,
+        ];
+        let q_clone = query.clone();
+        let r_clone = expected_resp.clone();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = tokio_boring::accept(&acceptor, tcp).await.unwrap();
+            let mut h2_conn = h2::server::handshake(tls).await.unwrap();
+            let mut handler = None;
+            while let Some(req) = h2_conn.accept().await {
+                let (req, mut respond) = req.unwrap();
+                let q = q_clone.clone();
+                let r = r_clone.clone();
+                handler = Some(tokio::spawn(async move {
+                    assert_eq!(req.method(), http::Method::POST);
+                    assert_eq!(req.uri().path(), "/dns-query");
+                    assert_eq!(
+                        req.headers()[http::header::CONTENT_TYPE],
+                        "application/dns-message"
+                    );
+                    assert_eq!(
+                        req.headers()[http::header::ACCEPT],
+                        "application/dns-message"
+                    );
+                    let mut body_stream = req.into_body();
+                    let mut received = Vec::new();
+                    while let Some(chunk) = body_stream.data().await {
+                        let chunk = chunk.unwrap();
+                        received.extend_from_slice(&chunk);
+                        let _ = body_stream.flow_control().release_capacity(chunk.len());
+                    }
+                    assert_eq!(received, q);
+                    let resp = http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, "application/dns-message")
+                        .body(())
+                        .unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    send.send_data(bytes::Bytes::copy_from_slice(&r), true)
+                        .unwrap();
+                }));
+            }
+            if let Some(h) = handler {
+                h.await.unwrap();
+            }
+        });
+
+        #[derive(Debug)]
+        struct TestHooks;
+        impl clyntis_platform::PlatformHooks for TestHooks {
+            fn protect_socket(&self, _: &socket2::Socket) -> Result<()> {
+                Ok(())
+            }
+        }
+        let hooks = TestHooks;
+        let got = query_doh2(
+            &[addr],
+            "doh2.example",
+            "doh2.example",
+            "/dns-query",
+            &query,
+            Duration::from_secs(5),
+            false,
+            Some(ca_pem.as_bytes()),
+            None,
+            &hooks,
+            Arc::new(Clock::default()),
+        )
+        .await?;
+        assert_eq!(got, expected_resp);
+        server_task.await?;
         Ok(())
     }
 }

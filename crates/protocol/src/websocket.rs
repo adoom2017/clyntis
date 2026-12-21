@@ -80,6 +80,46 @@ fn split_ed(path: &str, configured: usize, header: &str) -> (String, usize, Stri
     (path.to_owned(), max, name)
 }
 
+fn build_upgrade_request(
+    path: &str,
+    host: &str,
+    raw: bool,
+    key: &str,
+    early_header: &str,
+    extra_headers: &[(String, String)],
+    early: &[u8],
+) -> String {
+    let mut target_path = path.to_owned();
+    let encoded = if early.is_empty() {
+        String::new()
+    } else {
+        URL_SAFE_NO_PAD.encode(early)
+    };
+    if !early.is_empty() && early_header.is_empty() {
+        target_path.push_str(&encoded);
+    }
+    let mut request = format!(
+        "GET {target_path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+    );
+    if !raw {
+        request.push_str(&format!(
+            "Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+        ));
+    }
+    if !early.is_empty() && !early_header.is_empty() {
+        request.push_str(&format!("{early_header}: {encoded}\r\n"));
+    }
+    for (name, value) in extra_headers {
+        if !early.is_empty() && !early_header.is_empty() && name.eq_ignore_ascii_case(early_header)
+        {
+            continue;
+        }
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request
+}
+
 pub async fn connect(
     mut stream: BoxStream,
     authority: &str,
@@ -97,24 +137,31 @@ pub async fn connect(
         !authority.contains(['\r', '\n']),
         "invalid WebSocket authority"
     );
-    let (mut path, max_early, early_header) = split_ed(
+    let raw = options.v2ray_http_upgrade;
+    let (mut path, mut max_early, mut early_header) = split_ed(
         &options.path,
         options.max_early_data,
         &options.early_data_header_name,
     );
+    if raw {
+        // v2ray-http-upgrade carries raw post-header fast-open only and never
+        // base64-encodes early data into Sec-WebSocket-Protocol or the path.
+        max_early = 0;
+        early_header.clear();
+    }
     if path.is_empty() {
         path.push('/');
     }
-    let consumed = early.len().min(max_early);
-    let encoded = URL_SAFE_NO_PAD.encode(&early[..consumed]);
-    if consumed > 0 && early_header.is_empty() {
-        path.push_str(&encoded);
+    if max_early > 0 && !early_header.is_empty() {
+        ensure!(
+            !early_header.contains(['\r', '\n', ':']),
+            "invalid WebSocket early-data header"
+        );
     }
 
     let mut nonce = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut nonce);
     let key = STANDARD.encode(nonce);
-    let raw = options.v2ray_http_upgrade;
     for (name, value) in &options.headers {
         ensure!(
             !name.contains(['\r', '\n', ':']) && !value.contains(['\r', '\n']),
@@ -127,44 +174,56 @@ pub async fn connect(
         .find(|(name, _)| name.eq_ignore_ascii_case("host"))
         .map(|(_, value)| value.as_str())
         .unwrap_or(authority);
-    let mut request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
-    );
-    if !raw {
-        request.push_str(&format!(
-            "Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
-        ));
-    }
-    if consumed > 0 && !early_header.is_empty() {
-        ensure!(
-            !early_header.contains(['\r', '\n', ':']),
-            "invalid WebSocket early-data header"
-        );
-        request.push_str(&format!("{early_header}: {encoded}\r\n"));
-    }
-    for (name, value) in &options.headers {
-        if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("connection")
-            || name.eq_ignore_ascii_case("upgrade")
-            || (!raw
-                && (name.eq_ignore_ascii_case("sec-websocket-key")
-                    || name.eq_ignore_ascii_case("sec-websocket-version")))
-            || (consumed > 0 && name.eq_ignore_ascii_case(&early_header))
-        {
-            continue;
-        }
-        request.push_str(&format!("{name}: {value}\r\n"));
-    }
-    request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).await?;
-    stream.flush().await?;
-
+    let extra_headers: Vec<(String, String)> = options
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            !(name.eq_ignore_ascii_case("host")
+                || name.eq_ignore_ascii_case("connection")
+                || name.eq_ignore_ascii_case("upgrade")
+                || (!raw
+                    && (name.eq_ignore_ascii_case("sec-websocket-key")
+                        || name.eq_ignore_ascii_case("sec-websocket-version"))))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let expected = if raw {
         None
     } else {
         let digest = Sha1::digest(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
         Some(STANDARD.encode(digest))
     };
+
+    // Standard WebSocket deferred 0-RTT early data: when initial early data does
+    // not fill `max_early`, defer emitting the HTTP Upgrade until the first
+    // application write so initial header + first payload travel together in 1 RTT.
+    if !raw && max_early > 0 && early.len() < max_early {
+        let mut ws = WsStream::new(stream, false, expected);
+        ws.deferred = Some(DeferredUpgrade {
+            path,
+            host: host.to_owned(),
+            key,
+            early_header,
+            extra_headers,
+            max_early,
+            initial_early: early.to_vec(),
+        });
+        return Ok((Box::new(ws), early.len()));
+    }
+
+    let consumed = early.len().min(max_early);
+    let request = build_upgrade_request(
+        &path,
+        host,
+        raw,
+        &key,
+        &early_header,
+        &extra_headers,
+        &early[..consumed],
+    );
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
+
     let fast = options.v2ray_http_upgrade_fast_open;
     let mut ws = WsStream::new(stream, raw, expected);
     if !fast {
@@ -173,11 +232,22 @@ pub async fn connect(
     Ok((Box::new(ws), consumed))
 }
 
+struct DeferredUpgrade {
+    path: String,
+    host: String,
+    key: String,
+    early_header: String,
+    extra_headers: Vec<(String, String)>,
+    max_early: usize,
+    initial_early: Vec<u8>,
+}
+
 pub struct WsStream {
     inner: BoxStream,
     raw: bool,
     expected_accept: Option<String>,
     upgraded: bool,
+    deferred: Option<DeferredUpgrade>,
     incoming: Vec<u8>,
     payload: Vec<u8>,
     payload_at: usize,
@@ -193,6 +263,7 @@ impl WsStream {
             raw,
             expected_accept,
             upgraded: false,
+            deferred: None,
             incoming: vec![],
             payload: vec![],
             payload_at: 0,
@@ -200,6 +271,28 @@ impl WsStream {
             outgoing_at: 0,
             closed: false,
         }
+    }
+    fn materialize_deferred(&mut self, extra_early: &[u8]) -> usize {
+        let Some(deferred) = self.deferred.take() else {
+            return 0;
+        };
+        let room = deferred
+            .max_early
+            .saturating_sub(deferred.initial_early.len());
+        let take = extra_early.len().min(room);
+        let mut combined = deferred.initial_early;
+        combined.extend_from_slice(&extra_early[..take]);
+        let request = build_upgrade_request(
+            &deferred.path,
+            &deferred.host,
+            false,
+            &deferred.key,
+            &deferred.early_header,
+            &deferred.extra_headers,
+            &combined,
+        );
+        self.outgoing.extend_from_slice(request.as_bytes());
+        take
     }
     async fn read_upgrade(&mut self) -> Result<()> {
         while !self.upgraded {
@@ -390,6 +483,9 @@ impl AsyncRead for WsStream {
         }
         let mut frames = 0;
         loop {
+            if self.deferred.is_some() {
+                self.materialize_deferred(&[]);
+            }
             // Drive buffered writes and control replies even on download-only
             // streams. A blocked writer must not prevent reading the peer.
             let flushed = self.flush_outgoing(cx);
@@ -476,13 +572,22 @@ impl AsyncWrite for WsStream {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        ready!(self.flush_outgoing(cx))?;
         if self.closed {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if bytes.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if self.deferred.is_some() {
+            let take = self.materialize_deferred(bytes);
+            if let Poll::Ready(Err(error)) = self.flush_outgoing(cx) {
+                return Poll::Ready(Err(error));
+            }
+            if take > 0 {
+                return Poll::Ready(Ok(take));
+            }
+        }
+        ready!(self.flush_outgoing(cx))?;
         if self.raw {
             return Pin::new(&mut self.inner).poll_write(cx, bytes);
         }
@@ -497,9 +602,15 @@ impl AsyncWrite for WsStream {
         Poll::Ready(Ok(n))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.deferred.is_some() {
+            self.materialize_deferred(&[]);
+        }
         self.flush_outgoing(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.deferred.is_some() {
+            self.materialize_deferred(&[]);
+        }
         ready!(self.flush_outgoing(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
@@ -903,5 +1014,180 @@ mod tests {
             split_ed("/ws?ed=abc&token=1", 512, "X-ED"),
             ("/ws?ed=abc&token=1".into(), 512, "X-ED".into())
         );
+    }
+
+    #[tokio::test]
+    async fn http_upgrade_ignores_base64_early_data_and_ed_query() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let headers = read_headers(&mut server).await;
+            assert!(
+                headers.starts_with("GET /upgrade?token=1 HTTP/1.1\r\n"),
+                "unexpected request line: {headers}"
+            );
+            assert!(!headers.contains("Sec-WebSocket-Key"));
+            assert!(!headers.contains("Sec-WebSocket-Protocol"));
+            let mut raw_payload = [0u8; 9];
+            server.read_exact(&mut raw_payload).await.unwrap();
+            assert_eq!(&raw_payload, b"vless-hdr");
+            server
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let options = clyntis_config::WsOptions {
+            path: "/upgrade?token=1&ed=2048".into(),
+            max_early_data: 2048,
+            early_data_header_name: "Sec-WebSocket-Protocol".into(),
+            v2ray_http_upgrade: true,
+            v2ray_http_upgrade_fast_open: true,
+            ..Default::default()
+        };
+        let (mut stream, consumed) =
+            connect(Box::new(client), "example.com", &options, b"vless-hdr")
+                .await
+                .unwrap();
+        assert_eq!(
+            consumed, 0,
+            "http-upgrade must not consume base64 early data"
+        );
+        stream.write_all(b"vless-hdr").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deferred_0rtt_packs_initial_and_first_app_write_into_upgrade() {
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        let options = clyntis_config::WsOptions {
+            path: "/ws?ed=16".into(),
+            ..Default::default()
+        };
+        let (mut stream, consumed) =
+            connect(Box::new(client), "example.com", &options, b"vless-hdr")
+                .await
+                .unwrap();
+        assert_eq!(consumed, 9);
+
+        // No HTTP Upgrade bytes should be emitted before the first application write.
+        let mut probe = [0u8; 1];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                server.read(&mut probe),
+            )
+            .await
+            .is_err(),
+            "deferred 0-RTT must wait for first application write"
+        );
+
+        let server_task = tokio::spawn(async move {
+            let headers = read_headers(&mut server).await;
+            assert!(headers.starts_with("GET /ws HTTP/1.1\r\n"));
+            let encoded = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Protocol: "))
+                .expect("Sec-WebSocket-Protocol early-data header missing");
+            let decoded = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+            // 9 bytes initial ("vless-hdr") + 7 bytes of first write ("client-") = 16 bytes max_early.
+            assert_eq!(decoded, b"vless-hdrclient-");
+            let key = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap();
+            let accept = STANDARD.encode(Sha1::digest(
+                format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+            ));
+            server
+                .write_all(
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            // Remainder beyond max_early arrives in a masked binary frame.
+            let tail = read_masked_binary(&mut server).await;
+            assert_eq!(tail, b"hello-tail");
+            server.write_all(b"\x82\x04pong").await.unwrap();
+        });
+
+        stream.write_all(b"client-hello-tail").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deferred_0rtt_fallback_on_read_and_flush_before_write() {
+        // 1. poll_read before any write flushes deferred upgrade with initial early data.
+        let (client, mut server) = tokio::io::duplex(4096);
+        let options = clyntis_config::WsOptions {
+            path: "/ws".into(),
+            max_early_data: 64,
+            early_data_header_name: "Sec-WebSocket-Protocol".into(),
+            ..Default::default()
+        };
+        let (mut stream, consumed) = connect(Box::new(client), "example.com", &options, b"init")
+            .await
+            .unwrap();
+        assert_eq!(consumed, 4);
+        let server_task = tokio::spawn(async move {
+            let headers = read_headers(&mut server).await;
+            let encoded = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Protocol: "))
+                .unwrap();
+            assert_eq!(URL_SAFE_NO_PAD.decode(encoded).unwrap(), b"init");
+            let key = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap();
+            let accept = STANDARD.encode(Sha1::digest(
+                format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+            ));
+            server
+                .write_all(
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            server.write_all(b"\x82\x05hello").await.unwrap();
+        });
+        let mut buf = [0u8; 5];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            stream.read_exact(&mut buf),
+        )
+        .await
+        .expect("poll_read on deferred 0-RTT deadlocked")
+        .unwrap();
+        assert_eq!(&buf, b"hello");
+        server_task.await.unwrap();
+
+        // 2. poll_flush before any write flushes deferred upgrade immediately.
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (mut stream, _) = connect(Box::new(client), "example.com", &options, b"only")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let headers =
+            tokio::time::timeout(std::time::Duration::from_secs(1), read_headers(&mut server))
+                .await
+                .expect("poll_flush did not emit deferred upgrade");
+        let encoded = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("Sec-WebSocket-Protocol: "))
+            .unwrap();
+        assert_eq!(URL_SAFE_NO_PAD.decode(encoded).unwrap(), b"only");
     }
 }

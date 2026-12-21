@@ -16,15 +16,18 @@ use clyntis_config::Proxy;
 use rand::{Rng, distributions::Alphanumeric};
 use std::{
     collections::HashMap,
+    io,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU16, AtomicU32, Ordering},
     },
+    task::{Context as TaskContext, Poll, ready},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     sync::mpsc,
     task::JoinHandle,
 };
@@ -35,6 +38,11 @@ const TCP_REQUEST: u64 = 0x401;
 const AUTH_OK: u16 = 233;
 /// Queued UDP packets per session before new ones are dropped.
 const SESSION_QUEUE: usize = 64;
+/// Maximum QUIC UDP payload size accepted by quinn (RFC 9000 / IPv4 UDP limit).
+const MAX_QUIC_UDP_MTU: u16 = 65527;
+/// Per-address QUIC + HTTP/3 handshake timeout so a blackholed first IP fails
+/// over cleanly within `Core::dial`'s 20 s outer timeout.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Everything needed to reach one Hysteria2 server.
 #[derive(Clone)]
@@ -66,12 +74,30 @@ pub struct Options {
     /// Smaller QUIC windows for hosts with a tight memory limit (the iOS
     /// packet tunnel is killed above ~50 MiB).
     pub compact: bool,
+    /// Return TCP streams immediately after writing `TCPRequest` and lazily
+    /// validate `TCPResponse` on the first `poll_read`.
+    pub fast_open: bool,
+    /// Optional per-stream QUIC receive window in bytes.
+    pub stream_receive_window: Option<u64>,
+    /// Optional connection-level QUIC receive window in bytes.
+    pub connection_receive_window: Option<u64>,
+    /// Optional initial congestion window in packets.
+    pub cwnd: Option<u64>,
+    /// Optional QUIC UDP MTU in bytes (clamped to `1200..=65527`).
+    pub udp_mtu: Option<u16>,
+    /// Per-address handshake timeout in the multi-IP failover loop.
+    pub handshake_timeout: Duration,
 }
 impl Options {
     /// `fingerprint` is the profile's `global-client-fingerprint`, which the
     /// proxy's `client-fingerprint` overrides.
     pub fn from_proxy(proxy: &Proxy, addresses: Vec<IpAddr>, fingerprint: &str) -> Result<Self> {
-        let ports = clyntis_config::port_list(proxy)?;
+        let mut ports = clyntis_config::port_list(proxy)?;
+        if ports.is_empty() || ports[0] == 0 {
+            let effective = proxy.effective_port();
+            ensure!(effective > 0, "port must be 1..65535");
+            ports = vec![effective];
+        }
         let server_name = proxy
             .sni
             .clone()
@@ -84,6 +110,26 @@ impl Options {
             proxy.password.clone()
         };
         let tls_extras = crate::tls::TlsExtras::from_proxy(proxy)?;
+        let legacy_recv_window = proxy
+            .recv_window
+            .as_ref()
+            .map(parse_window_value)
+            .transpose()?
+            .flatten();
+        let legacy_recv_window_conn = proxy
+            .recv_window_conn
+            .as_ref()
+            .map(parse_window_value)
+            .transpose()?
+            .flatten();
+        let stream_receive_window = proxy
+            .max_stream_receive_window
+            .or(proxy.initial_stream_receive_window)
+            .or(legacy_recv_window);
+        let connection_receive_window = proxy
+            .max_connection_receive_window
+            .or(proxy.initial_connection_receive_window)
+            .or(legacy_recv_window_conn);
         Ok(Self {
             addresses,
             ports,
@@ -117,8 +163,240 @@ impl Options {
             custom_ca_pem: tls_extras.custom_ca_pem,
             ech_config_list: tls_extras.ech_config_list,
             compact: false,
+            fast_open: proxy.fast_open,
+            stream_receive_window,
+            connection_receive_window,
+            cwnd: proxy.cwnd,
+            udp_mtu: proxy.udp_mtu,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         })
     }
+}
+
+fn parse_window_str(raw: &str) -> Result<Option<u64>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(v) = s.parse::<u64>() {
+        return Ok((v > 0).then_some(v));
+    }
+    let split = s
+        .find(|c: char| !c.is_ascii_digit())
+        .context("invalid QUIC receive window value")?;
+    let num: u64 = s[..split]
+        .parse()
+        .context("invalid QUIC receive window value")?;
+    let mult: u64 = match s[split..].trim().to_ascii_lowercase().as_str() {
+        "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        other => bail!("unsupported QUIC receive window unit: {other}"),
+    };
+    let bytes = num
+        .checked_mul(mult)
+        .context("QUIC receive window overflow")?;
+    Ok((bytes > 0).then_some(bytes))
+}
+
+fn parse_window_value<V: serde::Serialize>(value: &V) -> Result<Option<u64>> {
+    #[derive(Debug)]
+    struct WindowSerError(String);
+    impl std::fmt::Display for WindowSerError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for WindowSerError {}
+    impl serde::ser::Error for WindowSerError {
+        fn custom<T: std::fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    struct WindowSerializer;
+    impl serde::Serializer for WindowSerializer {
+        type Ok = Option<u64>;
+        type Error = WindowSerError;
+        type SerializeSeq = serde::ser::Impossible<Option<u64>, WindowSerError>;
+        type SerializeTuple = serde::ser::Impossible<Option<u64>, WindowSerError>;
+        type SerializeTupleStruct = serde::ser::Impossible<Option<u64>, WindowSerError>;
+        type SerializeTupleVariant = serde::ser::Impossible<Option<u64>, WindowSerError>;
+        type SerializeMap = serde::ser::Impossible<Option<u64>, WindowSerError>;
+        type SerializeStruct = serde::ser::Impossible<Option<u64>, WindowSerError>;
+        type SerializeStructVariant = serde::ser::Impossible<Option<u64>, WindowSerError>;
+
+        fn serialize_bool(self, _: bool) -> std::result::Result<Option<u64>, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_i8(self, v: i8) -> std::result::Result<Option<u64>, WindowSerError> {
+            self.serialize_i64(i64::from(v))
+        }
+        fn serialize_i16(self, v: i16) -> std::result::Result<Option<u64>, WindowSerError> {
+            self.serialize_i64(i64::from(v))
+        }
+        fn serialize_i32(self, v: i32) -> std::result::Result<Option<u64>, WindowSerError> {
+            self.serialize_i64(i64::from(v))
+        }
+        fn serialize_i64(self, v: i64) -> std::result::Result<Option<u64>, WindowSerError> {
+            if v < 0 {
+                return Err(WindowSerError("receive window must not be negative".into()));
+            }
+            Ok((v > 0).then_some(v as u64))
+        }
+        fn serialize_u8(self, v: u8) -> std::result::Result<Option<u64>, WindowSerError> {
+            self.serialize_u64(u64::from(v))
+        }
+        fn serialize_u16(self, v: u16) -> std::result::Result<Option<u64>, WindowSerError> {
+            self.serialize_u64(u64::from(v))
+        }
+        fn serialize_u32(self, v: u32) -> std::result::Result<Option<u64>, WindowSerError> {
+            self.serialize_u64(u64::from(v))
+        }
+        fn serialize_u64(self, v: u64) -> std::result::Result<Option<u64>, WindowSerError> {
+            Ok((v > 0).then_some(v))
+        }
+        fn serialize_f32(self, _: f32) -> std::result::Result<Option<u64>, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_f64(self, _: f64) -> std::result::Result<Option<u64>, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_char(self, _: char) -> std::result::Result<Option<u64>, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_str(self, v: &str) -> std::result::Result<Option<u64>, WindowSerError> {
+            parse_window_str(v).map_err(|e| WindowSerError(e.to_string()))
+        }
+        fn serialize_bytes(self, _: &[u8]) -> std::result::Result<Option<u64>, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_none(self) -> std::result::Result<Option<u64>, WindowSerError> {
+            Ok(None)
+        }
+        fn serialize_some<T: ?Sized + serde::Serialize>(
+            self,
+            value: &T,
+        ) -> std::result::Result<Option<u64>, WindowSerError> {
+            value.serialize(self)
+        }
+        fn serialize_unit(self) -> std::result::Result<Option<u64>, WindowSerError> {
+            Ok(None)
+        }
+        fn serialize_unit_struct(
+            self,
+            _: &'static str,
+        ) -> std::result::Result<Option<u64>, WindowSerError> {
+            Ok(None)
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> std::result::Result<Option<u64>, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+            self,
+            _: &'static str,
+            value: &T,
+        ) -> std::result::Result<Option<u64>, WindowSerError> {
+            value.serialize(self)
+        }
+        fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> std::result::Result<Option<u64>, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_seq(
+            self,
+            _: Option<usize>,
+        ) -> std::result::Result<Self::SerializeSeq, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_tuple(
+            self,
+            _: usize,
+        ) -> std::result::Result<Self::SerializeTuple, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> std::result::Result<Self::SerializeTupleStruct, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> std::result::Result<Self::SerializeTupleVariant, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_map(
+            self,
+            _: Option<usize>,
+        ) -> std::result::Result<Self::SerializeMap, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> std::result::Result<Self::SerializeStruct, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> std::result::Result<Self::SerializeStructVariant, WindowSerError> {
+            Err(WindowSerError(
+                "expected integer or string receive window".into(),
+            ))
+        }
+    }
+
+    value
+        .serialize(WindowSerializer)
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// An authenticated connection to a Hysteria2 server.
@@ -130,6 +408,7 @@ pub struct Client {
     _requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     tasks: Vec<JoinHandle<()>>,
     udp: Option<Arc<Sessions>>,
+    fast_open: bool,
     pub remote: SocketAddr,
 }
 impl Drop for Client {
@@ -166,14 +445,38 @@ impl Drop for ConnectGuard {
 impl Client {
     pub async fn connect(options: &Options, bind: Binder, clock: Arc<Clock>) -> Result<Self> {
         ensure!(!options.addresses.is_empty(), "no server address");
+        ensure!(
+            !options.ports.is_empty() && options.ports[0] != 0,
+            "no server port"
+        );
+        let per_addr_timeout = if options.handshake_timeout.is_zero() {
+            DEFAULT_HANDSHAKE_TIMEOUT
+        } else {
+            options.handshake_timeout
+        };
         let mut last = anyhow::anyhow!("no server address");
         for ip in options.addresses.iter().take(4) {
             let remote = SocketAddr::new(*ip, options.ports[0]);
-            match Self::connect_to(options, remote, bind.clone(), clock.clone()).await {
-                Ok(client) => return Ok(client),
-                Err(error) => {
+            match tokio::time::timeout(
+                per_addr_timeout,
+                Self::connect_to(options, remote, bind.clone(), clock.clone()),
+            )
+            .await
+            {
+                Ok(Ok(client)) => return Ok(client),
+                Ok(Err(error)) => {
                     tracing::debug!(%remote, "Hysteria2 connection failed: {error:#}");
                     last = error;
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        %remote,
+                        ?per_addr_timeout,
+                        "Hysteria2 handshake timed out"
+                    );
+                    last = anyhow::anyhow!(
+                        "Hysteria2 handshake to {remote} timed out after {per_addr_timeout:?}"
+                    );
                 }
             }
         }
@@ -277,6 +580,7 @@ impl Client {
             _requests: requests,
             tasks,
             udp,
+            fast_open: options.fast_open,
             remote,
         })
     }
@@ -301,6 +605,9 @@ impl Client {
         put_varint(&mut request, padding.len() as u64);
         request.extend_from_slice(padding.as_bytes());
         send.write_all(&request).await?;
+        if self.fast_open {
+            return Ok(Box::new(FastOpenTcpStream::new(recv, send, address)));
+        }
         let status = recv.read_u8().await?;
         let message = read_bytes(&mut recv, 2048).await?;
         read_bytes(&mut recv, 4096).await?;
@@ -342,6 +649,248 @@ fn padding(range: std::ops::Range<usize>) -> String {
         .collect()
 }
 
+/// Incremental `TCPResponse` reader for Hysteria2 `fast-open: true` streams.
+/// Writes go straight to the QUIC send stream; the first `poll_read` parses
+/// and validates `TCPResponse` (status + message + padding) without over-reading
+/// into application payload bytes.
+enum FastOpenReadState {
+    ReadStatus,
+    ReadMsgLen {
+        status: u8,
+        buf: [u8; 8],
+        filled: usize,
+        expected: usize,
+    },
+    ReadMsg {
+        status: u8,
+        msg: Vec<u8>,
+        filled: usize,
+    },
+    ReadPadLen {
+        status: u8,
+        msg: Vec<u8>,
+        buf: [u8; 8],
+        filled: usize,
+        expected: usize,
+    },
+    ReadPad {
+        status: u8,
+        msg: Vec<u8>,
+        remaining: usize,
+    },
+    Ready,
+    Failed,
+}
+
+struct FastOpenTcpStream<R, W> {
+    recv: R,
+    send: W,
+    target: String,
+    state: FastOpenReadState,
+}
+
+impl<R, W> FastOpenTcpStream<R, W> {
+    fn new(recv: R, send: W, target: String) -> Self {
+        Self {
+            recv,
+            send,
+            target,
+            state: FastOpenReadState::ReadStatus,
+        }
+    }
+}
+
+fn poll_read_varint_step<R: AsyncRead + Unpin>(
+    recv: &mut R,
+    cx: &mut TaskContext<'_>,
+    buf: &mut [u8; 8],
+    filled: &mut usize,
+    expected: &mut usize,
+) -> Poll<io::Result<u64>> {
+    if *filled == 0 {
+        let mut single = ReadBuf::new(&mut buf[..1]);
+        ready!(Pin::new(&mut *recv).poll_read(cx, &mut single))?;
+        if single.filled().is_empty() {
+            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+        }
+        *filled = 1;
+        *expected = 1 << (buf[0] >> 6);
+    }
+    while *filled < *expected {
+        let mut tail = ReadBuf::new(&mut buf[*filled..*expected]);
+        ready!(Pin::new(&mut *recv).poll_read(cx, &mut tail))?;
+        if tail.filled().is_empty() {
+            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+        }
+        *filled += tail.filled().len();
+    }
+    let (value, _) = parse_varint(&buf[..*expected])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid Hysteria2 varint"))?;
+    Poll::Ready(Ok(value))
+}
+
+impl<R: AsyncRead + Unpin, W: Unpin> AsyncRead for FastOpenTcpStream<R, W> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.as_mut().get_mut();
+        loop {
+            match &mut this.state {
+                FastOpenReadState::Ready => {
+                    return Pin::new(&mut this.recv).poll_read(cx, out);
+                }
+                FastOpenReadState::Failed => {
+                    return Poll::Ready(Err(io::Error::other(format!(
+                        "server refused {}",
+                        this.target
+                    ))));
+                }
+                FastOpenReadState::ReadStatus => {
+                    let mut byte = [0u8; 1];
+                    let mut rb = ReadBuf::new(&mut byte);
+                    ready!(Pin::new(&mut this.recv).poll_read(cx, &mut rb))?;
+                    if rb.filled().is_empty() {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    this.state = FastOpenReadState::ReadMsgLen {
+                        status: byte[0],
+                        buf: [0; 8],
+                        filled: 0,
+                        expected: 1,
+                    };
+                }
+                FastOpenReadState::ReadMsgLen {
+                    status,
+                    buf,
+                    filled,
+                    expected,
+                } => {
+                    let status = *status;
+                    let len = ready!(poll_read_varint_step(
+                        &mut this.recv,
+                        cx,
+                        buf,
+                        filled,
+                        expected
+                    ))?;
+                    if len > 2048 {
+                        this.state = FastOpenReadState::Failed;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Hysteria2 field too long",
+                        )));
+                    }
+                    this.state = FastOpenReadState::ReadMsg {
+                        status,
+                        msg: vec![0u8; len as usize],
+                        filled: 0,
+                    };
+                }
+                FastOpenReadState::ReadMsg {
+                    status,
+                    msg,
+                    filled,
+                } => {
+                    while *filled < msg.len() {
+                        let mut rb = ReadBuf::new(&mut msg[*filled..]);
+                        ready!(Pin::new(&mut this.recv).poll_read(cx, &mut rb))?;
+                        if rb.filled().is_empty() {
+                            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                        }
+                        *filled += rb.filled().len();
+                    }
+                    let status = *status;
+                    let msg = std::mem::take(msg);
+                    this.state = FastOpenReadState::ReadPadLen {
+                        status,
+                        msg,
+                        buf: [0; 8],
+                        filled: 0,
+                        expected: 1,
+                    };
+                }
+                FastOpenReadState::ReadPadLen {
+                    status,
+                    msg,
+                    buf,
+                    filled,
+                    expected,
+                } => {
+                    let len = ready!(poll_read_varint_step(
+                        &mut this.recv,
+                        cx,
+                        buf,
+                        filled,
+                        expected
+                    ))?;
+                    if len > 4096 {
+                        this.state = FastOpenReadState::Failed;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Hysteria2 field too long",
+                        )));
+                    }
+                    let status = *status;
+                    let msg = std::mem::take(msg);
+                    this.state = FastOpenReadState::ReadPad {
+                        status,
+                        msg,
+                        remaining: len as usize,
+                    };
+                }
+                FastOpenReadState::ReadPad {
+                    status,
+                    msg,
+                    remaining,
+                } => {
+                    let mut scratch = [0u8; 512];
+                    while *remaining > 0 {
+                        let take = (*remaining).min(scratch.len());
+                        let mut rb = ReadBuf::new(&mut scratch[..take]);
+                        ready!(Pin::new(&mut this.recv).poll_read(cx, &mut rb))?;
+                        if rb.filled().is_empty() {
+                            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                        }
+                        *remaining -= rb.filled().len();
+                    }
+                    let status = *status;
+                    let msg = std::mem::take(msg);
+                    if status != 0 {
+                        this.state = FastOpenReadState::Failed;
+                        return Poll::Ready(Err(io::Error::other(format!(
+                            "server refused {}: {}",
+                            this.target,
+                            String::from_utf8_lossy(&msg)
+                        ))));
+                    }
+                    this.state = FastOpenReadState::Ready;
+                }
+            }
+        }
+    }
+}
+
+impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for FastOpenTcpStream<R, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.send).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send).poll_shutdown(cx)
+    }
+}
+
 fn client_config(
     options: &Options,
     clock: Arc<Clock>,
@@ -362,23 +911,45 @@ fn client_config(
         ech_config_list: options.ech_config_list.clone(),
     }));
     // Hysteria's client defaults; a fraction of them when memory is tight.
-    let (stream, connection, datagrams) = if options.compact {
-        (512 << 10, 4 << 20, 1 << 20)
+    let (default_stream, default_conn, datagrams) = if options.compact {
+        (512u64 << 10, 4u64 << 20, 1usize << 20)
     } else {
-        (8 << 20, 20 << 20, 4 << 20)
+        (8u64 << 20, 20u64 << 20, 4usize << 20)
     };
+    let stream = options.stream_receive_window.unwrap_or(default_stream);
+    let connection = options
+        .connection_receive_window
+        .unwrap_or_else(|| default_conn.max(stream));
+    let max_varint = quinn::VarInt::MAX.into_inner();
+    let stream_varint = quinn::VarInt::from_u64(stream.min(max_varint))
+        .expect("clamped stream receive window fits in VarInt");
+    let conn_varint = quinn::VarInt::from_u64(connection.min(max_varint))
+        .expect("clamped connection receive window fits in VarInt");
     let mut transport = quinn::TransportConfig::default();
     transport
-        .stream_receive_window(quinn::VarInt::from_u32(stream))
-        .receive_window(quinn::VarInt::from_u32(connection))
-        .send_window(u64::from(connection))
+        .stream_receive_window(stream_varint)
+        .receive_window(conn_varint)
+        .send_window(connection)
         .max_idle_timeout(Some(Duration::from_secs(30).try_into()?))
         .keep_alive_interval(Some(Duration::from_secs(10)))
         .max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024))
-        .datagram_receive_buffer_size(Some(datagrams as usize))
-        .datagram_send_buffer_size(datagrams as usize)
-        .congestion_controller_factory(Arc::new(brutal::Factory { rate }));
-    if !options.mtu_discovery {
+        .datagram_receive_buffer_size(Some(datagrams))
+        .datagram_send_buffer_size(datagrams)
+        .congestion_controller_factory(Arc::new(brutal::Factory {
+            rate,
+            initial_cwnd: options.cwnd,
+        }));
+    if let Some(raw_mtu) = options.udp_mtu {
+        let mtu = raw_mtu.clamp(1200, MAX_QUIC_UDP_MTU);
+        transport.initial_mtu(mtu);
+        if options.mtu_discovery {
+            let mut discovery = quinn::MtuDiscoveryConfig::default();
+            discovery.upper_bound(mtu);
+            transport.mtu_discovery_config(Some(discovery));
+        } else {
+            transport.mtu_discovery_config(None);
+        }
+    } else if !options.mtu_discovery {
         transport.mtu_discovery_config(None);
     }
     config.transport_config(Arc::new(transport));
@@ -807,5 +1378,258 @@ mod tests {
         let opts =
             Options::from_proxy(&proxy, vec!["127.0.0.1".parse().unwrap()], "chrome").unwrap();
         assert_eq!(opts.obfs.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn from_proxy_wires_effective_port_and_quic_tuning_fields() {
+        let proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "name": "hy2-tuned",
+            "type": "hysteria2",
+            "server": "hy2.example",
+            "port": 0,
+            "ports": "20000-20002",
+            "password": "pw",
+            "fast-open": true,
+            "cwnd": 64,
+            "udp-mtu": 65535,
+            "initial-stream-receive-window": 1_048_576,
+            "max-stream-receive-window": 4_194_304,
+            "initial-connection-receive-window": 2_097_152,
+            "max-connection-receive-window": 16_777_216
+        }))
+        .unwrap();
+        let opts =
+            Options::from_proxy(&proxy, vec!["127.0.0.1".parse().unwrap()], "chrome").unwrap();
+        assert_eq!(opts.ports, vec![20000, 20001, 20002]);
+        assert!(opts.fast_open);
+        assert_eq!(opts.cwnd, Some(64));
+        assert_eq!(opts.udp_mtu, Some(65535));
+        assert_eq!(opts.stream_receive_window, Some(4_194_304));
+        assert_eq!(opts.connection_receive_window, Some(16_777_216));
+        // Building quinn::ClientConfig must succeed (clamping udp_mtu to 65527).
+        client_config(&opts, Arc::new(Clock::default()), brutal::Rate::default()).unwrap();
+
+        // Legacy recv-window / recv-window-conn fallback works for both integers and strings.
+        let legacy: Proxy = serde_json::from_value(serde_json::json!({
+            "name": "hy2-legacy",
+            "type": "hysteria2",
+            "server": "hy2.example",
+            "port": 443,
+            "password": "pw",
+            "recv-window": 2_000_000,
+            "recv-window-conn": "12mb"
+        }))
+        .unwrap();
+        let legacy_opts =
+            Options::from_proxy(&legacy, vec!["127.0.0.1".parse().unwrap()], "chrome").unwrap();
+        assert_eq!(legacy_opts.stream_receive_window, Some(2_000_000));
+        assert_eq!(
+            legacy_opts.connection_receive_window,
+            Some(12 * 1024 * 1024)
+        );
+
+        // Brutal factory applies initial cwnd (in packets * MTU) to BBR's initial window.
+        use quinn::congestion::ControllerFactory as _;
+        let factory = Arc::new(brutal::Factory {
+            rate: brutal::Rate::default(),
+            initial_cwnd: Some(64),
+        });
+        let ctrl = factory.build(std::time::Instant::now(), 1350);
+        assert_eq!(ctrl.initial_window(), 64 * 1350);
+    }
+
+    fn test_binder() -> Binder {
+        Arc::new(|server: SocketAddr| {
+            let bind_addr = if server.is_ipv4() {
+                "127.0.0.1:0"
+            } else {
+                "[::1]:0"
+            };
+            let socket = std::net::UdpSocket::bind(bind_addr)?;
+            socket.set_nonblocking(true)?;
+            Ok(socket)
+        })
+    }
+
+    fn test_options(addresses: Vec<IpAddr>, port: u16, ca_pem: String, fast_open: bool) -> Options {
+        Options {
+            addresses,
+            ports: vec![port],
+            hop_interval: Duration::from_secs(30),
+            server_name: "localhost".into(),
+            password: "pw".into(),
+            insecure: false,
+            alpn: vec!["h3".into()],
+            up: None,
+            down: None,
+            obfs: None,
+            mtu_discovery: true,
+            fingerprint: TlsFingerprint::Chrome,
+            pin_sha256: None,
+            custom_ca_pem: Some(ca_pem.into_bytes()),
+            ech_config_list: None,
+            compact: false,
+            fast_open,
+            stream_receive_window: None,
+            connection_receive_window: None,
+            cwnd: None,
+            udp_mtu: None,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+        }
+    }
+
+    async fn accept_hy2_auth(
+        conn: &quinn::Connection,
+    ) -> Result<h3::server::Connection<h3_quinn::Connection, Bytes>> {
+        let mut h3_conn: h3::server::Connection<_, Bytes> =
+            h3::server::Connection::new(h3_quinn::Connection::new(conn.clone()))
+                .await
+                .context("mock hy2 h3")?;
+        if let Some(resolver) = h3_conn.accept().await? {
+            let (req, mut stream) = resolver.resolve_request().await?;
+            ensure!(req.uri().path() == "/auth");
+            let resp = http::Response::builder()
+                .status(AUTH_OK)
+                .header("Hysteria-UDP", "false")
+                .header("Hysteria-CC-RX", "auto")
+                .body(())?;
+            stream.send_response(resp).await?;
+            stream.finish().await?;
+        }
+        Ok(h3_conn)
+    }
+
+    fn encode_tcp_response(status: u8, msg: &str, pad: &str) -> Vec<u8> {
+        let mut out = vec![status];
+        put_varint(&mut out, msg.len() as u64);
+        out.extend_from_slice(msg.as_bytes());
+        put_varint(&mut out, pad.len() as u64);
+        out.extend_from_slice(pad.as_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn fast_open_returns_immediately_and_validates_tcp_response_on_first_read() -> Result<()>
+    {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (server_ep, addr, ca_pem, _) = crate::quic::test_quic_server("localhost", b"h3")?;
+        let server_ep_task = server_ep.clone();
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep_task.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let _h3_conn = accept_hy2_auth(&conn).await.unwrap();
+
+            // Stream 1: do NOT send TCPResponse until client writes application data
+            // right behind TCPRequest (proving fast-open did not block for TCPResponse).
+            let (mut send1, mut recv1) = conn.accept_bi().await.unwrap();
+            assert_eq!(read_varint(&mut recv1).await.unwrap(), TCP_REQUEST);
+            let target1 = String::from_utf8(read_bytes(&mut recv1, 2048).await.unwrap()).unwrap();
+            assert_eq!(target1, "ok.example:443");
+            let _pad1 = read_bytes(&mut recv1, 4096).await.unwrap();
+            let mut app_payload = [0u8; 10];
+            recv1.read_exact(&mut app_payload).await.unwrap();
+            assert_eq!(&app_payload, b"0rtt-hello");
+            // Now reply with TCPResponse(status=0) + application payload.
+            let mut reply1 = encode_tcp_response(0, "", "padding");
+            reply1.extend_from_slice(b"world");
+            send1.write_all(&reply1).await.unwrap();
+            send1.finish().unwrap();
+
+            // Stream 2: server refuses target with non-zero status.
+            let (mut send2, mut recv2) = conn.accept_bi().await.unwrap();
+            assert_eq!(read_varint(&mut recv2).await.unwrap(), TCP_REQUEST);
+            let _target2 = read_bytes(&mut recv2, 2048).await.unwrap();
+            let _pad2 = read_bytes(&mut recv2, 4096).await.unwrap();
+            let reply2 = encode_tcp_response(1, "blocked by policy", "pad");
+            send2.write_all(&reply2).await.unwrap();
+            send2.finish().unwrap();
+
+            let _ = conn.closed().await;
+        });
+
+        let opts = test_options(vec![addr.ip()], addr.port(), ca_pem, true);
+        let client = Client::connect(&opts, test_binder(), Arc::new(Clock::default())).await?;
+
+        // Stream 1: tcp() returns immediately even though server waits for "0rtt-hello".
+        let mut s1 = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.tcp(&Target::new("ok.example", 443)?),
+        )
+        .await
+        .expect("fast-open tcp() must not block waiting for TCPResponse")?;
+        s1.write_all(b"0rtt-hello").await?;
+        s1.flush().await?;
+        let mut buf = [0u8; 5];
+        s1.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"world");
+
+        // Stream 2: tcp() returns immediately, and first read surfaces non-zero status error.
+        let mut s2 = client.tcp(&Target::new("denied.example", 443)?).await?;
+        let err = s2.read(&mut [0u8; 8]).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("server refused") && msg.contains("blocked by policy"),
+            "unexpected refusal error: {msg}"
+        );
+
+        client.close();
+        server_ep.close(0u32.into(), b"");
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blackholed_first_ip_fails_over_to_working_second_ip() -> Result<()> {
+        // Bind a working Hy2 server on 127.0.0.1:<port> and a silent blackhole UDP
+        // socket on [::1]:<port> sharing the same port so the first IP truly drops UDP.
+        let mut setup = None;
+        for _ in 0..16 {
+            let (server_ep, addr, ca_pem, _) = crate::quic::test_quic_server("localhost", b"h3")?;
+            let v6_blackhole =
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), addr.port());
+            if let Ok(blackhole) = std::net::UdpSocket::bind(v6_blackhole) {
+                setup = Some((server_ep, addr, ca_pem, blackhole));
+                break;
+            }
+            server_ep.close(0u32.into(), b"");
+        }
+        let Some((server_ep, addr, ca_pem, _blackhole)) = setup else {
+            // Skip if IPv6 loopback is unavailable in the environment.
+            return Ok(());
+        };
+        let server_ep_task = server_ep.clone();
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep_task.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let _h3_conn = accept_hy2_auth(&conn).await.unwrap();
+            let _ = conn.closed().await;
+        });
+
+        let mut opts = test_options(
+            vec![IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), addr.ip()],
+            addr.port(),
+            ca_pem,
+            false,
+        );
+        opts.handshake_timeout = Duration::from_millis(300);
+
+        let started = std::time::Instant::now();
+        let client = Client::connect(&opts, test_binder(), Arc::new(Clock::default())).await?;
+        let elapsed = started.elapsed();
+        assert_eq!(client.remote, addr);
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "expected first IP to hit per-address timeout, elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "failover took too long: {elapsed:?}"
+        );
+
+        client.close();
+        server_ep.close(0u32.into(), b"");
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        Ok(())
     }
 }

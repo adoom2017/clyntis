@@ -40,12 +40,18 @@ impl Rate {
 
 pub struct Factory {
     pub rate: Rate,
+    pub initial_cwnd: Option<u64>,
 }
 impl ControllerFactory for Factory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let mut bbr_cfg = BbrConfig::default();
+        if let Some(cwnd) = self.initial_cwnd.filter(|&v| v > 0) {
+            let initial_bytes = cwnd.saturating_mul(u64::from(current_mtu.max(1200)));
+            bbr_cfg.initial_window(initial_bytes);
+        }
         Box::new(Adaptive {
             rate: self.rate.clone(),
-            bbr: Arc::new(BbrConfig::default()).build(now, current_mtu),
+            bbr: Arc::new(bbr_cfg).build(now, current_mtu),
             brutal: Brutal::new(current_mtu),
         })
     }

@@ -23,6 +23,15 @@ const KEEP_CAPACITY: usize = 16 * 1024;
 const INITIAL_STREAM_WINDOW_SIZE: u32 = 1024 * 1024;
 const INITIAL_CONNECTION_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn effective_idle_timeout(options: &clyntis_config::GrpcOptions) -> Option<Duration> {
+    match options.idle_timeout {
+        None => Some(DEFAULT_IDLE_TIMEOUT),
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+    }
+}
 
 fn release_if_large(buffer: &mut Vec<u8>) {
     if buffer.is_empty() && buffer.capacity() > KEEP_CAPACITY {
@@ -85,10 +94,15 @@ struct Physical {
     id: u64,
     sender: h2::client::SendRequest<Bytes>,
     active: Arc<AtomicUsize>,
+    last_used: Arc<Mutex<tokio::time::Instant>>,
 }
 static POOL: OnceLock<Mutex<HashMap<String, Vec<Physical>>>> = OnceLock::new();
 static NEXT_PHYSICAL_ID: AtomicU64 = AtomicU64::new(1);
 static CONNECT_LOCKS: OnceLock<Vec<tokio::sync::Mutex<()>>> = OnceLock::new();
+
+fn touch_last_used(last_used: &Mutex<tokio::time::Instant>) {
+    *last_used.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+}
 
 async fn connect_lock(key: &str) -> tokio::sync::MutexGuard<'static, ()> {
     let locks =
@@ -119,11 +133,13 @@ fn key(
 ) -> String {
     let auth = effective_authority(authority, options);
     format!(
-        "{transport_identity}|{secure}|{endpoint}|{auth}|{}|{}|{}|{}",
+        "{transport_identity}|{secure}|{endpoint}|{auth}|{}|{}|{}|{}|{:?}|{}",
         options.grpc_service_name,
         options.grpc_user_agent,
         options.ping_interval,
-        options.multi_mode
+        options.multi_mode,
+        options.idle_timeout,
+        options.permit_without_stream
     )
 }
 
@@ -142,15 +158,114 @@ fn reuse_least_loaded(
     }
 }
 
+fn evict_stale_in_list(
+    list: &mut Vec<Physical>,
+    now: tokio::time::Instant,
+    idle_limit: Option<Duration>,
+    expired: &mut Vec<Physical>,
+) {
+    let Some(limit) = idle_limit else {
+        return;
+    };
+    list.retain(|entry| {
+        if entry.active.load(Ordering::Acquire) == 0 {
+            let last = *entry.last_used.lock().unwrap_or_else(|e| e.into_inner());
+            if now.saturating_duration_since(last) >= limit {
+                expired.push(entry.clone());
+                return false;
+            }
+        }
+        true
+    });
+}
+
+#[cfg(test)]
 fn pooled(key: &str, options: &clyntis_config::GrpcOptions) -> Option<Physical> {
     let pool = POOL.get_or_init(Default::default);
-    let map = pool.lock().unwrap_or_else(|e| e.into_inner());
-    let list = map.get(key)?;
-    let least = list
-        .iter()
-        .min_by_key(|entry| entry.active.load(Ordering::Relaxed))?;
-    let load = least.active.load(Ordering::Relaxed);
-    reuse_least_loaded(load, list.len(), options).then(|| least.clone())
+    let now = tokio::time::Instant::now();
+    let idle_limit = effective_idle_timeout(options);
+    let mut expired = Vec::new();
+    let selected = {
+        let mut map = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let selected = map.get_mut(key).and_then(|list| {
+            evict_stale_in_list(list, now, idle_limit, &mut expired);
+            let least = list
+                .iter()
+                .min_by_key(|entry| entry.active.load(Ordering::Acquire))?;
+            let load = least.active.load(Ordering::Acquire);
+            reuse_least_loaded(load, list.len(), options).then(|| least.clone())
+        });
+        if map.get(key).is_some_and(Vec::is_empty) {
+            map.remove(key);
+        }
+        selected
+    };
+    drop(expired);
+    selected
+}
+
+fn acquire_pooled(
+    key: &str,
+    options: &clyntis_config::GrpcOptions,
+) -> Option<(Physical, ActiveLease)> {
+    let pool = POOL.get_or_init(Default::default);
+    let now = tokio::time::Instant::now();
+    let idle_limit = effective_idle_timeout(options);
+    let mut expired = Vec::new();
+    let acquired = {
+        let mut map = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let acquired = map.get_mut(key).and_then(|list| {
+            evict_stale_in_list(list, now, idle_limit, &mut expired);
+            let least = list
+                .iter()
+                .min_by_key(|entry| entry.active.load(Ordering::Acquire))?;
+            let load = least.active.load(Ordering::Acquire);
+            if !reuse_least_loaded(load, list.len(), options) {
+                return None;
+            }
+            let lease = ActiveLease::new(least.active.clone(), least.last_used.clone());
+            Some((least.clone(), lease))
+        });
+        if map.get(key).is_some_and(Vec::is_empty) {
+            map.remove(key);
+        }
+        acquired
+    };
+    drop(expired);
+    acquired
+}
+
+fn evict_if_idle(key: &str, id: u64, now: tokio::time::Instant, limit: Duration) -> bool {
+    let mut expired = Vec::new();
+    let evicted = {
+        let mut map = POOL
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut evicted = false;
+        let remove_key = if let Some(list) = map.get_mut(key) {
+            list.retain(|entry| {
+                if entry.id == id && entry.active.load(Ordering::Acquire) == 0 {
+                    let last = *entry.last_used.lock().unwrap_or_else(|e| e.into_inner());
+                    if now.saturating_duration_since(last) >= limit {
+                        evicted = true;
+                        expired.push(entry.clone());
+                        return false;
+                    }
+                }
+                true
+            });
+            list.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            map.remove(key);
+        }
+        evicted
+    };
+    drop(expired);
+    evicted
 }
 
 /// How long a PING may go unanswered: the interval, within 5–20 s.
@@ -186,25 +301,29 @@ fn remove_physical(key: &str, id: u64) {
 
 struct ActiveLease {
     active: Arc<AtomicUsize>,
+    last_used: Arc<Mutex<tokio::time::Instant>>,
     transferred: bool,
 }
 impl ActiveLease {
-    fn new(active: Arc<AtomicUsize>) -> Self {
-        active.fetch_add(1, Ordering::Relaxed);
+    fn new(active: Arc<AtomicUsize>, last_used: Arc<Mutex<tokio::time::Instant>>) -> Self {
+        touch_last_used(&last_used);
+        active.fetch_add(1, Ordering::AcqRel);
         Self {
             active,
+            last_used,
             transferred: false,
         }
     }
-    fn transfer(mut self) -> Arc<AtomicUsize> {
+    fn transfer(mut self) -> (Arc<AtomicUsize>, Arc<Mutex<tokio::time::Instant>>) {
         self.transferred = true;
-        self.active.clone()
+        (self.active.clone(), self.last_used.clone())
     }
 }
 impl Drop for ActiveLease {
     fn drop(&mut self) {
         if !self.transferred {
-            self.active.fetch_sub(1, Ordering::Relaxed);
+            touch_last_used(&self.last_used);
+            self.active.fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -258,8 +377,7 @@ where
     let creation_guard = connect_lock(&pool_key).await;
     let mut dial = Some(dial);
     let (mut sender, lease) = loop {
-        if let Some(physical) = pooled(&pool_key, options) {
-            let lease = ActiveLease::new(physical.active.clone());
+        if let Some((physical, lease)) = acquire_pooled(&pool_key, options) {
             match physical.sender.ready().await {
                 Ok(sender) => {
                     drop(dial.take());
@@ -289,6 +407,8 @@ where
         .await
         .map_err(|_| anyhow::anyhow!("gRPC handshake timed out"))??;
         let active = Arc::new(AtomicUsize::new(0));
+        let last_used = Arc::new(Mutex::new(tokio::time::Instant::now()));
+        let lease = ActiveLease::new(active.clone(), last_used.clone());
         let id = NEXT_PHYSICAL_ID.fetch_add(1, Ordering::Relaxed);
         POOL.get_or_init(Default::default)
             .lock()
@@ -299,10 +419,13 @@ where
                 id,
                 sender: sender.clone(),
                 active: active.clone(),
+                last_used: last_used.clone(),
             });
-        let ping = (options.ping_interval > 0)
-            .then(|| connection.ping_pong())
-            .flatten();
+        let ping_interval =
+            (options.ping_interval > 0).then(|| Duration::from_secs(options.ping_interval));
+        let ping = ping_interval.and_then(|_| connection.ping_pong());
+        let idle_limit = effective_idle_timeout(options);
+        let permit_without_stream = options.permit_without_stream;
         let cleanup_key = pool_key.clone();
         let driver = tokio::spawn(async move {
             if let Err(error) = connection.await {
@@ -310,41 +433,80 @@ where
             }
             remove_physical(&cleanup_key, id);
         });
-        if let Some(mut ping) = ping {
-            let interval = Duration::from_secs(options.ping_interval);
-            let ping_key = pool_key.clone();
+        if ping.is_some() || idle_limit.is_some() {
+            let monitor_key = pool_key.clone();
             let driver = driver.abort_handle();
+            let monitor_active = active.clone();
+            let monitor_last_used = last_used.clone();
             tokio::spawn(async move {
-                let mut timer = tokio::time::interval(interval);
-                timer.tick().await;
+                let mut ping = ping;
+                let mut next_ping = ping_interval.map(|iv| tokio::time::Instant::now() + iv);
                 loop {
-                    timer.tick().await;
                     if driver.is_finished() {
                         break;
                     }
-                    // A dead link never answers: without a deadline the
-                    // pinger waited forever and new streams kept joining it.
-                    match tokio::time::timeout(
-                        ping_timeout(interval),
-                        ping.ping(h2::Ping::opaque()),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(_)) => break,
-                        Err(_) => {
-                            tracing::debug!("gRPC HTTP/2 ping unanswered; closing the connection");
-                            remove_physical(&ping_key, id);
-                            // Dropping the connection fails its streams now
-                            // instead of when TCP gives up.
-                            driver.abort();
-                            break;
+                    let now = tokio::time::Instant::now();
+                    let idle_deadline = if let Some(limit) = idle_limit {
+                        if monitor_active.load(Ordering::Acquire) == 0 {
+                            let last = *monitor_last_used.lock().unwrap_or_else(|e| e.into_inner());
+                            let expire_at = last + limit;
+                            if now >= expire_at {
+                                if evict_if_idle(&monitor_key, id, now, limit) {
+                                    tracing::debug!("gRPC HTTP/2 idle connection evicted");
+                                    driver.abort();
+                                    break;
+                                }
+                                Some(now + limit)
+                            } else {
+                                Some(expire_at)
+                            }
+                        } else {
+                            Some(now + limit)
                         }
+                    } else {
+                        None
+                    };
+                    if let (Some(iv), Some(due)) = (ping_interval, next_ping)
+                        && now >= due
+                    {
+                        next_ping = Some(now + iv);
+                        let should_ping =
+                            permit_without_stream || monitor_active.load(Ordering::Acquire) > 0;
+                        if should_ping && let Some(pinger) = ping.as_mut() {
+                            // A dead link never answers: without a deadline the
+                            // pinger waited forever and new streams kept joining it.
+                            match tokio::time::timeout(
+                                ping_timeout(iv),
+                                pinger.ping(h2::Ping::opaque()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(_)) => break,
+                                Err(_) => {
+                                    tracing::debug!(
+                                        "gRPC HTTP/2 ping unanswered; closing the connection"
+                                    );
+                                    remove_physical(&monitor_key, id);
+                                    // Dropping the connection fails its streams now
+                                    // instead of when TCP gives up.
+                                    driver.abort();
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
                     }
+                    let wake = match (idle_deadline, next_ping) {
+                        (Some(a), Some(b)) => a.min(b),
+                        (Some(a), None) => a,
+                        (None, Some(b)) => b,
+                        (None, None) => break,
+                    };
+                    tokio::time::sleep_until(wake).await;
                 }
             });
         }
-        let lease = ActiveLease::new(active);
         break (sender.ready().await?, lease);
     };
     drop(creation_guard);
@@ -377,6 +539,7 @@ where
         .header("te", "trailers")
         .body(())?;
     let (response, send) = sender.send_request(request, false)?;
+    let (active, last_used) = lease.transfer();
     Ok(GrpcStream {
         send,
         response: Some(response),
@@ -390,7 +553,8 @@ where
         data_ended: false,
         closed: false,
         write_shutdown: false,
-        active: lease.transfer(),
+        active,
+        last_used,
     })
 }
 
@@ -428,11 +592,13 @@ pub struct GrpcStream {
     closed: bool,
     write_shutdown: bool,
     active: Arc<AtomicUsize>,
+    last_used: Arc<Mutex<tokio::time::Instant>>,
 }
 
 impl Drop for GrpcStream {
     fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::Relaxed);
+        touch_last_used(&self.last_used);
+        self.active.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1274,5 +1440,153 @@ mod tests {
         stream.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"hello world");
         server_task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_idle_h2_connection_is_evicted_and_redials() {
+        let _pool = POOL_TESTS.lock().await;
+        let identity = format!("idle-evict-{}", rand::random::<u64>());
+        let options = clyntis_config::GrpcOptions {
+            idle_timeout: Some(10),
+            ..Default::default()
+        };
+        let pool_key = key(
+            &identity,
+            "idle.example:443",
+            "idle.example",
+            &options,
+            false,
+        );
+        let dials = Arc::new(AtomicUsize::new(0));
+        let mut servers = Vec::new();
+
+        let dial_new = |dials: Arc<AtomicUsize>| {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let srv = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(server).await.unwrap();
+                while let Some(Ok((req, mut respond))) = connection.accept().await {
+                    tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        if let Ok(mut send) = respond.send_response(resp, false) {
+                            let _ = send.send_data(gun_frame(b"ok"), true);
+                        }
+                        while body.data().await.is_some() {}
+                    });
+                }
+            });
+            let dial_fn = move || async move {
+                dials.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(client) as BoxStream)
+            };
+            (srv, dial_fn)
+        };
+
+        let (srv1, dial1) = dial_new(dials.clone());
+        servers.push(srv1);
+        let mut s1 = connect_lazy(
+            "idle.example:443",
+            "idle.example",
+            &options,
+            None,
+            &identity,
+            dial1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dials.load(Ordering::Relaxed), 1);
+        let mut buf1 = [0u8; 2];
+        s1.read_exact(&mut buf1).await.unwrap();
+        assert_eq!(&buf1, b"ok");
+        s1.shutdown().await.unwrap();
+        drop(s1);
+
+        // Before idle_timeout elapses, the idle connection stays pooled.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(pooled(&pool_key, &options).is_some());
+
+        // Once idle_timeout (10 s) elapses with 0 active streams, it is evicted cleanly.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(
+            pooled(&pool_key, &options).is_none(),
+            "stale idle H2 connection must be evicted after idle_timeout"
+        );
+
+        // Next connect_lazy dials a fresh physical connection.
+        let (srv2, dial2) = dial_new(dials.clone());
+        servers.push(srv2);
+        let mut s2 = connect_lazy(
+            "idle.example:443",
+            "idle.example",
+            &options,
+            None,
+            &identity,
+            dial2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
+        let mut buf = [0u8; 2];
+        s2.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        drop(s2);
+        for srv in servers {
+            srv.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_zero_and_permit_without_stream_control_idle_behavior() {
+        let _pool = POOL_TESTS.lock().await;
+
+        // 1. idle_timeout = Some(0), permit_without_stream = false: idle connection is neither
+        //    evicted by idle timeout nor pinged while active == 0.
+        let id_no_permit = format!("idle-no-permit-{}", rand::random::<u64>());
+        let opts_no_permit = clyntis_config::GrpcOptions {
+            ping_interval: 2,
+            idle_timeout: Some(0),
+            permit_without_stream: false,
+            ..Default::default()
+        };
+        let key_no_permit = key(
+            &id_no_permit,
+            "unit.example:443",
+            "front.example",
+            &opts_no_permit,
+            false,
+        );
+        let (s1, srv1) = pooled_stream(&id_no_permit, &opts_no_permit, false).await;
+        drop(s1);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(
+            pooled(&key_no_permit, &opts_no_permit).is_some(),
+            "idle_timeout=0 with permit_without_stream=false must keep idle connection alive"
+        );
+        srv1.abort();
+
+        // 2. idle_timeout = Some(0), permit_without_stream = true: idle connection IS pinged
+        //    even when active == 0, so an unresponsive peer is evicted on ping timeout.
+        let id_permit = format!("idle-permit-{}", rand::random::<u64>());
+        let opts_permit = clyntis_config::GrpcOptions {
+            ping_interval: 2,
+            idle_timeout: Some(0),
+            permit_without_stream: true,
+            ..Default::default()
+        };
+        let key_permit = key(
+            &id_permit,
+            "unit.example:443",
+            "front.example",
+            &opts_permit,
+            false,
+        );
+        let (s2, srv2) = pooled_stream(&id_permit, &opts_permit, false).await;
+        drop(s2);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(
+            pooled(&key_permit, &opts_permit).is_none(),
+            "permit_without_stream=true must ping idle connections and evict dead ones"
+        );
+        srv2.abort();
     }
 }
