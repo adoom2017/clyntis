@@ -199,7 +199,8 @@ pub mod stun {
                     mapped = Some(found);
                 }
             }
-            attrs = &attrs[(4 + size + 3) & !3..];
+            let next = (4 + size + 3) & !3;
+            attrs = attrs.get(next..)?;
         }
         mapped.map(|m| (tx, m))
     }
@@ -256,5 +257,17 @@ mod tests {
         assert_eq!(&request[24..32], b"tailnode");
         assert_eq!(stun::crc32_for_test(b"123456789"), 0xcbf4_3926);
         assert!(stun::response(&stun::request(&tx)).is_none());
+    }
+
+    #[test]
+    fn rejects_unpadded_truncated_stun_attribute_without_panicking() {
+        // 25-byte crafted Binding Success response: attr len=5, single attr
+        // with size=1 so 4-byte padded end (8) exceeds attrs.len() (5).
+        let mut packet = vec![0x01, 0x01, 0x00, 0x05, 0x21, 0x12, 0xa4, 0x42];
+        packet.extend_from_slice(&[0xaa; 12]);
+        packet.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x00]);
+        assert_eq!(packet.len(), 25);
+        assert!(stun::is_stun(&packet));
+        assert!(stun::response(&packet).is_none());
     }
 }

@@ -1,5 +1,6 @@
 //! Userspace TCP/IP for connections from this node's tailnet addresses, and
 //! to its `serve` ports. IP packets go to and come from the WireGuard router.
+use crate::tailcfg::FilterRule;
 use anyhow::{Result, bail};
 use clyntis_protocol::BoxStream;
 use smoltcp::{
@@ -47,21 +48,141 @@ pub enum Command {
     Addresses(Vec<ipnet::IpNet>),
 }
 
+/// Matches an IP address against a Tailscale `FilterRule` selector (`*`, IP,
+/// CIDR, or inclusive `start-end` range).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IpMatcher {
+    Any,
+    Net(ipnet::IpNet),
+    Range(IpAddr, IpAddr),
+}
+impl IpMatcher {
+    fn parse(spec: &str, bits: Option<u8>) -> Option<Self> {
+        let spec = spec.trim();
+        if spec == "*" {
+            return Some(Self::Any);
+        }
+        if spec.is_empty() || spec.starts_with("cap:") {
+            return None;
+        }
+        if let Some((start, end)) = spec.split_once('-') {
+            let lo: IpAddr = start.trim().parse().ok()?;
+            let hi: IpAddr = end.trim().parse().ok()?;
+            if lo.is_ipv4() != hi.is_ipv4() || lo > hi {
+                return None;
+            }
+            return Some(Self::Range(lo, hi));
+        }
+        if spec.contains('/') {
+            return spec.parse::<ipnet::IpNet>().ok().map(Self::Net);
+        }
+        let ip: IpAddr = spec.parse().ok()?;
+        let net = match bits {
+            Some(prefix) => ipnet::IpNet::new(ip, prefix).ok()?,
+            None => ipnet::IpNet::from(ip),
+        };
+        Some(Self::Net(net))
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Net(net) => net.contains(&ip),
+            Self::Range(lo, hi) => lo.is_ipv4() == ip.is_ipv4() && ip >= *lo && ip <= *hi,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompiledRule {
+    src: Vec<IpMatcher>,
+    dst: Vec<(IpMatcher, u16, u16)>,
+    /// Empty means default protocols (ICMPv4=1, TCP=6, UDP=17, ICMPv6=58).
+    protos: Vec<u8>,
+}
+impl CompiledRule {
+    fn from_tailcfg(rule: &FilterRule) -> Self {
+        let src = rule
+            .src_ips
+            .iter()
+            .enumerate()
+            .filter_map(|(index, spec)| IpMatcher::parse(spec, rule.src_bits.get(index).copied()))
+            .collect();
+        let dst = rule
+            .dst_ports
+            .iter()
+            .filter_map(|range| {
+                let matcher = IpMatcher::parse(&range.ip, range.bits)?;
+                Some((matcher, range.ports.first, range.ports.last))
+            })
+            .collect();
+        let protos = rule
+            .ip_proto
+            .iter()
+            .filter_map(|&p| u8::try_from(p).ok())
+            .collect();
+        Self { src, dst, protos }
+    }
+
+    fn matches_proto(&self, proto: u8) -> bool {
+        if self.protos.is_empty() {
+            matches!(proto, 1 | 6 | 17 | 58)
+        } else {
+            self.protos.contains(&proto)
+        }
+    }
+
+    fn allows(&self, proto: u8, src: IpAddr, dst: IpAddr, dst_port: Option<u16>) -> bool {
+        if !self.matches_proto(proto) || !self.src.iter().any(|m| m.contains(src)) {
+            return false;
+        }
+        self.dst.iter().any(|(m, first, last)| {
+            if !m.contains(dst) {
+                return false;
+            }
+            match dst_port {
+                Some(port) => port >= *first && port <= *last,
+                None => true,
+            }
+        })
+    }
+}
+
+/// Compiled Tailscale `PacketFilter` / `PacketFilters` ACL rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PacketFilter {
+    rules: Vec<CompiledRule>,
+}
+impl PacketFilter {
+    pub fn compile<'a>(rules: impl IntoIterator<Item = &'a FilterRule>) -> Self {
+        Self {
+            rules: rules.into_iter().map(CompiledRule::from_tailcfg).collect(),
+        }
+    }
+
+    pub fn allows_tcp(&self, src: IpAddr, dst: IpAddr, dst_port: u16) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.allows(6, src, dst, Some(dst_port)))
+    }
+}
+
 /// The `serve` ports and the peer addresses allowed on each (`None`: every
-/// peer in the network map, which the router already enforces).
+/// peer in the network map, which the router already enforces), plus the
+/// optional Tailscale `PacketFilter` ACL from the control plane.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Gate {
     pub ports: BTreeMap<u16, Option<Vec<IpAddr>>>,
+    pub packet_filter: Option<PacketFilter>,
 }
 impl Gate {
-    /// Whether a decrypted packet may enter the stack. Only TCP to a `serve`
-    /// port is checked; everything else is the stack's own traffic. Denied
-    /// packets vanish without a RST, so probes cannot tell the port is open.
+    /// Whether a decrypted packet may enter the stack. Denied packets vanish
+    /// without a RST, so probes cannot tell the port is open.
     fn admits(&self, packet: &[u8]) -> Admission {
-        if self.ports.is_empty() {
+        if self.ports.is_empty() && self.packet_filter.is_none() {
             return Admission::Pass;
         }
-        let (source, tcp) = match packet.first().map(|b| b >> 4) {
+        let (source, dest, tcp) = match packet.first().map(|b| b >> 4) {
             Some(4) if packet.len() >= 20 => {
                 let header = usize::from(packet[0] & 0x0f) * 4;
                 if packet[9] != 6 || header < 20 {
@@ -71,7 +192,12 @@ impl Gate {
                     return Admission::Denied { syn: false };
                 }
                 let source: [u8; 4] = packet[12..16].try_into().unwrap();
-                (IpAddr::from(source), packet.get(header..))
+                let dest: [u8; 4] = packet[16..20].try_into().unwrap();
+                (
+                    IpAddr::from(source),
+                    IpAddr::from(dest),
+                    packet.get(header..),
+                )
             }
             Some(6) if packet.len() >= 40 => {
                 match packet[6] {
@@ -81,7 +207,8 @@ impl Gate {
                     _ => return Admission::Pass,
                 }
                 let source: [u8; 16] = packet[8..24].try_into().unwrap();
-                (IpAddr::from(source), packet.get(40..))
+                let dest: [u8; 16] = packet[24..40].try_into().unwrap();
+                (IpAddr::from(source), IpAddr::from(dest), packet.get(40..))
             }
             _ => return Admission::Pass,
         };
@@ -89,13 +216,31 @@ impl Gate {
             return Admission::Denied { syn: false };
         };
         let port = u16::from_be_bytes([tcp[2], tcp[3]]);
+        let is_syn = tcp[13] & 0x12 == 0x02;
         match self.ports.get(&port) {
-            None => Admission::Pass,
-            Some(None) => Admission::Pass,
-            Some(Some(allowed)) if allowed.contains(&source) => Admission::Pass,
-            Some(Some(_)) => Admission::Denied {
-                syn: tcp[13] & 0x12 == 0x02,
-            },
+            Some(allow) => {
+                if let Some(allowed) = allow
+                    && !allowed.contains(&source)
+                {
+                    return Admission::Denied { syn: is_syn };
+                }
+                if let Some(filter) = &self.packet_filter
+                    && !filter.allows_tcp(source, dest, port)
+                {
+                    return Admission::Denied { syn: is_syn };
+                }
+                Admission::Pass
+            }
+            None => {
+                // Replies to our own outbound connections never have SYN without ACK.
+                if is_syn
+                    && let Some(filter) = &self.packet_filter
+                    && !filter.allows_tcp(source, dest, port)
+                {
+                    return Admission::Denied { syn: false };
+                }
+                Admission::Pass
+            }
         }
     }
 }
@@ -853,6 +998,7 @@ mod tests {
     fn served(port: u16, allow: Option<Vec<IpAddr>>) -> Gate {
         Gate {
             ports: BTreeMap::from([(port, allow)]),
+            packet_filter: None,
         }
     }
 
@@ -1002,6 +1148,87 @@ mod tests {
         let mut df = tcp_v4([100, 64, 0, 2], 47821, 0x02);
         df[6] = 0x40;
         assert_eq!(gate.admits(&df), Admission::Pass);
+    }
+
+    #[test]
+    fn gate_enforces_tailscale_packet_filter_with_serve_allow() {
+        use crate::tailcfg::{FilterRule, NetPortRange, PortRange};
+        fn tcp_v4(source: [u8; 4], dest: [u8; 4], port: u16, flags: u8) -> Vec<u8> {
+            let mut packet = vec![0; 40];
+            packet[0] = 0x45;
+            packet[9] = 6;
+            packet[12..16].copy_from_slice(&source);
+            packet[16..20].copy_from_slice(&dest);
+            packet[22..24].copy_from_slice(&port.to_be_bytes());
+            packet[33] = flags;
+            packet
+        }
+        let rules = vec![
+            FilterRule {
+                src_ips: vec!["100.64.0.2".into(), "100.64.1.0/24".into()],
+                src_bits: vec![],
+                dst_ports: vec![NetPortRange {
+                    ip: "100.64.0.1".into(),
+                    bits: None,
+                    ports: PortRange {
+                        first: 47821,
+                        last: 47821,
+                    },
+                }],
+                ip_proto: vec![6],
+            },
+            // UDP-only rule must not admit TCP.
+            FilterRule {
+                src_ips: vec!["100.64.0.9".into()],
+                src_bits: vec![],
+                dst_ports: vec![NetPortRange {
+                    ip: "*".into(),
+                    bits: None,
+                    ports: PortRange {
+                        first: 0,
+                        last: 65535,
+                    },
+                }],
+                ip_proto: vec![17],
+            },
+        ];
+        // Even with `serve.allow: None` (all peers), PacketFilter restricts access.
+        let gate = Gate {
+            ports: BTreeMap::from([(47821, None)]),
+            packet_filter: Some(PacketFilter::compile(&rules)),
+        };
+        assert_eq!(
+            gate.admits(&tcp_v4([100, 64, 0, 2], [100, 64, 0, 1], 47821, 0x02)),
+            Admission::Pass
+        );
+        assert_eq!(
+            gate.admits(&tcp_v4([100, 64, 1, 55], [100, 64, 0, 1], 47821, 0x02)),
+            Admission::Pass
+        );
+        // Peer not matching PacketFilter is denied even though serve.allow is None.
+        assert_eq!(
+            gate.admits(&tcp_v4([100, 64, 0, 3], [100, 64, 0, 1], 47821, 0x02)),
+            Admission::Denied { syn: true }
+        );
+        // Peer with UDP-only ACL rule is denied on TCP.
+        assert_eq!(
+            gate.admits(&tcp_v4([100, 64, 0, 9], [100, 64, 0, 1], 47821, 0x02)),
+            Admission::Denied { syn: true }
+        );
+        // Replies (SYN-ACK) to our own outbound connections still pass.
+        assert_eq!(
+            gate.admits(&tcp_v4([100, 64, 0, 3], [100, 64, 0, 1], 49200, 0x12)),
+            Admission::Pass
+        );
+        // Empty PacketFilter (`[]`) denies all inbound SYNs.
+        let deny_all = Gate {
+            ports: BTreeMap::from([(47821, None)]),
+            packet_filter: Some(PacketFilter::compile(std::iter::empty::<&FilterRule>())),
+        };
+        assert_eq!(
+            deny_all.admits(&tcp_v4([100, 64, 0, 2], [100, 64, 0, 1], 47821, 0x02)),
+            Admission::Denied { syn: true }
+        );
     }
 
     #[test]

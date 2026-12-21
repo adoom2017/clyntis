@@ -202,6 +202,35 @@ pub struct DerpNode {
     pub stun_only: bool,
 }
 
+#[derive(Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct PortRange {
+    pub first: u16,
+    pub last: u16,
+}
+
+#[derive(Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct NetPortRange {
+    #[serde(rename = "IP")]
+    pub ip: String,
+    pub bits: Option<u8>,
+    pub ports: PortRange,
+}
+
+#[derive(Deserialize, Debug, Default, Clone, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct FilterRule {
+    #[serde(rename = "SrcIPs", deserialize_with = "null_as_default")]
+    pub src_ips: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub src_bits: Vec<u8>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub dst_ports: Vec<NetPortRange>,
+    #[serde(rename = "IPProto", deserialize_with = "null_as_default")]
+    pub ip_proto: Vec<i32>,
+}
+
 #[derive(Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct MapResponse {
@@ -219,6 +248,11 @@ pub struct MapResponse {
     #[serde(deserialize_with = "null_as_default")]
     pub online_change: BTreeMap<String, bool>,
     pub domain: String,
+    /// Full packet filter ("base" chunk); `None` means unchanged, `Some([])` denies all.
+    #[serde(alias = "PacketFilterRules")]
+    pub packet_filter: Option<Vec<FilterRule>>,
+    /// Incremental named packet filter chunks; `None` deletes a chunk, `"*": null` clears all.
+    pub packet_filters: Option<BTreeMap<String, Option<Vec<FilterRule>>>>,
 }
 
 #[cfg(test)]
@@ -275,5 +309,38 @@ mod tests {
         assert!(map.peers_removed.is_empty());
         assert!(map.peers_changed_patch.is_empty());
         assert!(map.online_change.is_empty());
+    }
+
+    #[test]
+    fn parses_packet_filter_and_incremental_packet_filters() {
+        let json = r#"{
+            "PacketFilter": [
+                {
+                    "SrcIPs": ["100.64.0.2", "100.64.1.0/24", "100.64.2.1-100.64.2.10"],
+                    "DstPorts": [{"IP": "100.64.0.1", "Ports": {"First": 443, "Last": 443}}],
+                    "IPProto": [6]
+                }
+            ],
+            "PacketFilters": {
+                "*": null,
+                "extra": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": {"First": 80, "Last": 8080}}]}]
+            }
+        }"#;
+        let map: MapResponse = serde_json::from_str(json).unwrap();
+        let pf = map.packet_filter.unwrap();
+        assert_eq!(pf.len(), 1);
+        assert_eq!(pf[0].src_ips.len(), 3);
+        assert_eq!(pf[0].dst_ports[0].ip, "100.64.0.1");
+        assert_eq!(
+            pf[0].dst_ports[0].ports,
+            PortRange {
+                first: 443,
+                last: 443
+            }
+        );
+        assert_eq!(pf[0].ip_proto, vec![6]);
+        let pfs = map.packet_filters.unwrap();
+        assert_eq!(pfs.get("*"), Some(&None));
+        assert_eq!(pfs.get("extra").unwrap().as_ref().unwrap().len(), 1);
     }
 }

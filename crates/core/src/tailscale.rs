@@ -54,11 +54,17 @@ impl clyntis_tailscale::Dialer for CoreDialer {
             .await
     }
     async fn bind_udp(&self) -> Result<tokio::net::UdpSocket> {
+        if self.via.is_some() {
+            anyhow::bail!("direct UDP disabled while dialer-proxy is configured");
+        }
         let core = self.core.upgrade().context("proxy core stopped")?;
         // Bound like the core's own UDP: outside the TUN, on the physical exit.
         clyntis_platform::udp_bind_for("0.0.0.0:0".parse()?, Some(PROBE.parse()?), &*core.hooks)
     }
     async fn local_ipv4(&self) -> Option<IpAddr> {
+        if self.via.is_some() {
+            return None;
+        }
         let core = self.core.upgrade()?;
         let socket = clyntis_platform::udp_bind_for(
             "0.0.0.0:0".parse().ok()?,
@@ -191,6 +197,7 @@ fn options(core: &Core, proxy: &Proxy) -> clyntis_tailscale::Options {
                 allow: rule.allow.clone(),
             })
             .collect(),
+        direct_udp: proxy.dialer_proxy.is_none(),
     }
 }
 
@@ -299,5 +306,25 @@ mod tests {
         assert_eq!(expand_hostname("Home_Mac", "macos", None), "home-mac");
         let long = "a".repeat(70);
         assert_eq!(expand_hostname(&long, "linux", None).len(), 63);
+    }
+
+    #[tokio::test]
+    async fn dialer_proxy_disables_direct_udp_and_local_ipv4() {
+        use clyntis_tailscale::Dialer;
+        let config = clyntis_config::Config::parse(
+            b"proxies:\n  - {name: relay, type: vless, server: example.com, port: 443, uuid: 11111111-1111-4111-8111-111111111111}\n  - {name: ts-direct, type: tailscale, auth-key: tskey-auth-x}\n  - {name: ts-via, type: tailscale, auth-key: tskey-auth-x, dialer-proxy: relay}\n",
+        )
+        .unwrap();
+        let core =
+            crate::Core::new(config, std::sync::Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        assert!(super::options(&core, &core.config.proxies[1]).direct_udp);
+        assert!(!super::options(&core, &core.config.proxies[2]).direct_udp);
+
+        let proxied_dialer = super::CoreDialer {
+            core: std::sync::Arc::downgrade(&core),
+            via: Some("relay".into()),
+        };
+        assert!(proxied_dialer.bind_udp().await.is_err());
+        assert!(proxied_dialer.local_ipv4().await.is_none());
     }
 }

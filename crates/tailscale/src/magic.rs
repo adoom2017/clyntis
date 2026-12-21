@@ -49,6 +49,8 @@ const DERP_RETRY_MAX: Duration = Duration::from_secs(60);
 const MAX_ENDPOINTS: usize = 8;
 const PONG_RATE_WINDOW: Duration = Duration::from_secs(1);
 const MAX_PONGS_PER_WINDOW: u32 = 10;
+/// Consecutive home DERP region failures before asking control to re-measure home DERP.
+const HOME_FAILURES_REMEASURE: u32 = 3;
 /// DERP-relayed pongs report this as the source (tailcfg.DerpMagicIP).
 const DERP_MAGIC_IP: Ipv4Addr = Ipv4Addr::new(127, 3, 3, 40);
 
@@ -67,6 +69,8 @@ pub struct Routes {
     /// Longest prefix first.
     pub table: Vec<(IpNet, Peer)>,
     pub peers: HashMap<Public, Peer>,
+    /// This node's own tailnet addresses, never accepted as a peer's source IP.
+    pub local_ips: Vec<IpAddr>,
     pub derp: DerpMap,
     pub home: u32,
 }
@@ -160,6 +164,9 @@ enum Via {
     Derp(Public),
 }
 
+/// Result of connecting a DERP region: `(region_id, link, next_node_index)`.
+type LinkEvent = (u32, Option<derp::Link>, usize);
+
 struct Router {
     key: Private,
     disco: Private,
@@ -170,13 +177,18 @@ struct Router {
     regions: HashMap<u32, Region>,
     /// Regions whose last connection failed: when to retry, and the wait so far.
     derp_retry: HashMap<u32, (Instant, Duration)>,
+    /// Next node index to try within each DERP region for failover rotation.
+    derp_node_index: HashMap<u32, usize>,
+    /// Consecutive home DERP failures; signals `home_unhealthy` once threshold hits.
+    home_failures: u32,
+    home_unhealthy: watch::Sender<u64>,
     tunnels: HashMap<Public, Tunn>,
     states: HashMap<Public, PeerState>,
     by_addr: HashMap<SocketAddr, Public>,
     next_index: u32,
     to_stack: mpsc::Sender<Vec<u8>>,
     derp_in: mpsc::Sender<(Public, Vec<u8>)>,
-    links: mpsc::Sender<(u32, Option<derp::Link>)>,
+    links: mpsc::Sender<LinkEvent>,
     udp: Option<Arc<UdpSocket>>,
     udp_stop: CancellationToken,
     local_ip: Option<IpAddr>,
@@ -319,9 +331,20 @@ impl Router {
             return;
         }
         state.last_discovery = Some(now);
-        let mut candidates = peer.endpoints.clone();
+        let allow_loopback = self.allow_loopback;
+        // Filter unsupported IPv6 and unsafe targets BEFORE truncating so
+        // IPv6-heavy peers never starve IPv4 or learned candidates.
+        let mut candidates: Vec<SocketAddr> = peer
+            .endpoints
+            .iter()
+            .copied()
+            .filter(|addr| !addr.is_ipv6() && is_valid_ping_target(addr.ip(), allow_loopback))
+            .collect();
         for addr in &state.learned {
-            if !candidates.contains(addr) {
+            if !addr.is_ipv6()
+                && is_valid_ping_target(addr.ip(), allow_loopback)
+                && !candidates.contains(addr)
+            {
                 candidates.push(*addr);
             }
         }
@@ -413,17 +436,20 @@ impl Router {
             }
             Message::CallMeMaybe(endpoints) => {
                 let allow_loopback = self.allow_loopback;
+                let valid: Vec<SocketAddr> = endpoints
+                    .into_iter()
+                    .filter(|addr| {
+                        !addr.is_ipv6() && is_valid_ping_target(addr.ip(), allow_loopback)
+                    })
+                    .collect();
                 let state = self.states.entry(peer.key).or_default();
-                for addr in &endpoints {
-                    if !addr.is_ipv6()
-                        && is_valid_ping_target(addr.ip(), allow_loopback)
-                        && !state.learned.contains(addr)
-                    {
+                for addr in &valid {
+                    if !state.learned.contains(addr) {
                         state.learned.push(*addr);
                     }
                 }
                 state.learned.truncate(MAX_ENDPOINTS * 2);
-                for addr in endpoints.into_iter().take(MAX_ENDPOINTS) {
+                for addr in valid.into_iter().take(MAX_ENDPOINTS) {
                     self.ping(&peer, addr);
                 }
             }
@@ -437,10 +463,22 @@ impl Router {
             .is_some_and(|(at, _)| Instant::now() < *at)
     }
 
-    fn derp_result(&mut self, region: u32, connected: bool) {
+    fn derp_result(&mut self, region: u32, connected: bool, next_index: usize) {
+        self.derp_node_index.insert(region, next_index);
+        let is_home = self.routes.borrow().home == region && region != 0;
         if connected {
             self.derp_retry.remove(&region);
+            if is_home {
+                self.home_failures = 0;
+            }
             return;
+        }
+        if is_home {
+            self.home_failures = self.home_failures.saturating_add(1);
+            if self.home_failures >= HOME_FAILURES_REMEASURE {
+                self.home_failures = 0;
+                self.home_unhealthy.send_modify(|n| *n = n.wrapping_add(1));
+            }
         }
         let wait = self
             .derp_retry
@@ -457,21 +495,22 @@ impl Router {
 
     fn connect(&self, region: u32) {
         let routes = self.routes.borrow().clone();
-        let Some(node) = routes
+        let nodes: Vec<_> = routes
             .derp
             .regions
             .values()
             .find(|r| r.region_id == region)
-            .and_then(|r| r.nodes.iter().find(|n| !n.stun_only))
-            .cloned()
-        else {
+            .map(|r| r.nodes.iter().filter(|n| !n.stun_only).cloned().collect())
+            .unwrap_or_default();
+        if nodes.is_empty() {
             tracing::warn!(region, "Tailscale DERP region missing from the map");
             let links = self.links.clone();
             tokio::spawn(async move {
-                let _ = links.send((region, None)).await;
+                let _ = links.send((region, None, 0)).await;
             });
             return;
-        };
+        }
+        let start = self.derp_node_index.get(&region).copied().unwrap_or(0) % nodes.len();
         let (dialer, key, inbound, links) = (
             self.dialer.clone(),
             self.key.clone(),
@@ -480,17 +519,27 @@ impl Router {
         );
         let home = region == routes.home;
         tokio::spawn(async move {
-            let link = match derp::connect(&*dialer, &node, &key, home, inbound).await {
-                Ok(link) => {
-                    tracing::info!(region, server = %node.host_name, home, "Tailscale DERP connected");
-                    Some(link)
+            let count = nodes.len();
+            let mut connected = None;
+            let mut next_index = (start + 1) % count;
+            for offset in 0..count {
+                let idx = (start + offset) % count;
+                let node = &nodes[idx];
+                match derp::connect(&*dialer, node, &key, home, inbound.clone()).await {
+                    Ok(link) => {
+                        tracing::info!(region, server = %node.host_name, home, "Tailscale DERP connected");
+                        connected = Some(link);
+                        // Advance past this node so a later RESTARTING/disconnect
+                        // rotates to the next node in the region.
+                        next_index = (idx + 1) % count;
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(region, server = %node.host_name, error = %format!("{error:#}"), "Tailscale DERP connection failed");
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(region, server = %node.host_name, error = %format!("{error:#}"), "Tailscale DERP connection failed");
-                    None
-                }
-            };
-            let _ = links.send((region, link)).await;
+            }
+            let _ = links.send((region, connected, next_index)).await;
         });
     }
 
@@ -514,8 +563,11 @@ impl Router {
                         input = &[];
                         continue;
                     }
-                    TunnResult::WriteToTunnelV4(data, _) | TunnResult::WriteToTunnelV6(data, _) => {
-                        stack.push(data.to_vec());
+                    TunnResult::WriteToTunnelV4(data, src) => {
+                        stack.push((IpAddr::V4(src), data.to_vec()));
+                    }
+                    TunnResult::WriteToTunnelV6(data, src) => {
+                        stack.push((IpAddr::V6(src), data.to_vec()));
                     }
                     TunnResult::Err(error) => {
                         tracing::debug!(peer = ?peer, ?error, "WireGuard rejected a packet");
@@ -529,7 +581,29 @@ impl Router {
         for datagram in network {
             self.send(&peer, datagram);
         }
-        for packet in stack {
+        let verified: Vec<Vec<u8>> = {
+            let routes = self.routes.borrow();
+            stack
+                .into_iter()
+                .filter_map(|(src, packet)| {
+                    // WireGuard cryptokey routing: verify inner source IP maps
+                    // back to this peer's AllowedIPs and is not our own IP.
+                    if !routes.local_ips.contains(&src)
+                        && routes.lookup(src).is_some_and(|p| p.key == peer)
+                    {
+                        Some(packet)
+                    } else {
+                        tracing::warn!(
+                            peer = ?peer,
+                            %src,
+                            "WireGuard packet dropped: source IP not in peer AllowedIPs"
+                        );
+                        None
+                    }
+                })
+                .collect()
+        };
+        for packet in verified {
             if self.to_stack.try_send(packet).is_err() {
                 tracing::debug!("Tailscale netstack is congested; dropping a packet");
             }
@@ -684,6 +758,8 @@ impl Router {
     fn network_changed(&mut self) {
         self.regions.clear();
         self.derp_retry.clear();
+        self.derp_node_index.clear();
+        self.home_failures = 0;
         self.by_addr.clear();
         for state in self.states.values_mut() {
             state.best = None;
@@ -857,10 +933,24 @@ pub async fn run(
     endpoints: watch::Sender<Endpoints>,
     paths: Paths,
     network: watch::Receiver<u64>,
+    home_unhealthy: watch::Sender<u64>,
+    direct_udp: bool,
     stop: CancellationToken,
 ) {
     run_inner(
-        key, disco, dialer, routes, open, from_stack, to_stack, endpoints, paths, network, stop,
+        key,
+        disco,
+        dialer,
+        routes,
+        open,
+        from_stack,
+        to_stack,
+        endpoints,
+        paths,
+        network,
+        home_unhealthy,
+        direct_udp,
+        stop,
         false,
     )
     .await;
@@ -878,14 +968,22 @@ async fn run_inner(
     endpoints: watch::Sender<Endpoints>,
     paths: Paths,
     mut network: watch::Receiver<u64>,
+    home_unhealthy: watch::Sender<u64>,
+    direct_udp: bool,
     stop: CancellationToken,
     allow_loopback: bool,
 ) {
     let (derp_in, mut derp_rx) = mpsc::channel(1024);
     let (links, mut links_rx) = mpsc::channel(16);
     let (udp_in, mut udp_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
-    let (udp, udp_stop) = open_udp(&*dialer, udp_in.clone(), &stop).await;
-    let local_ip = dialer.local_ipv4().await;
+    let (udp, udp_stop, local_ip) = if direct_udp {
+        let (udp, udp_stop) = open_udp(&*dialer, udp_in.clone(), &stop).await;
+        let local_ip = dialer.local_ipv4().await;
+        (udp, udp_stop, local_ip)
+    } else {
+        tracing::info!("Tailscale direct UDP disabled; peers are reached through DERP only");
+        (None, stop.child_token(), None)
+    };
     let mut router = Router {
         key,
         disco,
@@ -894,6 +992,9 @@ async fn run_inner(
         open,
         regions: HashMap::new(),
         derp_retry: HashMap::new(),
+        derp_node_index: HashMap::new(),
+        home_failures: 0,
+        home_unhealthy,
         tunnels: HashMap::new(),
         states: HashMap::new(),
         by_addr: HashMap::new(),
@@ -926,8 +1027,8 @@ async fn run_inner(
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
-            Some((region, link)) = links_rx.recv() => {
-                router.derp_result(region, link.is_some());
+            Some((region, link, next_index)) = links_rx.recv() => {
+                router.derp_result(region, link.is_some(), next_index);
                 match (router.regions.remove(&region), link) {
                     (Some(Region::Connecting(queue)), Some(link)) => {
                         for (peer, packet) in queue {
@@ -964,10 +1065,16 @@ async fn run_inner(
                     continue;
                 }
                 router.udp_stop.cancel();
-                let (udp, udp_stop) = open_udp(&*router.dialer, udp_in.clone(), &stop).await;
-                router.udp = udp;
-                router.udp_stop = udp_stop;
-                router.local_ip = router.dialer.local_ipv4().await;
+                if direct_udp {
+                    let (udp, udp_stop) = open_udp(&*router.dialer, udp_in.clone(), &stop).await;
+                    router.udp = udp;
+                    router.udp_stop = udp_stop;
+                    router.local_ip = router.dialer.local_ipv4().await;
+                } else {
+                    router.udp = None;
+                    router.udp_stop = stop.child_token();
+                    router.local_ip = None;
+                }
                 router.network_changed();
             }
             _ = tokio::time::sleep_until(tick) => {
@@ -1085,6 +1192,8 @@ mod tests {
             endpoints,
             Default::default(),
             watch::channel(0).1,
+            watch::channel(0).0,
+            true,
             stop.clone(),
             true,
         ));
@@ -1186,5 +1295,390 @@ mod tests {
         }
         assert!(!state.allow_pong(start));
         assert!(state.allow_pong(start + PONG_RATE_WINDOW));
+    }
+
+    fn ip_packet_from(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = 20 + 8 + payload.len();
+        let mut p = vec![
+            0x45,
+            0,
+            (total >> 8) as u8,
+            total as u8,
+            0,
+            0,
+            0,
+            0,
+            64,
+            17,
+            0,
+            0,
+        ];
+        p.extend_from_slice(&src);
+        p.extend_from_slice(&dst);
+        let mut sum: u32 = p
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32)
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let checksum = !(sum as u16);
+        p[10..12].copy_from_slice(&checksum.to_be_bytes());
+        p.extend_from_slice(&[0x30, 0x39, 0x30, 0x39]);
+        p.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        p.extend_from_slice(&[0, 0]);
+        p.extend_from_slice(payload);
+        p
+    }
+
+    fn make_test_router(
+        ours: Private,
+        our_disco: Private,
+        dialer: Arc<dyn Dialer>,
+        routes: Routes,
+        udp: Option<Arc<UdpSocket>>,
+        allow_loopback: bool,
+    ) -> (Router, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<LinkEvent>) {
+        let (_routes_tx, routes_rx) = watch::channel(routes);
+        // Leak `_routes_tx`? No — keep a sender in a background future or return it;
+        // `watch::Receiver::borrow()` works even after sender drops.
+        let (to_stack, from_router) = mpsc::channel(16);
+        let (derp_in, _derp_rx) = mpsc::channel(16);
+        let (links, links_rx) = mpsc::channel(16);
+        let (endpoints, _) = watch::channel(Vec::new());
+        let (home_unhealthy, _) = watch::channel(0);
+        let router = Router {
+            key: ours,
+            disco: our_disco,
+            dialer,
+            routes: routes_rx,
+            open: watch::channel(Vec::new()).1,
+            regions: HashMap::new(),
+            derp_retry: HashMap::new(),
+            derp_node_index: HashMap::new(),
+            home_failures: 0,
+            home_unhealthy,
+            tunnels: HashMap::new(),
+            states: HashMap::new(),
+            by_addr: HashMap::new(),
+            next_index: 1,
+            to_stack,
+            derp_in,
+            links,
+            udp,
+            udp_stop: CancellationToken::new(),
+            local_ip: None,
+            stun_pending: HashMap::new(),
+            last_stun: None,
+            stun_addrs: Vec::new(),
+            stun_round: Vec::new(),
+            endpoints,
+            paths: Default::default(),
+            ticks: 0,
+            buf: vec![0; BUFFER],
+            allow_loopback,
+        };
+        (router, from_router, links_rx)
+    }
+
+    #[tokio::test]
+    async fn drops_wireguard_packets_with_spoofed_source_ip() {
+        let (ours, our_disco) = (Private::generate(), Private::generate());
+        let (peer_a, disco_a) = (Private::generate(), Private::generate());
+        let (peer_b, disco_b) = (Private::generate(), Private::generate());
+        let a = Peer {
+            key: peer_a.public(),
+            region: 0,
+            disco: disco_a.public(),
+            endpoints: vec![],
+        };
+        let b = Peer {
+            key: peer_b.public(),
+            region: 0,
+            disco: disco_b.public(),
+            endpoints: vec![],
+        };
+        // peer_a owns 100.64.0.2/32; peer_b is an exit node with 100.64.0.3/32 and 0.0.0.0/0.
+        let routes = Routes {
+            table: vec![
+                ("100.64.0.2/32".parse().unwrap(), a.clone()),
+                ("100.64.0.3/32".parse().unwrap(), b.clone()),
+                ("0.0.0.0/0".parse().unwrap(), b.clone()),
+            ],
+            peers: HashMap::from([(a.key, a.clone()), (b.key, b.clone())]),
+            local_ips: vec!["100.64.0.1".parse().unwrap()],
+            ..Default::default()
+        };
+        let (mut router, mut from_router, _links_rx) = make_test_router(
+            ours.clone(),
+            our_disco,
+            Arc::new(Loopback),
+            routes,
+            None,
+            false,
+        );
+
+        // Complete a WireGuard handshake between peer_b and our router.
+        let mut b_tunn = Tunn::new(
+            peer_b.0.clone(),
+            x25519_dalek::PublicKey::from(ours.public().0),
+            None,
+            None,
+            11,
+            None,
+        );
+        let mut buf = vec![0u8; BUFFER];
+        let TunnResult::WriteToNetwork(init) = b_tunn.format_handshake_initiation(&mut buf, false)
+        else {
+            panic!("expected handshake init");
+        };
+        let init = init.to_vec();
+        // Feed init directly to our router's tunnel to get the handshake response.
+        let mut resp_buf = vec![0u8; BUFFER];
+        let TunnResult::WriteToNetwork(resp) =
+            router
+                .tunnel(&b.key)
+                .decapsulate(None, &init, &mut resp_buf)
+        else {
+            panic!("expected handshake response");
+        };
+        let resp = resp.to_vec();
+        let TunnResult::WriteToNetwork(confirm) = b_tunn.decapsulate(None, &resp, &mut buf) else {
+            panic!("expected handshake confirmation keepalive");
+        };
+        router.wireguard(b.key, confirm);
+
+        // 1. peer_b spoofs peer_a's IP (100.64.0.2): MUST be dropped even though
+        //    peer_b has 0.0.0.0/0 (longest-prefix match belongs to peer_a).
+        let spoofed_peer = ip_packet_from([100, 64, 0, 2], [100, 64, 0, 1], b"spoof-a");
+        let TunnResult::WriteToNetwork(dg) = b_tunn.encapsulate(&spoofed_peer, &mut buf) else {
+            panic!("expected encrypted datagram");
+        };
+        router.wireguard(b.key, dg);
+        assert!(from_router.try_recv().is_err());
+
+        // 2. peer_b spoofs our own local IP (100.64.0.1): MUST be dropped.
+        let spoofed_local = ip_packet_from([100, 64, 0, 1], [100, 64, 0, 1], b"spoof-me");
+        let TunnResult::WriteToNetwork(dg) = b_tunn.encapsulate(&spoofed_local, &mut buf) else {
+            panic!("expected encrypted datagram");
+        };
+        router.wireguard(b.key, dg);
+        assert!(from_router.try_recv().is_err());
+
+        // 3. peer_b sends from its own IP (100.64.0.3): MUST be delivered.
+        let legit_own = ip_packet_from([100, 64, 0, 3], [100, 64, 0, 1], b"legit-b");
+        let TunnResult::WriteToNetwork(dg) = b_tunn.encapsulate(&legit_own, &mut buf) else {
+            panic!("expected encrypted datagram");
+        };
+        router.wireguard(b.key, dg);
+        assert_eq!(from_router.try_recv().unwrap(), legit_own);
+
+        // 4. peer_b (exit node) sends from public IP 8.8.8.8: MUST be delivered.
+        let legit_exit = ip_packet_from([8, 8, 8, 8], [100, 64, 0, 1], b"legit-exit");
+        let TunnResult::WriteToNetwork(dg) = b_tunn.encapsulate(&legit_exit, &mut buf) else {
+            panic!("expected encrypted datagram");
+        };
+        router.wireguard(b.key, dg);
+        assert_eq!(from_router.try_recv().unwrap(), legit_exit);
+    }
+
+    #[tokio::test]
+    async fn filters_ipv6_endpoints_before_truncating_candidates() {
+        let (ours, our_disco) = (Private::generate(), Private::generate());
+        let (theirs, their_disco) = (Private::generate(), Private::generate());
+        let peer_v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v4_addr = peer_v4.local_addr().unwrap();
+        // 10 IPv6 endpoints followed by 1 valid IPv4 endpoint: previously
+        // `truncate(8)` / `take(8)` kept only IPv6 and pinged nothing.
+        let mut endpoints: Vec<SocketAddr> = (0..10u16)
+            .map(|i| format!("[2001:db8::{i}]:41641").parse().unwrap())
+            .collect();
+        endpoints.push(v4_addr);
+
+        let peer = Peer {
+            key: theirs.public(),
+            region: 0,
+            disco: their_disco.public(),
+            endpoints: endpoints.clone(),
+        };
+        let routes = Routes {
+            table: vec![("100.64.0.2/32".parse().unwrap(), peer.clone())],
+            peers: HashMap::from([(peer.key, peer.clone())]),
+            ..Default::default()
+        };
+        let our_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        our_udp.writable().await.unwrap();
+        let (mut router, _from_router, _links_rx) = make_test_router(
+            ours,
+            our_disco.clone(),
+            Arc::new(Loopback),
+            routes,
+            Some(our_udp),
+            true,
+        );
+
+        // 1. discover() must reach the trailing IPv4 endpoint.
+        router.discover(&peer.key, true);
+        let mut buf = vec![0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer_v4.recv_from(&mut buf))
+            .await
+            .expect("discover() starved IPv4 behind IPv6 endpoints")
+            .unwrap();
+        assert!(matches!(
+            disco::open(&their_disco, &buf[..n]),
+            Some((_, Message::Ping { .. }))
+        ));
+
+        // 2. CallMeMaybe with 10 IPv6 endpoints before the IPv4 endpoint must also ping IPv4.
+        let cmm = disco::seal(
+            &their_disco,
+            &our_disco.public(),
+            &Message::CallMeMaybe(endpoints),
+        );
+        router.handle_disco(Via::Derp(peer.key), &cmm);
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer_v4.recv_from(&mut buf))
+            .await
+            .expect("CallMeMaybe starved IPv4 behind IPv6 endpoints")
+            .unwrap();
+        assert!(matches!(
+            disco::open(&their_disco, &buf[..n]),
+            Some((_, Message::Ping { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn derp_connect_fails_over_to_backup_node_in_region() {
+        use crate::tailcfg::{DerpNode, DerpRegion};
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct FailoverDialer {
+            attempts: Mutex<Vec<String>>,
+            server: Mutex<Option<tokio::io::DuplexStream>>,
+        }
+        #[async_trait::async_trait]
+        impl Dialer for FailoverDialer {
+            async fn connect_tcp(&self, _: &str, _: u16) -> anyhow::Result<BoxStream> {
+                anyhow::bail!("unused")
+            }
+            async fn connect_tls(&self, host: &str, _: u16) -> anyhow::Result<BoxStream> {
+                self.attempts.lock().unwrap().push(host.to_owned());
+                if host == "derp1a.test" {
+                    anyhow::bail!("node 1a down");
+                }
+                Ok(Box::new(
+                    self.server
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .ok_or_else(|| anyhow::anyhow!("no stream"))?,
+                ))
+            }
+            async fn resolve(&self, _: &str) -> anyhow::Result<Vec<IpAddr>> {
+                Ok(vec![])
+            }
+            async fn bind_udp(&self) -> anyhow::Result<UdpSocket> {
+                anyhow::bail!("unused")
+            }
+            async fn local_ipv4(&self) -> Option<IpAddr> {
+                None
+            }
+        }
+
+        let (client_io, mut server_io) = tokio::io::duplex(1 << 16);
+        let dialer = Arc::new(FailoverDialer {
+            attempts: Mutex::new(Vec::new()),
+            server: Mutex::new(Some(client_io)),
+        });
+        let derp_map = DerpMap {
+            regions: std::collections::BTreeMap::from([(
+                "1".into(),
+                DerpRegion {
+                    region_id: 1,
+                    region_code: "nyc".into(),
+                    avoid: false,
+                    no_measure_no_home: false,
+                    nodes: vec![
+                        DerpNode {
+                            name: "1a".into(),
+                            host_name: "derp1a.test".into(),
+                            ..Default::default()
+                        },
+                        DerpNode {
+                            name: "1b".into(),
+                            host_name: "derp1b.test".into(),
+                            ..Default::default()
+                        },
+                    ],
+                },
+            )]),
+        };
+        let routes = Routes {
+            derp: derp_map,
+            home: 1,
+            ..Default::default()
+        };
+        let (router, _from_router, mut links_rx) = make_test_router(
+            Private::generate(),
+            Private::generate(),
+            dialer.clone(),
+            routes,
+            None,
+            false,
+        );
+
+        let serve = tokio::spawn(async move {
+            let server_key = Private::generate();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                let mut b = [0u8; 1];
+                server_io.read_exact(&mut b).await.unwrap();
+                req.push(b[0]);
+            }
+            server_io
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut greeting = b"DERP\xf0\x9f\x94\x91".to_vec();
+            greeting.extend_from_slice(&server_key.public().0);
+            let mut f = vec![0x01];
+            f.extend_from_slice(&(greeting.len() as u32).to_be_bytes());
+            f.extend_from_slice(&greeting);
+            server_io.write_all(&f).await.unwrap();
+            // Read CLIENT_INFO frame (type 0x02 + 4B len + payload)
+            let mut hdr = [0u8; 5];
+            server_io.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 0x02);
+            let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; len];
+            server_io.read_exact(&mut payload).await.unwrap();
+            let client = Public(payload[..32].try_into().unwrap());
+            let info = derp::seal(&server_key, &client, b"{}");
+            let mut f = vec![0x03];
+            f.extend_from_slice(&(info.len() as u32).to_be_bytes());
+            f.extend_from_slice(&info);
+            server_io.write_all(&f).await.unwrap();
+            server_io
+        });
+
+        router.connect(1);
+        let (region, link, next_index) =
+            tokio::time::timeout(Duration::from_secs(3), links_rx.recv())
+                .await
+                .expect("DERP failover timed out")
+                .unwrap();
+        assert_eq!(region, 1);
+        assert!(
+            link.is_some(),
+            "expected fallback connection to derp1b.test"
+        );
+        assert_eq!(next_index, 0);
+        assert_eq!(
+            *dialer.attempts.lock().unwrap(),
+            vec!["derp1a.test".to_owned(), "derp1b.test".to_owned()]
+        );
+        let _server_io = serve.await.unwrap();
     }
 }

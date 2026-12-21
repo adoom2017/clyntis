@@ -25,6 +25,10 @@ use std::{
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+/// Watchdog timeout for the control map-poll stream: the server sends
+/// `KeepAlive` roughly every 60 s, so 150 s of silence indicates a dead link.
+const MAP_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(150);
+
 /// The `type: tailscale` proxy options (mihomo's field names).
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -38,6 +42,9 @@ pub struct Options {
     pub exit_node: Option<String>,
     pub os: String,
     pub serve: Vec<ServeRule>,
+    /// Whether to bind a direct physical UDP socket for STUN/Disco/WireGuard.
+    /// Disabled when `dialer-proxy` is configured so UDP does not bypass it.
+    pub direct_udp: bool,
 }
 
 /// A TCP port on this node's tailnet address forwarded to `to` on this device.
@@ -55,6 +62,8 @@ struct NetMap {
     peers: BTreeMap<i64, tailcfg::Node>,
     derp: DerpMap,
     domain: String,
+    packet_filter_set: bool,
+    packet_filters: BTreeMap<String, Vec<tailcfg::FilterRule>>,
 }
 impl NetMap {
     fn apply(&mut self, map: MapResponse) {
@@ -66,6 +75,29 @@ impl NetMap {
         }
         if !map.domain.is_empty() {
             self.domain = map.domain;
+        }
+        if let Some(rules) = map.packet_filter {
+            self.packet_filter_set = true;
+            self.packet_filters.insert("base".into(), rules);
+        }
+        if let Some(filters) = map.packet_filters {
+            self.packet_filter_set = true;
+            if filters.get("*") == Some(&None) {
+                self.packet_filters.clear();
+            }
+            for (name, rules) in filters {
+                if name == "*" {
+                    continue;
+                }
+                match rules {
+                    Some(rules) => {
+                        self.packet_filters.insert(name, rules);
+                    }
+                    None => {
+                        self.packet_filters.remove(&name);
+                    }
+                }
+            }
         }
         if let Some(peers) = map.peers {
             self.peers = peers.into_iter().map(|p| (p.id, p)).collect();
@@ -137,7 +169,13 @@ impl NetMap {
                 (rule.port, allowed)
             })
             .collect();
-        netstack::Gate { ports }
+        let packet_filter = self
+            .packet_filter_set
+            .then(|| netstack::PacketFilter::compile(self.packet_filters.values().flatten()));
+        netstack::Gate {
+            ports,
+            packet_filter,
+        }
     }
 
     /// The short MagicDNS name of the node with tailnet address `ip`.
@@ -202,9 +240,15 @@ impl NetMap {
             .into_iter()
             .map(|(net, _, _, _, peer)| (net, peer))
             .collect();
+        let local_ips = self
+            .me
+            .iter()
+            .flat_map(|me| me.addresses.iter().map(IpNet::addr))
+            .collect();
         Routes {
             table,
             peers,
+            local_ips,
             derp: self.derp.clone(),
             home,
         }
@@ -285,6 +329,7 @@ struct Inner {
     endpoints: watch::Receiver<magic::Endpoints>,
     paths: magic::Paths,
     network: watch::Sender<u64>,
+    home_unhealthy: watch::Receiver<u64>,
     /// "connecting", "running" or "error", with the last error.
     lifecycle: Mutex<(&'static str, Option<String>)>,
     gate: watch::Sender<netstack::Gate>,
@@ -379,6 +424,8 @@ impl Node {
         let (endpoints, endpoints_rx) = watch::channel(Vec::new());
         let paths = magic::Paths::default();
         let (network, network_rx) = watch::channel(0u64);
+        let (home_unhealthy, home_unhealthy_rx) = watch::channel(0u64);
+        let direct_udp = options.direct_udp;
         tokio::spawn(magic::run(
             state.node.clone(),
             disco.clone(),
@@ -390,6 +437,8 @@ impl Node {
             endpoints,
             paths.clone(),
             network_rx,
+            home_unhealthy,
+            direct_udp,
             stop.clone(),
         ));
         let node = Self {
@@ -404,6 +453,7 @@ impl Node {
                 endpoints: endpoints_rx,
                 paths,
                 network,
+                home_unhealthy: home_unhealthy_rx,
                 lifecycle: Mutex::new(("connecting", None)),
                 gate,
                 serve_stats,
@@ -415,11 +465,33 @@ impl Node {
         tokio::spawn(async move {
             let mut state = state;
             let mut backoff = Duration::from_secs(2);
+            let mut network_rx = inner.network.subscribe();
+            let mut remeasure_home = false;
             loop {
+                let started = tokio::time::Instant::now();
+                let mut network_triggered = false;
                 let result = tokio::select! {
                     _ = stop.cancelled() => return,
-                    result = session(&inner, &mut state) => result,
+                    changed = network_rx.changed() => {
+                        if changed.is_ok() {
+                            network_triggered = true;
+                            remeasure_home = true;
+                            tracing::info!(
+                                proxy = %inner.options.name,
+                                "Tailscale network changed; reconnecting control session"
+                            );
+                        }
+                        Ok(())
+                    }
+                    result = session(&inner, &mut state, &mut remeasure_home) => result,
                 };
+                if network_triggered {
+                    backoff = Duration::from_secs(2);
+                    continue;
+                }
+                if started.elapsed() >= Duration::from_secs(60) {
+                    backoff = Duration::from_secs(2);
+                }
                 if let Err(error) = result {
                     let text = format!("{error:#}");
                     tracing::warn!(proxy = %inner.options.name, error = %text, "Tailscale control session failed; retrying");
@@ -427,6 +499,13 @@ impl Node {
                 }
                 tokio::select! {
                     _ = stop.cancelled() => return,
+                    changed = network_rx.changed() => {
+                        if changed.is_ok() {
+                            remeasure_home = true;
+                            backoff = Duration::from_secs(2);
+                        }
+                        continue;
+                    }
                     _ = tokio::time::sleep(backoff) => {}
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -682,46 +761,85 @@ fn hostinfo(options: &Options, home: u32) -> Hostinfo {
     }
 }
 
-/// Picks the home DERP region with the fastest TLS handshake.
-async fn choose_home(dialer: &Arc<dyn Dialer>, derp: &DerpMap) -> Option<u32> {
-    let mut probes = tokio::task::JoinSet::new();
-    for region in derp.regions.values() {
-        if region.avoid || region.no_measure_no_home {
-            continue;
-        }
-        let Some(node) = region.nodes.iter().find(|n| !n.stun_only).cloned() else {
-            continue;
-        };
-        let (dialer, id) = (dialer.clone(), region.region_id);
-        probes.spawn(async move {
-            let started = tokio::time::Instant::now();
-            let port = if node.derp_port == 0 {
-                443
-            } else {
-                node.derp_port
-            };
-            tokio::time::timeout(
-                Duration::from_secs(4),
-                dialer.connect_tls(&node.host_name, port),
-            )
-            .await
-            .ok()?
-            .ok()?;
-            Some((started.elapsed(), id))
-        });
-    }
-    let mut best: Option<(Duration, u32)> = None;
-    while let Some(result) = probes.join_next().await {
-        if let Ok(Some(found)) = result
-            && best.is_none_or(|b| found.0 < b.0)
-        {
-            best = Some(found);
-        }
-    }
-    best.map(|(_, id)| id)
+/// Whether `home` is present in `derp`, not marked `avoid` or
+/// `no_measure_no_home`, and has at least one relay node.
+fn is_eligible_home(derp: &DerpMap, home: u32) -> bool {
+    home != 0
+        && derp.regions.values().any(|r| {
+            r.region_id == home
+                && !r.avoid
+                && !r.no_measure_no_home
+                && r.nodes.iter().any(|n| !n.stun_only)
+        })
 }
 
-async fn session(inner: &Arc<Inner>, state: &mut State) -> Result<()> {
+/// Picks the home DERP region with the fastest TLS handshake, optionally
+/// skipping an unhealthy region first before falling back to all regions.
+async fn choose_home(
+    dialer: &Arc<dyn Dialer>,
+    derp: &DerpMap,
+    skip_region: Option<u32>,
+) -> Option<u32> {
+    async fn probe_all(
+        dialer: &Arc<dyn Dialer>,
+        derp: &DerpMap,
+        skip_region: Option<u32>,
+    ) -> Option<u32> {
+        let mut probes = tokio::task::JoinSet::new();
+        for region in derp.regions.values() {
+            if region.avoid || region.no_measure_no_home || skip_region == Some(region.region_id) {
+                continue;
+            }
+            let nodes: Vec<_> = region
+                .nodes
+                .iter()
+                .filter(|n| !n.stun_only)
+                .cloned()
+                .collect();
+            if nodes.is_empty() {
+                continue;
+            }
+            let (dialer, id) = (dialer.clone(), region.region_id);
+            probes.spawn(async move {
+                for node in nodes.into_iter().take(2) {
+                    let started = tokio::time::Instant::now();
+                    let port = if node.derp_port == 0 {
+                        443
+                    } else {
+                        node.derp_port
+                    };
+                    if let Ok(Ok(_)) = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        dialer.connect_tls(&node.host_name, port),
+                    )
+                    .await
+                    {
+                        return Some((started.elapsed(), id));
+                    }
+                }
+                None
+            });
+        }
+        let mut best: Option<(Duration, u32)> = None;
+        while let Some(result) = probes.join_next().await {
+            if let Ok(Some(found)) = result
+                && best.is_none_or(|b| found.0 < b.0)
+            {
+                best = Some(found);
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+    if let Some(chosen) = probe_all(dialer, derp, skip_region).await {
+        return Some(chosen);
+    }
+    if skip_region.is_some() {
+        return probe_all(dialer, derp, None).await;
+    }
+    None
+}
+
+async fn session(inner: &Arc<Inner>, state: &mut State, remeasure_home: &mut bool) -> Result<()> {
     let options = &inner.options;
     let server = ServerUrl::parse(&options.control_url)?;
     let mut control = Control::connect(inner.dialer.clone(), &server, &state.machine).await?;
@@ -782,18 +900,54 @@ async fn session(inner: &Arc<Inner>, state: &mut State) -> Result<()> {
         Err(error) => return Err(error),
     };
     let mut announced = false;
+    let mut home_unhealthy = inner.home_unhealthy.clone();
+    let _ = home_unhealthy.borrow_and_update();
+    let mut watchdog = tokio::time::Instant::now() + MAP_WATCHDOG_TIMEOUT;
     loop {
         let map = tokio::select! {
-            map = stream.next() => match map? {
-                Some(map) => map,
-                None => break,
-            },
+            map = stream.next() => {
+                watchdog = tokio::time::Instant::now() + MAP_WATCHDOG_TIMEOUT;
+                match map? {
+                    Some(map) => map,
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep_until(watchdog) => {
+                bail!("Tailscale control map stream timed out waiting for keepalive");
+            }
             // New UDP candidates: tell control so peers can try direct paths.
             changed = endpoints.changed() => {
                 if changed.is_ok() {
                     let current = endpoints.borrow_and_update().clone();
                     let mut update = control.map(&request(home, false, &current)).await?;
                     let _ = tokio::time::timeout(Duration::from_secs(10), update.next()).await;
+                }
+                continue;
+            }
+            // Repeated home DERP failures: re-measure and switch home region.
+            changed = home_unhealthy.changed() => {
+                if changed.is_ok() {
+                    let _ = home_unhealthy.borrow_and_update();
+                    let derp = inner.netmap.lock().unwrap().derp.clone();
+                    if !derp.regions.is_empty()
+                        && let Some(chosen) = choose_home(&inner.dialer, &derp, Some(home)).await
+                        && chosen != home
+                    {
+                        tracing::info!(
+                            proxy = %options.name,
+                            old_home = home,
+                            new_home = chosen,
+                            "Tailscale switching home DERP after repeated failures"
+                        );
+                        home = chosen;
+                        state.home_derp = chosen;
+                        let _ = state.save(&options.state_path);
+                        let routes = inner.netmap.lock().unwrap().routes(options, home);
+                        inner.routes.send_replace(routes);
+                        let current = endpoints.borrow().clone();
+                        let mut update = control.map(&request(home, false, &current)).await?;
+                        let _ = tokio::time::timeout(Duration::from_secs(10), update.next()).await;
+                    }
                 }
                 continue;
             }
@@ -806,6 +960,8 @@ async fn session(inner: &Arc<Inner>, state: &mut State) -> Result<()> {
             && map.peers_removed.is_empty()
             && map.peers_changed_patch.is_empty()
             && map.online_change.is_empty()
+            && map.packet_filter.is_none()
+            && map.packet_filters.is_none()
         {
             continue;
         }
@@ -848,15 +1004,20 @@ async fn session(inner: &Arc<Inner>, state: &mut State) -> Result<()> {
         {
             bail!("control server returned another node key");
         }
-        // Choose a home DERP region once the map is known, and tell control
-        // so peers send to us there.
-        if !announced && !derp.regions.is_empty() {
+        // Choose or re-measure the home DERP region whenever it has not been
+        // announced, a network change occurred, or the saved region became
+        // ineligible (`avoid`, `no_measure_no_home`, or removed).
+        let eligible = is_eligible_home(&derp, home);
+        let need_home = !derp.regions.is_empty() && (!announced || *remeasure_home || !eligible);
+        if need_home {
             announced = true;
-            let known = derp.regions.values().any(|r| r.region_id == home);
-            if !known && let Some(chosen) = choose_home(&inner.dialer, &derp).await {
-                home = chosen;
-                state.home_derp = chosen;
-                let _ = state.save(&options.state_path);
+            if *remeasure_home || !eligible {
+                if let Some(chosen) = choose_home(&inner.dialer, &derp, None).await {
+                    home = chosen;
+                    state.home_derp = chosen;
+                    let _ = state.save(&options.state_path);
+                }
+                *remeasure_home = false;
             }
             let current = endpoints.borrow().clone();
             let mut update = control.map(&request(home, false, &current)).await?;
@@ -919,6 +1080,7 @@ mod tests {
             exit_node: exit.map(str::to_owned),
             os: "macOS".into(),
             serve: vec![],
+            direct_udp: true,
         }
     }
 
@@ -1129,5 +1291,118 @@ mod tests {
         });
         assert!(!map.peers.contains_key(&2));
         assert_eq!(map.peers[&1].derp_region(), 9);
+    }
+
+    #[test]
+    fn netmap_tracks_packet_filter_and_incremental_chunks() {
+        let mut map = netmap();
+        // Without PacketFilter from control, Gate leaves packet_filter as None.
+        assert!(map.gate(&[]).packet_filter.is_none());
+
+        let rule_a = tailcfg::FilterRule {
+            src_ips: vec!["100.104.16.87".into()],
+            src_bits: vec![],
+            dst_ports: vec![tailcfg::NetPortRange {
+                ip: "100.64.0.1".into(),
+                bits: None,
+                ports: tailcfg::PortRange {
+                    first: 8080,
+                    last: 8080,
+                },
+            }],
+            ip_proto: vec![6],
+        };
+        let rule_b = tailcfg::FilterRule {
+            src_ips: vec!["100.64.0.2".into()],
+            src_bits: vec![],
+            dst_ports: vec![tailcfg::NetPortRange {
+                ip: "100.64.0.1".into(),
+                bits: None,
+                ports: tailcfg::PortRange {
+                    first: 22,
+                    last: 22,
+                },
+            }],
+            ip_proto: vec![6],
+        };
+        map.apply(MapResponse {
+            packet_filter: Some(vec![rule_a]),
+            ..Default::default()
+        });
+        let pf = map.gate(&[]).packet_filter.unwrap();
+        assert!(pf.allows_tcp(
+            "100.104.16.87".parse().unwrap(),
+            "100.64.0.1".parse().unwrap(),
+            8080
+        ));
+        assert!(!pf.allows_tcp(
+            "100.64.0.2".parse().unwrap(),
+            "100.64.0.1".parse().unwrap(),
+            22
+        ));
+
+        // Add incremental chunk "ssh".
+        map.apply(MapResponse {
+            packet_filters: Some(BTreeMap::from([("ssh".into(), Some(vec![rule_b]))])),
+            ..Default::default()
+        });
+        let pf = map.gate(&[]).packet_filter.unwrap();
+        assert!(pf.allows_tcp(
+            "100.104.16.87".parse().unwrap(),
+            "100.64.0.1".parse().unwrap(),
+            8080
+        ));
+        assert!(pf.allows_tcp(
+            "100.64.0.2".parse().unwrap(),
+            "100.64.0.1".parse().unwrap(),
+            22
+        ));
+
+        // `"*": null` clears all previous chunks (including "base").
+        map.apply(MapResponse {
+            packet_filters: Some(BTreeMap::from([("*".into(), None)])),
+            ..Default::default()
+        });
+        let pf = map.gate(&[]).packet_filter.unwrap();
+        assert!(!pf.allows_tcp(
+            "100.104.16.87".parse().unwrap(),
+            "100.64.0.1".parse().unwrap(),
+            8080
+        ));
+        assert!(!pf.allows_tcp(
+            "100.64.0.2".parse().unwrap(),
+            "100.64.0.1".parse().unwrap(),
+            22
+        ));
+    }
+
+    #[test]
+    fn home_derp_eligibility_rejects_avoid_and_no_measure_no_home() {
+        let region = |id, avoid, no_measure_no_home, stun_only| tailcfg::DerpRegion {
+            region_id: id,
+            region_code: format!("r{id}"),
+            avoid,
+            no_measure_no_home,
+            nodes: vec![tailcfg::DerpNode {
+                name: format!("{id}a"),
+                host_name: format!("derp{id}.test"),
+                stun_only,
+                ..Default::default()
+            }],
+        };
+        let derp = DerpMap {
+            regions: BTreeMap::from([
+                ("1".into(), region(1, false, false, false)),
+                ("2".into(), region(2, true, false, false)),
+                ("3".into(), region(3, false, true, false)),
+                ("4".into(), region(4, false, false, true)),
+            ]),
+        };
+        assert!(is_eligible_home(&derp, 1));
+        assert!(!is_eligible_home(&derp, 2));
+        assert!(!is_eligible_home(&derp, 3));
+        assert!(!is_eligible_home(&derp, 4));
+        assert!(!is_eligible_home(&derp, 99));
+        assert!(!is_eligible_home(&derp, 0));
     }
 }

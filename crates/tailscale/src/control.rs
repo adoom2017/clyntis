@@ -12,9 +12,13 @@ use bytes::Bytes;
 use clyntis_protocol::BoxStream;
 use std::{io::Read, sync::Arc, time::Duration};
 use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
 
 const MAX_MAP_JSON: u64 = 64 << 20;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ERROR_LEN: usize = 512;
 
 /// Where the control server lives (`control-url`).
@@ -72,9 +76,73 @@ async fn server_key(dialer: &dyn Dialer, server: &ServerUrl) -> Result<Public> {
     Ok(key.public_key)
 }
 
+/// Cancels the HTTP/2 connection and keepalive ping tasks once both `Control`
+/// and every `MapStream` using it are dropped.
+struct ConnGuard(CancellationToken);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 pub struct Control {
     host: String,
     send: h2::client::SendRequest<Bytes>,
+    guard: Arc<ConnGuard>,
+}
+
+fn spawn_h2_with_keepalive<T>(
+    mut connection: h2::client::Connection<T, Bytes>,
+    keepalive_interval: Duration,
+    keepalive_timeout: Duration,
+) -> Arc<ConnGuard>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let ping_pong = connection.ping_pong();
+    let stop = CancellationToken::new();
+    let conn_stop = stop.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = conn_stop.cancelled() => {}
+            result = connection => {
+                if let Err(error) = result {
+                    tracing::debug!(%error, "Tailscale control HTTP/2 connection ended");
+                }
+            }
+        }
+        conn_stop.cancel();
+    });
+    if let Some(mut ping_pong) = ping_pong {
+        let ping_stop = stop.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(keepalive_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ping_stop.cancelled() => return,
+                    _ = interval.tick() => {}
+                }
+                match tokio::time::timeout(keepalive_timeout, ping_pong.ping(h2::Ping::opaque()))
+                    .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "Tailscale control HTTP/2 ping failed");
+                        ping_stop.cancel();
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!("Tailscale control HTTP/2 keepalive timed out");
+                        ping_stop.cancel();
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    Arc::new(ConnGuard(stop))
 }
 
 impl Control {
@@ -139,20 +207,22 @@ impl Control {
         })
         .await
         .context("control Noise handshake timed out")??;
-        let (send, connection) = h2::client::Builder::new()
-            .initial_window_size(4 << 20)
-            .initial_connection_window_size(8 << 20)
-            .handshake(pipe)
-            .await
-            .context("control HTTP/2 handshake")?;
-        tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                tracing::debug!(%error, "Tailscale control HTTP/2 connection ended");
-            }
-        });
+        let (send, connection) = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            h2::client::Builder::new()
+                .initial_window_size(4 << 20)
+                .initial_connection_window_size(8 << 20)
+                .handshake(pipe),
+        )
+        .await
+        .context("control HTTP/2 handshake timed out")?
+        .context("control HTTP/2 handshake")?;
+        let guard =
+            spawn_h2_with_keepalive(connection, H2_KEEPALIVE_INTERVAL, H2_KEEPALIVE_TIMEOUT);
         Ok(Self {
             host: server.host.clone(),
             send,
+            guard,
         })
     }
 
@@ -162,17 +232,23 @@ impl Control {
         node_key: &Public,
         body: Vec<u8>,
     ) -> Result<http::Response<h2::RecvStream>> {
-        let send = self.send.clone().ready().await?;
-        self.send = send;
-        let request = http::Request::builder()
-            .method("POST")
-            .uri(format!("https://{}{path}", self.host))
-            .header("Ts-Lb", node_key.node())
-            .header("Content-Type", "application/json")
-            .body(())?;
-        let (response, mut stream) = self.send.send_request(request, false)?;
-        stream.send_data(Bytes::from(body), true)?;
-        Ok(response.await?)
+        let host = self.host.clone();
+        let node = node_key.node();
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
+            let send = self.send.clone().ready().await?;
+            self.send = send;
+            let request = http::Request::builder()
+                .method("POST")
+                .uri(format!("https://{host}{path}"))
+                .header("Ts-Lb", node)
+                .header("Content-Type", "application/json")
+                .body(())?;
+            let (response, mut stream) = self.send.send_request(request, false)?;
+            stream.send_data(Bytes::from(body), true)?;
+            Ok(response.await?)
+        })
+        .await
+        .with_context(|| format!("Tailscale control {path} request timed out"))?
     }
 
     pub async fn register(&mut self, request: &RegisterRequest) -> Result<RegisterResponse> {
@@ -184,7 +260,9 @@ impl Control {
             )
             .await?;
         let status = response.status();
-        let body = read_all(response.into_body(), 1 << 20).await?;
+        let body = tokio::time::timeout(REQUEST_TIMEOUT, read_all(response.into_body(), 1 << 20))
+            .await
+            .context("Tailscale register body timed out")??;
         ensure!(
             status.is_success(),
             "Tailscale register failed: HTTP {status} {}",
@@ -204,18 +282,22 @@ impl Control {
             )
             .await?;
         let status = response.status();
-        let mut body = response.into_body();
+        let body = response.into_body();
         if !status.is_success() {
-            let text = read_all(body, 64 * 1024).await.unwrap_or_default();
+            let text = tokio::time::timeout(REQUEST_TIMEOUT, read_all(body, 64 * 1024))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             bail!(
                 "Tailscale map request failed: HTTP {status} {}",
                 String::from_utf8_lossy(&text).trim()
             );
         }
-        let _ = &mut body;
         Ok(MapStream {
             body,
             buf: Vec::new(),
+            _guard: self.guard.clone(),
         })
     }
 }
@@ -250,6 +332,7 @@ fn decode_map_json(compressed: &[u8], limit: u64) -> Result<Vec<u8>> {
 pub struct MapStream {
     body: h2::RecvStream,
     buf: Vec<u8>,
+    _guard: Arc<ConnGuard>,
 }
 impl MapStream {
     pub async fn next(&mut self) -> Result<Option<MapResponse>> {
@@ -307,5 +390,63 @@ mod tests {
         let compressed_big = zstd::stream::encode_all(&too_big[..], 1).unwrap();
         assert!(compressed_big.len() < (MAX_MAP_JSON as usize));
         assert!(decode_map_json(&compressed_big, MAX_MAP_JSON).is_err());
+    }
+
+    #[tokio::test]
+    async fn h2_keepalive_tears_down_stalled_connection() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut h2_server = h2::server::handshake(server_io).await.unwrap();
+            let (_req, mut respond) = h2_server.accept().await.unwrap().unwrap();
+            let _send_stream = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            // Drive the server until the client confirms it received the
+            // response headers, then stop polling `h2_server` so subsequent
+            // HTTP/2 PING frames are never ACKed (simulating a blackholed path).
+            tokio::select! {
+                _ = opened_rx => {}
+                _ = h2_server.accept() => {}
+            }
+            std::future::pending::<()>().await;
+        });
+        let (send, connection) = h2::client::Builder::new()
+            .handshake(client_io)
+            .await
+            .unwrap();
+        let guard = spawn_h2_with_keepalive(
+            connection,
+            Duration::from_millis(80),
+            Duration::from_millis(120),
+        );
+        let mut control = Control {
+            host: "control.test".into(),
+            send,
+            guard,
+        };
+        let mut stream = control
+            .map(&MapRequest {
+                version: tailcfg::CAPABILITY_VERSION,
+                compress: "zstd",
+                keep_alive: true,
+                node_key: crate::key::NodeKey(Public([1; 32])),
+                disco_key: Public([2; 32]).disco(),
+                stream: true,
+                hostinfo: tailcfg::Hostinfo::default(),
+                omit_peers: false,
+                endpoints: vec![],
+                endpoint_types: vec![],
+            })
+            .await
+            .unwrap();
+        let _ = opened_tx.send(());
+        // Because the server stops answering PING frames, keepalive cancels the
+        // connection and `stream.next()` errors promptly instead of hanging.
+        let result = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("MapStream hung instead of failing on HTTP/2 keepalive timeout");
+        assert!(result.is_err() || matches!(result, Ok(None)));
+        server_task.abort();
     }
 }

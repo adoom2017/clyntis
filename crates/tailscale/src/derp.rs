@@ -15,6 +15,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
 };
+use tokio_util::sync::CancellationToken;
 
 const MAGIC: &[u8] = "DERP🔑".as_bytes();
 const SERVER_KEY: u8 = 0x01;
@@ -53,6 +54,9 @@ impl Link {
     }
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
+    }
+    pub async fn closed(&self) {
+        self.tx.closed().await;
     }
 }
 
@@ -167,6 +171,8 @@ pub async fn connect(
     // Weak: a strong sender here would keep the writer waiting after the
     // router dropped the Link, so neither task (nor the connection) ended.
     let pong = tx.downgrade();
+    let closed = CancellationToken::new();
+    let reader_closed = closed.clone();
     let reader_task = tokio::spawn(async move {
         let result: Result<()> = async {
             loop {
@@ -198,25 +204,33 @@ pub async fn connect(
         if let Err(error) = result {
             tracing::debug!(server = %name, error = %format!("{error:#}"), "DERP read ended");
         }
+        reader_closed.cancel();
     });
     let name = node.host_name.clone();
     tokio::spawn(async move {
+        let encode = |item: Frame| match item {
+            Frame::Send(to, packet) => {
+                let mut payload = to.0.to_vec();
+                payload.extend_from_slice(&packet);
+                frame(SEND_PACKET, &payload)
+            }
+            Frame::Pong(data) => frame(PONG, &data),
+        };
         let result: Result<()> = async {
-            while let Some(item) = rx.recv().await {
-                let bytes = match item {
-                    Frame::Send(to, packet) => {
-                        let mut payload = to.0.to_vec();
-                        payload.extend_from_slice(&packet);
-                        frame(SEND_PACKET, &payload)
-                    }
-                    Frame::Pong(data) => frame(PONG, &data),
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = closed.cancelled() => break,
+                    item = rx.recv() => match item {
+                        Some(item) => item,
+                        None => break,
+                    },
                 };
-                writer.write_all(&bytes).await?;
-                // Batch whatever is already queued into one TLS write.
-                while let Ok(Frame::Send(to, packet)) = rx.try_recv() {
-                    let mut payload = to.0.to_vec();
-                    payload.extend_from_slice(&packet);
-                    writer.write_all(&frame(SEND_PACKET, &payload)).await?;
+                writer.write_all(&encode(item)).await?;
+                // Batch whatever is already queued into one TLS write,
+                // preserving both Send and Pong frames.
+                while let Ok(item) = rx.try_recv() {
+                    writer.write_all(&encode(item)).await?;
                 }
                 writer.flush().await?;
             }
@@ -226,6 +240,7 @@ pub async fn connect(
         if let Err(error) = result {
             tracing::debug!(server = %name, error = %format!("{error:#}"), "DERP write ended");
         }
+        drop(rx);
         reader_task.abort();
     });
     Ok(Link { tx })
@@ -333,5 +348,119 @@ mod tests {
     #[test]
     fn frames_have_a_big_endian_length() {
         assert_eq!(frame(SEND_PACKET, b"ab"), [4, 0, 0, 0, 2, b'a', b'b']);
+    }
+
+    async fn mock_handshake(
+        mut server: tokio::io::DuplexStream,
+    ) -> (tokio::io::DuplexStream, Vec<u8>) {
+        let server_key = Private::generate();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            server.read_exact(&mut byte).await.unwrap();
+            request.push(byte[0]);
+        }
+        server
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut greeting = MAGIC.to_vec();
+        greeting.extend_from_slice(&server_key.public().0);
+        server
+            .write_all(&frame(SERVER_KEY, &greeting))
+            .await
+            .unwrap();
+        let mut pending = Vec::new();
+        let (kind, hello) = read_frame(&mut server, &mut pending).await.unwrap();
+        assert_eq!(kind, CLIENT_INFO);
+        let client = Public(hello[..32].try_into().unwrap());
+        let info = seal(&server_key, &client, b"{}");
+        server.write_all(&frame(SERVER_INFO, &info)).await.unwrap();
+        (server, pending)
+    }
+
+    #[tokio::test]
+    async fn reader_exit_on_restarting_or_eof_closes_link() {
+        for send_restarting in [true, false] {
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let dialer = Pipe(Mutex::new(Some(client)));
+            let (inbound, _inbound_rx) = mpsc::channel(8);
+            let node = DerpNode {
+                host_name: "derp.test".into(),
+                ..Default::default()
+            };
+            let client_key = Private::generate();
+            let (link, (mut server, _pending)) = tokio::join!(
+                connect(&dialer, &node, &client_key, true, inbound),
+                mock_handshake(server)
+            );
+            let link = link.unwrap();
+            assert!(!link.is_closed());
+            if send_restarting {
+                server
+                    .write_all(&frame(RESTARTING, &[0, 0, 0, 100, 0, 0, 0, 200]))
+                    .await
+                    .unwrap();
+            } else {
+                drop(server);
+            }
+            tokio::time::timeout(Duration::from_secs(2), link.closed())
+                .await
+                .expect("Link stayed open (zombie) after reader_task exited");
+            assert!(link.is_closed());
+            assert!(!link.send(Public([1; 32]), b"after".to_vec()));
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_batching_preserves_pong_frames() {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let dialer = Pipe(Mutex::new(Some(client)));
+        let (inbound, _inbound_rx) = mpsc::channel(8);
+        let node = DerpNode {
+            host_name: "derp.test".into(),
+            ..Default::default()
+        };
+        let client_key = Private::generate();
+        let (link, (mut server, mut pending)) = tokio::join!(
+            connect(&dialer, &node, &client_key, false, inbound),
+            mock_handshake(server)
+        );
+        let link = link.unwrap();
+        // Queue a burst of Send frames and interleave server PINGs so the
+        // writer's `try_recv` batching loop pulls both Send and Pong items.
+        let peer = Public([7; 32]);
+        for i in 0..16u8 {
+            assert!(link.send(peer, vec![i; 64]));
+        }
+        server.write_all(&frame(PING, b"pong-001")).await.unwrap();
+        for i in 16..32u8 {
+            assert!(link.send(peer, vec![i; 64]));
+        }
+        server.write_all(&frame(PING, b"pong-002")).await.unwrap();
+        for i in 32..48u8 {
+            assert!(link.send(peer, vec![i; 64]));
+        }
+
+        let mut pongs = Vec::new();
+        let mut sends = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while pongs.len() < 2 || sends < 48 {
+            let (kind, payload) =
+                tokio::time::timeout_at(deadline, read_frame(&mut server, &mut pending))
+                    .await
+                    .expect("timed out waiting for batched Send + Pong frames")
+                    .unwrap();
+            match kind {
+                PONG => pongs.push(payload),
+                SEND_PACKET => sends += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(sends, 48);
+        assert_eq!(pongs, vec![b"pong-001".to_vec(), b"pong-002".to_vec()]);
+        drop(link);
     }
 }
