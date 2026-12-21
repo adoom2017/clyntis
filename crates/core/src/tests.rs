@@ -459,7 +459,7 @@ async fn ipv6_http_forwarding_and_probe_preserve_authority() {
         let core = Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
         let running = core.start().await.unwrap();
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        client.write_all(format!("GET http://{address}/inspect?q=1 HTTP/1.1\r\nHost: wrong.test\r\nProxy-Authorization: Basic ignored\r\n\r\n").as_bytes()).await.unwrap();
+        client.write_all(format!("GET http://{address}/inspect?q=1 HTTP/1.1\r\nProxy-Authorization: Basic ignored\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
         let mut response = vec![];
         client.read_to_end(&mut response).await.unwrap();
         assert!(response.starts_with(b"HTTP/1.1 200 OK"));

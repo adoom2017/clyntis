@@ -1,7 +1,9 @@
 use clyntis_protocol::Target;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use tokio::io::AsyncReadExt;
 const MAX_CLIENT_HELLO: usize = 32768;
+const MAX_QUIC_CRYPTO_BUFFER: usize = 8192;
+const MAX_QUIC_PENDING_SEGMENTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientHelloAlpn {
@@ -277,72 +279,108 @@ fn aes_128_ecb_block(key: &[u8], block: &[u8]) -> Option<[u8; 16]> {
     Some(result)
 }
 
-/// Extracts the TLS ClientHello SNI from a QUIC v1 (RFC 9001) or v2 (RFC 9369)
-/// Initial packet.
-#[allow(dead_code)]
-pub fn sniff_quic_initial(packet: &[u8]) -> Option<String> {
-    const QUIC_V1: u32 = 0x0000_0001;
-    const QUIC_V2: u32 = 0x6b33_43cf;
-    const V1_SALT: [u8; 20] = [
-        0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c,
-        0xad, 0xcc, 0xbb, 0x7f, 0x0a,
-    ];
-    const V2_SALT: [u8; 20] = [
-        0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d,
-        0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
-    ];
+fn parse_client_hello_sni_prefix(hello: &[u8]) -> Option<String> {
+    if hello.len() < 4 || hello[0] != 1 {
+        return None;
+    }
+    let size = ((hello[1] as usize) << 16) | ((hello[2] as usize) << 8) | hello[3] as usize;
+    let total_declared = size.checked_add(4)?;
+    if total_declared > MAX_CLIENT_HELLO {
+        return None;
+    }
+    let avail_end = hello.len().min(total_declared);
+    let mut input = hello.get(4..avail_end)?;
+    take(&mut input, 34)?;
+    let session_len = usize::from(take(&mut input, 1)?[0]);
+    take(&mut input, session_len)?;
+    let cipher_len = length(&mut input)?;
+    take(&mut input, cipher_len)?;
+    let comp_len = usize::from(take(&mut input, 1)?[0]);
+    take(&mut input, comp_len)?;
+    let ext_len = length(&mut input)?;
+    let consumed = avail_end - input.len();
+    let remaining_declared = total_declared.checked_sub(consumed)?;
+    if ext_len > remaining_declared {
+        return None;
+    }
+    let mut extensions = input.get(..input.len().min(ext_len))?;
+    while extensions.len() >= 4 {
+        let kind = length(&mut extensions)?;
+        let n = length(&mut extensions)?;
+        let Some(value) = take(&mut extensions, n) else {
+            break;
+        };
+        if kind == 0 {
+            return parse_sni(value);
+        }
+    }
+    None
+}
 
-    if packet.len() < 7 {
-        return None;
-    }
-    let first_byte = packet[0];
-    if (first_byte & 0xc0) != 0xc0 {
-        return None;
-    }
-    let version = u32::from_be_bytes(packet[1..5].try_into().ok()?);
-    let pkt_type = (first_byte >> 4) & 0x03;
-    let (salt, key_label, iv_label, hp_label): (&[u8; 20], &[u8], &[u8], &[u8]) =
-        match (version, pkt_type) {
-            (QUIC_V1, 0) => (&V1_SALT, b"quic key", b"quic iv", b"quic hp"),
-            (QUIC_V2, 1) => (&V2_SALT, b"quicv2 key", b"quicv2 iv", b"quicv2 hp"),
+const QUIC_V1: u32 = 0x0000_0001;
+const QUIC_V2: u32 = 0x6b33_43cf;
+const QUIC_V1_SALT: [u8; 20] = [
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
+    0xcc, 0xbb, 0x7f, 0x0a,
+];
+const QUIC_V2_SALT: [u8; 20] = [
+    0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
+    0xf9, 0xbd, 0x2e, 0xd9,
+];
+
+#[derive(Clone, Debug)]
+struct QuicInitialKeys {
+    version: u32,
+    dcid: Vec<u8>,
+    key: [u8; 16],
+    iv: [u8; 12],
+    hp: [u8; 16],
+}
+
+impl QuicInitialKeys {
+    fn derive(version: u32, dcid: &[u8]) -> Option<Self> {
+        let (salt, key_label, iv_label, hp_label): (&[u8; 20], &[u8], &[u8], &[u8]) = match version
+        {
+            QUIC_V1 => (&QUIC_V1_SALT, b"quic key", b"quic iv", b"quic hp"),
+            QUIC_V2 => (&QUIC_V2_SALT, b"quicv2 key", b"quicv2 iv", b"quicv2 hp"),
             _ => return None,
         };
-
-    let dcid_len = packet[5] as usize;
-    if dcid_len > 20 || packet.len() < 6 + dcid_len + 1 {
-        return None;
+        let initial_secret = hkdf_extract_sha256(salt, dcid);
+        let client_secret: [u8; 32] = hkdf_expand_label_sha256(&initial_secret, b"client in", 32)
+            .try_into()
+            .ok()?;
+        let key: [u8; 16] = hkdf_expand_label_sha256(&client_secret, key_label, 16)
+            .try_into()
+            .ok()?;
+        let iv: [u8; 12] = hkdf_expand_label_sha256(&client_secret, iv_label, 12)
+            .try_into()
+            .ok()?;
+        let hp: [u8; 16] = hkdf_expand_label_sha256(&client_secret, hp_label, 16)
+            .try_into()
+            .ok()?;
+        Some(Self {
+            version,
+            dcid: dcid.to_vec(),
+            key,
+            iv,
+            hp,
+        })
     }
-    let dcid = &packet[6..6 + dcid_len];
-    let mut pos = 6 + dcid_len;
 
-    let scid_len = *packet.get(pos)? as usize;
-    pos += 1;
-    if scid_len > 20 || packet.len() < pos + scid_len {
-        return None;
+    fn matches(&self, version: u32, dcid: &[u8]) -> bool {
+        self.version == version && self.dcid.as_slice() == dcid
     }
-    pos += scid_len;
+}
 
-    let token_len = quic_varint(packet, &mut pos)?;
-    pos = pos.checked_add(token_len)?;
-    if packet.len() < pos {
-        return None;
-    }
-
-    let payload_len = quic_varint(packet, &mut pos)?;
-    let pn_offset = pos;
-    if payload_len < 20 || packet.len() < pn_offset.checked_add(payload_len)? {
-        return None;
-    }
-    let sample = &packet[pn_offset + 4..pn_offset + 20];
-
-    let initial_secret = hkdf_extract_sha256(salt, dcid);
-    let client_secret_vec = hkdf_expand_label_sha256(&initial_secret, b"client in", 32);
-    let client_secret: [u8; 32] = client_secret_vec.try_into().ok()?;
-    let key = hkdf_expand_label_sha256(&client_secret, key_label, 16);
-    let iv = hkdf_expand_label_sha256(&client_secret, iv_label, 12);
-    let hp = hkdf_expand_label_sha256(&client_secret, hp_label, 16);
-
-    let mask = aes_128_ecb_block(&hp, sample)?;
+fn decrypt_quic_initial_payload(
+    packet: &[u8],
+    pn_offset: usize,
+    payload_len: usize,
+    keys: &QuicInitialKeys,
+) -> Option<Vec<u8>> {
+    let first_byte = *packet.first()?;
+    let sample = packet.get(pn_offset + 4..pn_offset + 20)?;
+    let mask = aes_128_ecb_block(&keys.hp, sample)?;
     let unprotected_first = first_byte ^ (mask[0] & 0x0f);
     let pn_len = ((unprotected_first & 0x03) + 1) as usize;
     if payload_len < pn_len + 16 {
@@ -352,87 +390,366 @@ pub fn sniff_quic_initial(packet: &[u8]) -> Option<String> {
     let mut pn_bytes = [0u8; 4];
     let mut pn = 0u64;
     for i in 0..pn_len {
-        let b = packet[pn_offset + i] ^ mask[1 + i];
+        let b = *packet.get(pn_offset + i)? ^ mask[1 + i];
         pn_bytes[i] = b;
-        pn = (pn << 8) | b as u64;
+        pn = (pn << 8) | u64::from(b);
     }
 
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&iv);
+    let mut nonce = keys.iv;
     let pn_be = pn.to_be_bytes();
     for i in 0..8 {
         nonce[4 + i] ^= pn_be[i];
     }
 
-    let mut aad = packet[..pn_offset + pn_len].to_vec();
+    let mut aad = packet.get(..pn_offset + pn_len)?.to_vec();
     aad[0] = unprotected_first;
     aad[pn_offset..pn_offset + pn_len].copy_from_slice(&pn_bytes[..pn_len]);
 
     let ct_start = pn_offset + pn_len;
-    let ct_end = pn_offset + payload_len;
-    let ct = &packet[ct_start..ct_end - 16];
-    let tag = &packet[ct_end - 16..ct_end];
-    let plaintext = boring::symm::decrypt_aead(
+    let ct_end = pn_offset.checked_add(payload_len)?;
+    let ct = packet.get(ct_start..ct_end.checked_sub(16)?)?;
+    let tag = packet.get(ct_end.checked_sub(16)?..ct_end)?;
+    boring::symm::decrypt_aead(
         boring::symm::Cipher::aes_128_gcm(),
-        &key,
+        &keys.key,
         Some(&nonce),
         &aad,
         ct,
         tag,
     )
-    .ok()?;
+    .ok()
+}
 
-    let mut segments: Vec<(usize, &[u8])> = Vec::new();
+fn extract_quic_crypto_frames(plaintext: &[u8]) -> Vec<(usize, &[u8])> {
+    let mut segments = Vec::new();
     let mut fpos = 0usize;
     while fpos < plaintext.len() {
-        let frame_type = quic_varint(&plaintext, &mut fpos)?;
+        let Some(frame_type) = quic_varint(plaintext, &mut fpos) else {
+            break;
+        };
         match frame_type {
             0x00 | 0x01 => {}
             0x02 | 0x03 => {
-                let _largest_ack = quic_varint(&plaintext, &mut fpos)?;
-                let _ack_delay = quic_varint(&plaintext, &mut fpos)?;
-                let ack_range_count = quic_varint(&plaintext, &mut fpos)?;
-                let _first_ack_range = quic_varint(&plaintext, &mut fpos)?;
+                let Some(_largest_ack) = quic_varint(plaintext, &mut fpos) else {
+                    break;
+                };
+                let Some(_ack_delay) = quic_varint(plaintext, &mut fpos) else {
+                    break;
+                };
+                let Some(ack_range_count) = quic_varint(plaintext, &mut fpos) else {
+                    break;
+                };
+                let Some(_first_ack_range) = quic_varint(plaintext, &mut fpos) else {
+                    break;
+                };
+                let mut ok = true;
                 for _ in 0..ack_range_count {
-                    let _gap = quic_varint(&plaintext, &mut fpos)?;
-                    let _ack_len = quic_varint(&plaintext, &mut fpos)?;
+                    if quic_varint(plaintext, &mut fpos).is_none()
+                        || quic_varint(plaintext, &mut fpos).is_none()
+                    {
+                        ok = false;
+                        break;
+                    }
                 }
-                if frame_type == 0x03 {
-                    let _ect0 = quic_varint(&plaintext, &mut fpos)?;
-                    let _ect1 = quic_varint(&plaintext, &mut fpos)?;
-                    let _ecn_ce = quic_varint(&plaintext, &mut fpos)?;
+                if !ok {
+                    break;
+                }
+                if frame_type == 0x03
+                    && (quic_varint(plaintext, &mut fpos).is_none()
+                        || quic_varint(plaintext, &mut fpos).is_none()
+                        || quic_varint(plaintext, &mut fpos).is_none())
+                {
+                    break;
                 }
             }
             0x06 => {
-                let offset = quic_varint(&plaintext, &mut fpos)?;
-                let len = quic_varint(&plaintext, &mut fpos)?;
-                let end = fpos.checked_add(len)?;
-                let data = plaintext.get(fpos..end)?;
+                let Some(offset) = quic_varint(plaintext, &mut fpos) else {
+                    break;
+                };
+                let Some(len) = quic_varint(plaintext, &mut fpos) else {
+                    break;
+                };
+                let Some(end) = fpos.checked_add(len) else {
+                    break;
+                };
+                let Some(data) = plaintext.get(fpos..end) else {
+                    break;
+                };
                 fpos = end;
                 segments.push((offset, data));
             }
             _ => break,
         }
     }
-    if segments.is_empty() {
-        return None;
+    segments
+}
+
+/// Bounded multi-packet QUIC v1/v2 Initial CRYPTO stream reassembler for SNI
+/// extraction across split or out-of-order ClientHello datagrams (such as
+/// post-quantum `X25519MLKEM768` handshakes).
+#[derive(Clone, Debug, Default)]
+pub struct QuicInitialReassembler {
+    keys: Option<QuicInitialKeys>,
+    contiguous: Vec<u8>,
+    pending: BTreeMap<usize, Vec<u8>>,
+    sni: Option<String>,
+    done: bool,
+}
+
+impl QuicInitialReassembler {
+    pub fn new() -> Self {
+        Self::default()
     }
-    segments.sort_by_key(|(offset, _)| *offset);
-    let mut crypto = Vec::new();
-    for (offset, data) in segments {
-        if offset > crypto.len() || crypto.len() >= MAX_CLIENT_HELLO {
-            break;
+
+    #[allow(dead_code)]
+    pub fn sni(&self) -> Option<&str> {
+        self.sni.as_deref()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    #[allow(dead_code)]
+    pub fn buffered_len(&self) -> usize {
+        self.contiguous.len() + self.pending.values().map(Vec::len).sum::<usize>()
+    }
+
+    fn insert_segment(&mut self, mut offset: usize, mut data: &[u8]) {
+        if data.is_empty() || offset >= MAX_QUIC_CRYPTO_BUFFER {
+            return;
         }
-        let overlap = crypto.len() - offset;
-        if overlap < data.len() {
-            let take_len = (data.len() - overlap).min(MAX_CLIENT_HELLO - crypto.len());
-            crypto.extend_from_slice(&data[overlap..overlap + take_len]);
+        let max_len = MAX_QUIC_CRYPTO_BUFFER - offset;
+        if data.len() > max_len {
+            data = &data[..max_len];
+        }
+        if offset < self.contiguous.len() {
+            let overlap = self.contiguous.len() - offset;
+            if overlap >= data.len() {
+                return;
+            }
+            data = &data[overlap..];
+            offset = self.contiguous.len();
+        }
+        if offset == self.contiguous.len() {
+            self.contiguous.extend_from_slice(data);
+            self.drain_pending();
+            return;
+        }
+
+        // Out-of-order segment strictly beyond contiguous.len(): merge into
+        // disjoint sorted intervals in `pending`.
+        let end = offset + data.len();
+        let prev = self
+            .pending
+            .range(..=offset)
+            .next_back()
+            .map(|(&s, v)| (s, s + v.len()));
+        let (cur_start, mut cur_end) = match prev {
+            Some((prev_start, prev_end)) if prev_end >= offset => {
+                if end <= prev_end {
+                    return;
+                }
+                if let Some(entry) = self.pending.get_mut(&prev_start) {
+                    entry.extend_from_slice(&data[prev_end - offset..]);
+                }
+                (prev_start, end)
+            }
+            _ => {
+                if self.pending.len() >= MAX_QUIC_PENDING_SEGMENTS {
+                    return;
+                }
+                self.pending.insert(offset, data.to_vec());
+                (offset, end)
+            }
+        };
+
+        loop {
+            let next_key = self
+                .pending
+                .range((cur_start + 1)..=cur_end)
+                .next()
+                .map(|(&k, _)| k);
+            let Some(next_start) = next_key else {
+                break;
+            };
+            if let Some(next_data) = self.pending.remove(&next_start) {
+                let next_end = next_start + next_data.len();
+                if next_end > cur_end {
+                    if let Some(entry) = self.pending.get_mut(&cur_start) {
+                        entry.extend_from_slice(&next_data[cur_end - next_start..]);
+                    }
+                    cur_end = next_end;
+                }
+            }
         }
     }
-    match parse_client_hello_handshake(&crypto) {
-        ClientHelloStatus::Complete(hello) => hello.sni,
-        ClientHelloStatus::Incomplete | ClientHelloStatus::Invalid => None,
+
+    fn drain_pending(&mut self) {
+        while let Some((&start, _)) = self.pending.first_key_value() {
+            if start > self.contiguous.len() {
+                break;
+            }
+            let Some((_, seg)) = self.pending.pop_first() else {
+                break;
+            };
+            let overlap = self.contiguous.len() - start;
+            if overlap < seg.len() {
+                let take_len =
+                    (seg.len() - overlap).min(MAX_QUIC_CRYPTO_BUFFER - self.contiguous.len());
+                self.contiguous
+                    .extend_from_slice(&seg[overlap..overlap + take_len]);
+            }
+        }
     }
+
+    /// Feeds one UDP datagram (which may contain one or more coalesced QUIC
+    /// packets). Returns `Some(sni)` as soon as the TLS ClientHello SNI can be
+    /// parsed from the reassembled CRYPTO stream.
+    pub fn push(&mut self, datagram: &[u8]) -> Option<String> {
+        if let Some(ref sni) = self.sni {
+            return Some(sni.clone());
+        }
+        if self.done {
+            return None;
+        }
+
+        let mut offset = 0usize;
+        let mut updated = false;
+        while offset < datagram.len() {
+            let slice = &datagram[offset..];
+            if slice.len() < 7 {
+                break;
+            }
+            let first_byte = slice[0];
+            if (first_byte & 0xc0) != 0xc0 {
+                break;
+            }
+            let Ok(version_bytes) = slice[1..5].try_into() else {
+                break;
+            };
+            let version = u32::from_be_bytes(version_bytes);
+            let pkt_type = (first_byte >> 4) & 0x03;
+            let is_initial = matches!((version, pkt_type), (QUIC_V1, 0) | (QUIC_V2, 1));
+            let is_retry = matches!((version, pkt_type), (QUIC_V1, 3) | (QUIC_V2, 0));
+            if (version != QUIC_V1 && version != QUIC_V2) || is_retry {
+                break;
+            }
+
+            let dcid_len = usize::from(slice[5]);
+            if dcid_len > 20 || slice.len() < 6 + dcid_len + 1 {
+                break;
+            }
+            let dcid = &slice[6..6 + dcid_len];
+            let mut pos = 6 + dcid_len;
+
+            let Some(&scid_len_u8) = slice.get(pos) else {
+                break;
+            };
+            let scid_len = usize::from(scid_len_u8);
+            pos += 1;
+            if scid_len > 20 || slice.len() < pos + scid_len {
+                break;
+            }
+            pos += scid_len;
+
+            if is_initial {
+                let Some(token_len) = quic_varint(slice, &mut pos) else {
+                    break;
+                };
+                let Some(after_token) = pos.checked_add(token_len) else {
+                    break;
+                };
+                if slice.len() < after_token {
+                    break;
+                }
+                pos = after_token;
+            }
+
+            let Some(payload_len) = quic_varint(slice, &mut pos) else {
+                break;
+            };
+            let pn_offset = pos;
+            let Some(pkt_end) = pn_offset.checked_add(payload_len) else {
+                break;
+            };
+            if payload_len < 20 || slice.len() < pkt_end {
+                break;
+            }
+
+            let packet = &slice[..pkt_end];
+            offset += pkt_end;
+
+            if !is_initial {
+                continue;
+            }
+
+            let cached_matches = self.keys.as_ref().is_some_and(|k| k.matches(version, dcid));
+            let decrypted = if cached_matches {
+                self.keys
+                    .as_ref()
+                    .and_then(|k| decrypt_quic_initial_payload(packet, pn_offset, payload_len, k))
+            } else {
+                let Some(derived) = QuicInitialKeys::derive(version, dcid) else {
+                    continue;
+                };
+                let pt = decrypt_quic_initial_payload(packet, pn_offset, payload_len, &derived);
+                if pt.is_some() {
+                    if self.keys.is_some() {
+                        // Valid Initial for a new DCID/version (e.g. post-Retry).
+                        self.contiguous.clear();
+                        self.pending.clear();
+                    }
+                    self.keys = Some(derived);
+                }
+                pt
+            };
+
+            let Some(plaintext) = decrypted else {
+                continue;
+            };
+            for (seg_offset, seg_data) in extract_quic_crypto_frames(&plaintext) {
+                self.insert_segment(seg_offset, seg_data);
+                updated = true;
+            }
+        }
+
+        if !updated {
+            return None;
+        }
+
+        match parse_client_hello_handshake(&self.contiguous) {
+            ClientHelloStatus::Complete(hello) => {
+                self.done = true;
+                self.sni = hello.sni;
+                self.sni.clone()
+            }
+            ClientHelloStatus::Invalid => {
+                self.done = true;
+                None
+            }
+            ClientHelloStatus::Incomplete => {
+                if let Some(sni) = parse_client_hello_sni_prefix(&self.contiguous) {
+                    self.done = true;
+                    self.sni = Some(sni.clone());
+                    return Some(sni);
+                }
+                if self.contiguous.len() >= MAX_QUIC_CRYPTO_BUFFER {
+                    self.done = true;
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Extracts the TLS ClientHello SNI from a QUIC v1 (RFC 9001) or v2 (RFC 9369)
+/// Initial packet (including partial/prefix ClientHello where the SNI extension
+/// is already present in the first datagram).
+#[allow(dead_code)]
+pub fn sniff_quic_initial(packet: &[u8]) -> Option<String> {
+    QuicInitialReassembler::new().push(packet)
 }
 
 /// True only when a complete ClientHello was read and either has no ALPN
@@ -1062,5 +1379,171 @@ pub(crate) mod tests {
         assert_eq!(sniff_quic_initial(&corrupted), None);
         assert_eq!(sniff_quic_initial(&pkt_v1[..10]), None);
         assert_eq!(sniff_quic_initial(&[0x40; 32]), None); // short header
+    }
+
+    fn encode_quic_varint(val: usize, out: &mut Vec<u8>) {
+        if val < 64 {
+            out.push(val as u8);
+        } else if val < 16384 {
+            out.push(0x40 | ((val >> 8) as u8));
+            out.push((val & 0xff) as u8);
+        } else {
+            out.push(0x80 | ((val >> 24) as u8));
+            out.push(((val >> 16) & 0xff) as u8);
+            out.push(((val >> 8) & 0xff) as u8);
+            out.push((val & 0xff) as u8);
+        }
+    }
+
+    fn pq_client_hello_handshake(host: &str, key_share_before_sni: bool) -> Vec<u8> {
+        let mut sni = Vec::new();
+        let name = host.as_bytes();
+        let list_len = (1 + 2 + name.len()) as u16;
+        sni.extend_from_slice(&list_len.to_be_bytes());
+        sni.push(0);
+        sni.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        sni.extend_from_slice(name);
+
+        // Simulated X25519MLKEM768 key_share payload (~1216 bytes, total CH ~1600B)
+        let mut key_share = Vec::new();
+        let entry_payload = vec![0xab; 1216];
+        let entries_len = (2 + 2 + entry_payload.len()) as u16;
+        key_share.extend_from_slice(&entries_len.to_be_bytes());
+        key_share.extend_from_slice(&0x11ecu16.to_be_bytes()); // X25519MLKEM768 group ID
+        key_share.extend_from_slice(&(entry_payload.len() as u16).to_be_bytes());
+        key_share.extend_from_slice(&entry_payload);
+
+        // Extra padding extension to reach ~1600B total handshake size
+        let pad_ext = vec![0x00; 280];
+
+        let mut ext = Vec::new();
+        let push_ext = |buf: &mut Vec<u8>, kind: u16, val: &[u8]| {
+            buf.extend_from_slice(&kind.to_be_bytes());
+            buf.extend_from_slice(&(val.len() as u16).to_be_bytes());
+            buf.extend_from_slice(val);
+        };
+        if key_share_before_sni {
+            push_ext(&mut ext, 0x0033, &key_share);
+            push_ext(&mut ext, 0x0015, &pad_ext);
+            push_ext(&mut ext, 0x0000, &sni);
+        } else {
+            push_ext(&mut ext, 0x0000, &sni);
+            push_ext(&mut ext, 0x0033, &key_share);
+            push_ext(&mut ext, 0x0015, &pad_ext);
+        }
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[3, 3]);
+        body.extend_from_slice(&[0x42u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let mut handshake = Vec::new();
+        handshake.push(1); // ClientHello
+        let len = body.len();
+        handshake.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        handshake.extend_from_slice(&body);
+        assert!(handshake.len() > 1500);
+        handshake
+    }
+
+    fn crypto_frame(offset: usize, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x06];
+        encode_quic_varint(offset, &mut out);
+        encode_quic_varint(data.len(), &mut out);
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn quic_initial_reassembler_extracts_pq_split_sni_in_order_and_out_of_order() {
+        let handshake = pq_client_hello_handshake("pq.example.test", true);
+        let split = 1100;
+        let dcid = b"\xaa\xbb\xcc\xdd\x11\x22\x33\x44";
+
+        // Datagram 1: PING + ACK + first CRYPTO slice + PADDING
+        let mut frames1 = vec![0x01, 0x02, 0x00, 0x00, 0x00, 0x00];
+        frames1.extend_from_slice(&crypto_frame(0, &handshake[..split]));
+        frames1.extend_from_slice(&[0x00; 16]);
+        let pkt1 = build_quic_initial_packet(QUIC_V1, dcid, b"\x01\x02", 0, &frames1);
+
+        // Datagram 2: PADDING + second CRYPTO slice (carries SNI after 1216B ML-KEM key_share)
+        let mut frames2 = vec![0x00, 0x00];
+        frames2.extend_from_slice(&crypto_frame(split, &handshake[split..]));
+        let pkt2 = build_quic_initial_packet(QUIC_V1, dcid, b"\x01\x02", 1, &frames2);
+
+        // Single packet cannot see SNI yet because key_share came first.
+        assert_eq!(sniff_quic_initial(&pkt1), None);
+
+        // In-order reassembly across 2 datagrams.
+        let mut in_order = QuicInitialReassembler::new();
+        assert_eq!(in_order.push(&pkt1), None);
+        assert!(!in_order.is_done());
+        assert_eq!(in_order.push(&pkt2).as_deref(), Some("pq.example.test"));
+        assert!(in_order.is_done());
+        assert_eq!(in_order.sni(), Some("pq.example.test"));
+
+        // Out-of-order reassembly: datagram 2 arrives before datagram 1.
+        let mut out_of_order = QuicInitialReassembler::new();
+        assert_eq!(out_of_order.push(&pkt2), None);
+        assert!(!out_of_order.is_done());
+        assert_eq!(out_of_order.push(&pkt1).as_deref(), Some("pq.example.test"));
+        assert!(out_of_order.is_done());
+        assert_eq!(out_of_order.sni(), Some("pq.example.test"));
+
+        // QUIC v2 split across 3 overlapping out-of-order datagrams.
+        let hs_v2 = pq_client_hello_handshake("pq-v2.example.test", true);
+        let p3 =
+            build_quic_initial_packet(QUIC_V2, dcid, b"", 2, &crypto_frame(1050, &hs_v2[1050..]));
+        let p2 =
+            build_quic_initial_packet(QUIC_V2, dcid, b"", 1, &crypto_frame(500, &hs_v2[500..1120]));
+        let p1 = build_quic_initial_packet(QUIC_V2, dcid, b"", 0, &crypto_frame(0, &hs_v2[..550]));
+        let mut v2 = QuicInitialReassembler::new();
+        assert_eq!(v2.push(&p3), None);
+        assert_eq!(v2.push(&p2), None);
+        assert_eq!(v2.push(&p1).as_deref(), Some("pq-v2.example.test"));
+    }
+
+    #[test]
+    fn quic_initial_prefix_extracts_early_sni_from_first_pq_datagram() {
+        let handshake = pq_client_hello_handshake("early-pq.example.test", false);
+        let dcid = b"\x10\x20\x30\x40\x50\x60\x70\x80";
+        let frames1 = crypto_frame(0, &handshake[..1000]);
+        let pkt1 = build_quic_initial_packet(QUIC_V1, dcid, b"", 0, &frames1);
+        assert_eq!(
+            sniff_quic_initial(&pkt1).as_deref(),
+            Some("early-pq.example.test")
+        );
+    }
+
+    #[test]
+    fn quic_initial_reassembler_enforces_memory_bounds() {
+        let mut reassembler = QuicInitialReassembler::new();
+        let dcid = b"\x01\x02\x03\x04\x05\x06\x07\x08";
+        // Segment beyond MAX_QUIC_CRYPTO_BUFFER is ignored.
+        let far =
+            build_quic_initial_packet(QUIC_V1, dcid, b"", 0, &crypto_frame(16384, &[0x11; 64]));
+        assert_eq!(reassembler.push(&far), None);
+        assert_eq!(reassembler.buffered_len(), 0);
+
+        // Many tiny non-adjacent pending islands are capped.
+        for i in 0..100usize {
+            let offset = 100 + i * 10;
+            let pkt = build_quic_initial_packet(
+                QUIC_V1,
+                dcid,
+                b"",
+                (i + 1) as u32,
+                &crypto_frame(offset, &[0x22; 4]),
+            );
+            let _ = reassembler.push(&pkt);
+        }
+        assert!(reassembler.buffered_len() <= MAX_QUIC_CRYPTO_BUFFER);
+        assert!(reassembler.pending.len() <= MAX_QUIC_PENDING_SEGMENTS);
     }
 }
