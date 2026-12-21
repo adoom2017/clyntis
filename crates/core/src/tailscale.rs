@@ -16,6 +16,7 @@ use std::{
 
 /// Any public address: only used to pick the egress, never contacted.
 const PROBE: &str = "1.1.1.1:3478";
+const PROBE_V6: &str = "[2606:4700:4700::1111]:3478";
 
 struct CoreDialer {
     core: Weak<Core>,
@@ -61,6 +62,13 @@ impl clyntis_tailscale::Dialer for CoreDialer {
         // Bound like the core's own UDP: outside the TUN, on the physical exit.
         clyntis_platform::udp_bind_for("0.0.0.0:0".parse()?, Some(PROBE.parse()?), &*core.hooks)
     }
+    async fn bind_udp_v6(&self) -> Result<tokio::net::UdpSocket> {
+        if self.via.is_some() {
+            anyhow::bail!("direct UDP disabled while dialer-proxy is configured");
+        }
+        let core = self.core.upgrade().context("proxy core stopped")?;
+        clyntis_platform::udp_bind_for("[::]:0".parse()?, Some(PROBE_V6.parse()?), &*core.hooks)
+    }
     async fn local_ipv4(&self) -> Option<IpAddr> {
         if self.via.is_some() {
             return None;
@@ -77,6 +85,31 @@ impl clyntis_tailscale::Dialer for CoreDialer {
         let ip = socket.local_addr().ok()?.ip();
         let tun = "198.18.0.0/15".parse::<ipnet::IpNet>().ok()?;
         (!ip.is_loopback() && !ip.is_unspecified() && !tun.contains(&ip)).then_some(ip)
+    }
+    async fn local_ipv6(&self) -> Option<IpAddr> {
+        if self.via.is_some() {
+            return None;
+        }
+        let core = self.core.upgrade()?;
+        let probe: std::net::SocketAddr = PROBE_V6.parse().ok()?;
+        let socket =
+            clyntis_platform::udp_bind_for("[::]:0".parse().ok()?, Some(probe), &*core.hooks)
+                .ok()?;
+        socket.connect(probe).await.ok()?;
+        let ip = socket.local_addr().ok()?.ip();
+        let tun6 = "fd7a:115c:a1e0::/48".parse::<ipnet::IpNet>().ok()?;
+        match ip {
+            IpAddr::V6(v6)
+                if !v6.is_loopback()
+                    && !v6.is_unspecified()
+                    && !v6.is_unicast_link_local()
+                    && !v6.is_multicast()
+                    && !tun6.contains(&ip) =>
+            {
+                Some(ip)
+            }
+            _ => None,
+        }
     }
     async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>> {
         let core = self.core.upgrade().context("proxy core stopped")?;
@@ -199,6 +232,16 @@ fn options(core: &Core, proxy: &Proxy) -> clyntis_tailscale::Options {
             .collect(),
         direct_udp: proxy.dialer_proxy.is_none(),
     }
+}
+
+/// Opens a UDP datagram session over the given Tailscale node, returning a
+/// `clyntis_protocol::Datagram` ready to be wired into `Core::datagram_inner`.
+#[allow(dead_code)]
+pub(crate) async fn datagram(
+    node: &clyntis_tailscale::Node,
+    target: &Target,
+) -> Result<Arc<dyn clyntis_protocol::Datagram>> {
+    Ok(Arc::new(node.datagram(target.clone()).await?))
 }
 
 /// Starts a node for every tailscale proxy; they stop with the core.
@@ -325,6 +368,8 @@ mod tests {
             via: Some("relay".into()),
         };
         assert!(proxied_dialer.bind_udp().await.is_err());
+        assert!(proxied_dialer.bind_udp_v6().await.is_err());
         assert!(proxied_dialer.local_ipv4().await.is_none());
+        assert!(proxied_dialer.local_ipv6().await.is_none());
     }
 }

@@ -94,6 +94,9 @@ impl fmt::Debug for Private {
 pub struct State {
     pub machine: Private,
     pub node: Private,
+    /// Previous node public key while rotating an expired key, sent as
+    /// `OldNodeKey` during re-registration and cleared once authorized.
+    pub old_node_key: Option<Public>,
     /// Set once the control server authorized the node key.
     pub registered: bool,
     /// The last chosen home DERP region, announced before the first netmap.
@@ -103,6 +106,8 @@ pub struct State {
 struct StateFile {
     machine: String,
     node: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_node_key: Option<String>,
     #[serde(default)]
     registered: bool,
     #[serde(default)]
@@ -113,9 +118,16 @@ impl State {
         if let Ok(data) = std::fs::read(path) {
             let file: StateFile = serde_json::from_slice(&data)
                 .with_context(|| format!("invalid Tailscale state {}", path.display()))?;
+            let old_node_key = file
+                .old_node_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(Public::parse)
+                .transpose()?;
             return Ok(Self {
                 machine: Private::from_hex(&file.machine)?,
                 node: Private::from_hex(&file.node)?,
+                old_node_key,
                 registered: file.registered,
                 home_derp: file.home_derp,
             });
@@ -123,12 +135,24 @@ impl State {
         let state = Self {
             machine: Private::generate(),
             node: Private::generate(),
+            old_node_key: None,
             registered: false,
             home_derp: 0,
         };
         state.save(path)?;
         Ok(state)
     }
+
+    /// Rotates `node` to a fresh Curve25519 key, preserves the previous public
+    /// key as `old_node_key` for re-registration, marks `registered = false`,
+    /// and persists `state.json` atomically.
+    pub fn rotate_node_key(&mut self, path: &Path) -> Result<()> {
+        self.old_node_key = Some(self.node.public());
+        self.node = Private::generate();
+        self.registered = false;
+        self.save(path)
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -136,6 +160,7 @@ impl State {
         let data = serde_json::to_vec(&StateFile {
             machine: self.machine.hex(),
             node: self.node.hex(),
+            old_node_key: self.old_node_key.map(|k| k.node()),
             registered: self.registered,
             home_derp: self.home_derp,
         })?;
@@ -182,6 +207,16 @@ mod tests {
         let again = State::load_or_create(&path).unwrap();
         assert_eq!(again.node.public(), state.node.public());
         assert!(again.registered);
+
+        let old_pub = state.node.public();
+        state.rotate_node_key(&path).unwrap();
+        assert_ne!(state.node.public(), old_pub);
+        assert_eq!(state.old_node_key, Some(old_pub));
+        assert!(!state.registered);
+        let reloaded = State::load_or_create(&path).unwrap();
+        assert_eq!(reloaded.node.public(), state.node.public());
+        assert_eq!(reloaded.old_node_key, Some(old_pub));
+        assert!(!reloaded.registered);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

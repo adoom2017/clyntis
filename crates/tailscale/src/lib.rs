@@ -1,6 +1,6 @@
 //! A Tailscale node in Rust: joins a tailnet through the control server and
-//! carries TCP connections to and from peers over WireGuard, relayed through DERP.
-//! No NAT traversal yet: every peer is reached through its home DERP region.
+//! carries TCP and UDP traffic to and from peers over WireGuard (direct UDP
+//! with Disco/STUN when possible, or relayed through DERP).
 pub mod control;
 pub mod derp;
 pub mod disco;
@@ -12,7 +12,7 @@ mod node;
 pub mod noise;
 pub mod tailcfg;
 
-pub use node::{Node, Options, PeerStatus, ServeRule, ServeStatus, Status};
+pub use node::{Node, Options, PeerStatus, ServeRule, ServeStatus, Status, TailscaleDatagram};
 
 use anyhow::Result;
 use clyntis_protocol::BoxStream;
@@ -31,7 +31,15 @@ pub trait Dialer: Send + Sync + 'static {
     async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>>;
     /// An IPv4 UDP socket on the physical egress, for direct peer paths.
     async fn bind_udp(&self) -> Result<tokio::net::UdpSocket>;
-    /// This device's LAN address, advertised so peers on the same network
+    /// An optional IPv6 UDP socket on the physical egress, for IPv6 direct paths.
+    async fn bind_udp_v6(&self) -> Result<tokio::net::UdpSocket> {
+        anyhow::bail!("IPv6 UDP unavailable")
+    }
+    /// This device's LAN IPv4 address, advertised so peers on the same network
     /// connect locally.
     async fn local_ipv4(&self) -> Option<IpAddr>;
+    /// This device's global IPv6 address, advertised for IPv6 direct paths.
+    async fn local_ipv6(&self) -> Option<IpAddr> {
+        None
+    }
 }

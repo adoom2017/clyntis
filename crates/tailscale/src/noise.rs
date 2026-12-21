@@ -9,7 +9,10 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use clyntis_protocol::BoxStream;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    sync::oneshot,
+};
 
 const PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE2s";
 const MSG_INITIATION: u8 = 1;
@@ -231,76 +234,96 @@ impl Nonce {
 }
 
 /// Runs the record layer over `stream` (with `leftover` bytes already read
-/// after the handshake) and returns a plaintext pipe plus the early payload,
-/// if the server sent one. The pipe closes when the connection ends.
+/// after the handshake) and returns a plaintext pipe immediately (without
+/// blocking for server bytes, so RFC 9113 client-first HTTP/2 servers never
+/// deadlock), plus a oneshot for the optional early JSON payload.
 pub async fn transport(
     stream: BoxStream,
     leftover: Vec<u8>,
     ciphers: Ciphers,
-) -> Result<(DuplexStream, Option<serde_json::Value>)> {
+) -> Result<(DuplexStream, oneshot::Receiver<Option<serde_json::Value>>)> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let rx = ChaCha20Poly1305::new((&ciphers.rx).into());
     let tx = ChaCha20Poly1305::new((&ciphers.tx).into());
     drop(ciphers);
-    let mut rx_nonce = Nonce(0);
-    let mut pending = leftover;
-    async fn record(
-        reader: &mut (impl AsyncReadExt + Unpin),
-        pending: &mut Vec<u8>,
-        rx: &ChaCha20Poly1305,
-        nonce: &mut Nonce,
-    ) -> Result<Option<Vec<u8>>> {
-        loop {
-            if pending.len() >= 3 {
-                ensure!(
-                    pending[0] == MSG_RECORD,
-                    "unexpected control record type {}",
-                    pending[0]
-                );
-                let len = u16::from_be_bytes([pending[1], pending[2]]) as usize;
-                ensure!(3 + len <= MAX_MESSAGE, "control record too large");
-                if pending.len() >= 3 + len {
-                    let plain = rx
-                        .decrypt(&nonce.next()?.into(), &pending[3..3 + len])
-                        .map_err(|_| anyhow::anyhow!("control record authentication failed"))?;
-                    pending.drain(..3 + len);
-                    return Ok(Some(plain));
-                }
-            }
-            let mut buf = [0u8; MAX_MESSAGE];
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                return Ok(None);
-            }
-            pending.extend_from_slice(&buf[..n]);
-        }
-    }
-    // The first 9 plaintext bytes are an HTTP/2 frame header or the early
-    // payload header (magic + 4-byte big-endian length).
-    let mut plain = Vec::new();
-    while plain.len() < 9 {
-        let data = record(&mut reader, &mut pending, &rx, &mut rx_nonce)
-            .await?
-            .context("control connection closed before HTTP/2")?;
-        plain.extend_from_slice(&data);
-    }
-    let mut early = None;
-    if plain.starts_with(EARLY_PAYLOAD_MAGIC) {
-        let len = u32::from_be_bytes(plain[5..9].try_into().unwrap()) as usize;
-        ensure!(len <= 10 << 20, "invalid early payload length");
-        while plain.len() < 9 + len {
-            let data = record(&mut reader, &mut pending, &rx, &mut rx_nonce)
-                .await?
-                .context("control connection closed in the early payload")?;
-            plain.extend_from_slice(&data);
-        }
-        early = Some(serde_json::from_slice(&plain[9..9 + len])?);
-        plain.drain(..9 + len);
-    }
+    let (early_tx, early_rx) = oneshot::channel();
     let (local, remote) = tokio::io::duplex(256 * 1024);
     let (mut pipe_read, mut pipe_write) = tokio::io::split(remote);
     tokio::spawn(async move {
+        let mut rx_nonce = Nonce(0);
+        let mut pending = leftover;
+        let mut early_tx = Some(early_tx);
+        async fn record(
+            reader: &mut (impl AsyncReadExt + Unpin),
+            pending: &mut Vec<u8>,
+            rx: &ChaCha20Poly1305,
+            nonce: &mut Nonce,
+        ) -> Result<Option<Vec<u8>>> {
+            loop {
+                if pending.len() >= 3 {
+                    ensure!(
+                        pending[0] == MSG_RECORD,
+                        "unexpected control record type {}",
+                        pending[0]
+                    );
+                    let len = u16::from_be_bytes([pending[1], pending[2]]) as usize;
+                    ensure!(3 + len <= MAX_MESSAGE, "control record too large");
+                    if pending.len() >= 3 + len {
+                        let plain = rx
+                            .decrypt(&nonce.next()?.into(), &pending[3..3 + len])
+                            .map_err(|_| anyhow::anyhow!("control record authentication failed"))?;
+                        pending.drain(..3 + len);
+                        return Ok(Some(plain));
+                    }
+                }
+                let mut buf = [0u8; MAX_MESSAGE];
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                pending.extend_from_slice(&buf[..n]);
+            }
+        }
         let result: Result<()> = async {
+            // Inspect the leading plaintext bytes for Tailscale's optional
+            // early payload header (`\xff\xff\xffTS` + 4-byte length). Because
+            // this runs in the background task after returning `local`, the
+            // client's HTTP/2 preface is sent immediately and never deadlocks
+            // against RFC 9113 client-first HTTP/2 servers.
+            let mut plain = Vec::new();
+            let mut header_checked = false;
+            while !header_checked {
+                let Some(data) = record(&mut reader, &mut pending, &rx, &mut rx_nonce).await?
+                else {
+                    if let Some(tx) = early_tx.take() {
+                        let _ = tx.send(None);
+                    }
+                    return Ok(());
+                };
+                plain.extend_from_slice(&data);
+                let prefix_len = plain.len().min(EARLY_PAYLOAD_MAGIC.len());
+                if plain[..prefix_len] != EARLY_PAYLOAD_MAGIC[..prefix_len] {
+                    if let Some(tx) = early_tx.take() {
+                        let _ = tx.send(None);
+                    }
+                    header_checked = true;
+                } else if plain.len() >= 9 {
+                    let len = u32::from_be_bytes(plain[5..9].try_into().unwrap()) as usize;
+                    ensure!(len <= 10 << 20, "invalid early payload length");
+                    while plain.len() < 9 + len {
+                        let data = record(&mut reader, &mut pending, &rx, &mut rx_nonce)
+                            .await?
+                            .context("control connection closed in the early payload")?;
+                        plain.extend_from_slice(&data);
+                    }
+                    let early = serde_json::from_slice(&plain[9..9 + len])?;
+                    if let Some(tx) = early_tx.take() {
+                        let _ = tx.send(Some(early));
+                    }
+                    plain.drain(..9 + len);
+                    header_checked = true;
+                }
+            }
             if !plain.is_empty() {
                 pipe_write.write_all(&plain).await?;
             }
@@ -342,7 +365,7 @@ pub async fn transport(
         }
         let _ = writer.shutdown().await;
     });
-    Ok((local, early))
+    Ok((local, early_rx))
 }
 
 #[cfg(test)]
@@ -401,5 +424,178 @@ mod tests {
         let mut nonce = Nonce(1);
         assert_eq!(nonce.next().unwrap(), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         assert_eq!(nonce.next().unwrap()[11], 2);
+    }
+
+    /// Runs a Noise record-layer bridge on the server side of a duplex pipe.
+    fn spawn_server_noise(
+        stream: tokio::io::DuplexStream,
+        ciphers: Ciphers,
+        early_prefix: Option<Vec<u8>>,
+    ) -> tokio::io::DuplexStream {
+        let (local, remote) = tokio::io::duplex(256 * 1024);
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (mut pipe_read, mut pipe_write) = tokio::io::split(remote);
+        let rx = ChaCha20Poly1305::new((&ciphers.rx).into());
+        let tx = ChaCha20Poly1305::new((&ciphers.tx).into());
+        tokio::spawn(async move {
+            let mut rx_nonce = Nonce(0);
+            let mut pending = Vec::new();
+            let mut buf = [0u8; MAX_MESSAGE];
+            loop {
+                while pending.len() >= 3 {
+                    let len = u16::from_be_bytes([pending[1], pending[2]]) as usize;
+                    if pending.len() < 3 + len {
+                        break;
+                    }
+                    let plain = rx
+                        .decrypt(&rx_nonce.next().unwrap().into(), &pending[3..3 + len])
+                        .unwrap();
+                    pending.drain(..3 + len);
+                    if pipe_write.write_all(&plain).await.is_err() {
+                        return;
+                    }
+                }
+                let Ok(n) = reader.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                pending.extend_from_slice(&buf[..n]);
+            }
+        });
+        tokio::spawn(async move {
+            let mut tx_nonce = Nonce(0);
+            if let Some(early) = early_prefix {
+                let sealed = tx
+                    .encrypt(&tx_nonce.next().unwrap().into(), early.as_slice())
+                    .unwrap();
+                let mut out = vec![MSG_RECORD];
+                out.extend_from_slice(&(sealed.len() as u16).to_be_bytes());
+                out.extend_from_slice(&sealed);
+                let _ = writer.write_all(&out).await;
+                let _ = writer.flush().await;
+            }
+            let mut buf = vec![0u8; MAX_PLAINTEXT];
+            loop {
+                let Ok(n) = pipe_read.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let sealed = tx
+                    .encrypt(&tx_nonce.next().unwrap().into(), &buf[..n])
+                    .unwrap();
+                let mut out = vec![MSG_RECORD];
+                out.extend_from_slice(&(sealed.len() as u16).to_be_bytes());
+                out.extend_from_slice(&sealed);
+                if writer.write_all(&out).await.is_err() {
+                    return;
+                }
+                let _ = writer.flush().await;
+            }
+        });
+        local
+    }
+
+    #[tokio::test]
+    async fn client_first_h2_over_noise_does_not_deadlock() {
+        let control = Private::generate();
+        let machine = Private::generate();
+        let (init, pending) = initiate(&machine, &control.public(), 115).unwrap();
+        let (response, server_ciphers, _) = respond(&control, &init, 115);
+        let client_ciphers = pending.finish(&response).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let server_plain = spawn_server_noise(server_io, server_ciphers, None);
+
+        // RFC 9113 client-first server: waits to read the client's 24-byte
+        // HTTP/2 preface BEFORE sending any server bytes at all.
+        let server_task = tokio::spawn(async move {
+            let mut h2_server = h2::server::handshake(server_plain).await.unwrap();
+            let (req, mut respond) = h2_server.accept().await.unwrap().unwrap();
+            assert_eq!(req.uri().path(), "/ping");
+            respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+            let _ = h2_server.accept().await;
+        });
+
+        let (pipe, early_rx) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            transport(Box::new(client_io), Vec::new(), client_ciphers),
+        )
+        .await
+        .expect("transport() deadlocked waiting for server bytes")
+        .unwrap();
+
+        let (mut send, conn) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            h2::client::Builder::new().handshake::<_, bytes::Bytes>(pipe),
+        )
+        .await
+        .expect("H2 handshake deadlocked against client-first server")
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = http::Request::builder()
+            .uri("http://headscale.test:8080/ping")
+            .body(())
+            .unwrap();
+        let (resp, _) = send.send_request(req, true).unwrap();
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(2), resp)
+            .await
+            .expect("H2 response timed out")
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(early_rx.await.unwrap(), None);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn strips_early_payload_before_h2_stream() {
+        let control = Private::generate();
+        let machine = Private::generate();
+        let (init, pending) = initiate(&machine, &control.public(), 115).unwrap();
+        let (response, server_ciphers, _) = respond(&control, &init, 115);
+        let client_ciphers = pending.finish(&response).unwrap();
+
+        let early_json = br#"{"Node":{"ID":42}}"#;
+        let mut early = EARLY_PAYLOAD_MAGIC.to_vec();
+        early.extend_from_slice(&(early_json.len() as u32).to_be_bytes());
+        early.extend_from_slice(early_json);
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let server_plain = spawn_server_noise(server_io, server_ciphers, Some(early));
+        let server_task = tokio::spawn(async move {
+            let mut h2_server = h2::server::handshake(server_plain).await.unwrap();
+            let (_req, mut respond) = h2_server.accept().await.unwrap().unwrap();
+            respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+            let _ = h2_server.accept().await;
+        });
+
+        let (pipe, early_rx) = transport(Box::new(client_io), Vec::new(), client_ciphers)
+            .await
+            .unwrap();
+        let (mut send, conn) = h2::client::Builder::new()
+            .handshake::<_, bytes::Bytes>(pipe)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = http::Request::builder()
+            .uri("https://control.test/ok")
+            .body(())
+            .unwrap();
+        let (resp, _) = send.send_request(req, true).unwrap();
+        assert_eq!(resp.await.unwrap().status(), 200);
+        let early_val = early_rx.await.unwrap().unwrap();
+        assert_eq!(early_val["Node"]["ID"], 42);
+        server_task.abort();
     }
 }

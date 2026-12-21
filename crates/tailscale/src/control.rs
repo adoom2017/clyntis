@@ -20,17 +20,48 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ERROR_LEN: usize = 512;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+/// Typed HTTP error returned by control-plane RPCs so callers can distinguish
+/// explicit auth/registration rejections (401/403) from transient errors (429,
+/// 400, 408, 5xx).
+#[derive(Debug)]
+pub struct HttpStatusError {
+    pub operation: &'static str,
+    pub status: http::StatusCode,
+    pub body: String,
+}
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.body.is_empty() {
+            write!(
+                f,
+                "Tailscale {} failed: HTTP {}",
+                self.operation, self.status
+            )
+        } else {
+            write!(
+                f,
+                "Tailscale {} failed: HTTP {} {}",
+                self.operation, self.status, self.body
+            )
+        }
+    }
+}
+impl std::error::Error for HttpStatusError {}
 
 /// Where the control server lives (`control-url`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerUrl {
     pub tls: bool,
     pub host: String,
     pub port: u16,
+    /// Optional URL path prefix (without trailing slash; empty for root).
+    pub path_prefix: String,
 }
 impl ServerUrl {
     pub fn parse(url: &str) -> Result<Self> {
-        Self::parse_insecure(url, false)
+        Self::parse_insecure(url, true)
     }
 
     pub fn parse_insecure(url: &str, allow_insecure_http: bool) -> Result<Self> {
@@ -39,30 +70,73 @@ impl ServerUrl {
             Some("https") => true,
             Some("http") if allow_insecure_http => false,
             Some("http") => bail!("control-url must use https://"),
-            _ => bail!("control-url must be https://"),
+            _ => bail!("control-url must be https:// or http://"),
         };
         let host = uri.host().context("control-url needs a host")?.to_owned();
         let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-        Ok(Self { tls, host, port })
+        let raw_path = uri.path().trim_end_matches('/');
+        let path_prefix = if raw_path.is_empty() || raw_path == "/" {
+            String::new()
+        } else if raw_path.starts_with('/') {
+            raw_path.to_owned()
+        } else {
+            format!("/{raw_path}")
+        };
+        Ok(Self {
+            tls,
+            host,
+            port,
+            path_prefix,
+        })
+    }
+
+    /// HTTP `Host` / `:authority` header value, preserving non-default `:port`.
+    pub fn host_header(&self) -> String {
+        let default_port = if self.tls { 443 } else { 80 };
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == default_port {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+
+    pub fn scheme(&self) -> &'static str {
+        if self.tls { "https" } else { "http" }
+    }
+
+    /// Prepends any configured URL path prefix to `endpoint` (which starts with `/`).
+    pub fn full_path(&self, endpoint: &str) -> String {
+        format!("{}{}", self.path_prefix, endpoint)
     }
 }
 
 async fn open(dialer: &dyn Dialer, server: &ServerUrl) -> Result<BoxStream> {
+    let connect_host = server
+        .host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&server.host);
     if server.tls {
-        dialer.connect_tls(&server.host, server.port).await
+        dialer.connect_tls(connect_host, server.port).await
     } else {
-        dialer.connect_tcp(&server.host, server.port).await
+        dialer.connect_tcp(connect_host, server.port).await
     }
 }
 
 /// The control server's Noise public key (`GET /key`).
 async fn server_key(dialer: &dyn Dialer, server: &ServerUrl) -> Result<Public> {
     let mut stream = open(dialer, server).await?;
-    let path = format!("/key?v={}", tailcfg::CAPABILITY_VERSION);
+    let host_header = server.host_header();
+    let path = server.full_path(&format!("/key?v={}", tailcfg::CAPABILITY_VERSION));
     let response = http1::request(
         &mut stream,
         "GET",
-        &server.host,
+        &host_header,
         &path,
         &[("Connection", "close")],
     )
@@ -86,7 +160,8 @@ impl Drop for ConnGuard {
 }
 
 pub struct Control {
-    host: String,
+    scheme: &'static str,
+    authority: String,
     send: h2::client::SendRequest<Bytes>,
     guard: Arc<ConnGuard>,
 }
@@ -156,13 +231,15 @@ impl Control {
             .context("control key request timed out")??;
         let (init, pending) = noise::initiate(machine, &control_key, tailcfg::CAPABILITY_VERSION)?;
         let handshake = base64::engine::general_purpose::STANDARD.encode(&init);
+        let host_header = server.host_header();
+        let ts2021_path = server.full_path("/ts2021");
         let (pipe, _early) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let mut stream = open(&*dialer, server).await?;
             let response = http1::request(
                 &mut stream,
                 "POST",
-                &server.host,
-                "/ts2021",
+                &host_header,
+                &ts2021_path,
                 &[
                     ("Upgrade", "tailscale-control-protocol"),
                     ("Connection", "upgrade"),
@@ -220,7 +297,8 @@ impl Control {
         let guard =
             spawn_h2_with_keepalive(connection, H2_KEEPALIVE_INTERVAL, H2_KEEPALIVE_TIMEOUT);
         Ok(Self {
-            host: server.host.clone(),
+            scheme: server.scheme(),
+            authority: host_header,
             send,
             guard,
         })
@@ -232,14 +310,15 @@ impl Control {
         node_key: &Public,
         body: Vec<u8>,
     ) -> Result<http::Response<h2::RecvStream>> {
-        let host = self.host.clone();
+        let scheme = self.scheme;
+        let authority = self.authority.clone();
         let node = node_key.node();
         tokio::time::timeout(REQUEST_TIMEOUT, async {
             let send = self.send.clone().ready().await?;
             self.send = send;
             let request = http::Request::builder()
                 .method("POST")
-                .uri(format!("https://{host}{path}"))
+                .uri(format!("{scheme}://{authority}{path}"))
                 .header("Ts-Lb", node)
                 .header("Content-Type", "application/json")
                 .body(())?;
@@ -263,11 +342,14 @@ impl Control {
         let body = tokio::time::timeout(REQUEST_TIMEOUT, read_all(response.into_body(), 1 << 20))
             .await
             .context("Tailscale register body timed out")??;
-        ensure!(
-            status.is_success(),
-            "Tailscale register failed: HTTP {status} {}",
-            String::from_utf8_lossy(&body).trim()
-        );
+        if !status.is_success() {
+            return Err(HttpStatusError {
+                operation: "register",
+                status,
+                body: String::from_utf8_lossy(&body).trim().to_owned(),
+            }
+            .into());
+        }
         serde_json::from_slice(&body).context("invalid register response")
     }
 
@@ -289,10 +371,12 @@ impl Control {
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
-            bail!(
-                "Tailscale map request failed: HTTP {status} {}",
-                String::from_utf8_lossy(&text).trim()
-            );
+            return Err(HttpStatusError {
+                operation: "map request",
+                status,
+                body: String::from_utf8_lossy(&text).trim().to_owned(),
+            }
+            .into());
         }
         Ok(MapStream {
             body,
@@ -313,19 +397,24 @@ async fn read_all(mut body: h2::RecvStream, limit: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_map_json(compressed: &[u8], limit: u64) -> Result<Vec<u8>> {
-    let mut decoder = zstd::stream::Decoder::new(compressed)
-        .context("invalid compressed network map")?
-        .take(limit + 1);
-    let mut json = Vec::new();
-    decoder
-        .read_to_end(&mut json)
-        .context("invalid compressed network map")?;
-    ensure!(
-        json.len() <= limit as usize,
-        "decompressed network map too large"
-    );
-    Ok(json)
+fn decode_map_json(payload: &[u8], limit: u64) -> Result<Vec<u8>> {
+    if payload.starts_with(&ZSTD_MAGIC) {
+        let mut decoder = zstd::stream::Decoder::new(payload)
+            .context("invalid compressed network map")?
+            .take(limit + 1);
+        let mut json = Vec::new();
+        decoder
+            .read_to_end(&mut json)
+            .context("invalid compressed network map")?;
+        ensure!(
+            json.len() <= limit as usize,
+            "decompressed network map too large"
+        );
+        Ok(json)
+    } else {
+        ensure!(payload.len() <= limit as usize, "network map too large");
+        Ok(payload.to_vec())
+    }
 }
 
 /// Network-map messages: 4-byte little-endian size, then zstd-compressed JSON.
@@ -371,10 +460,100 @@ mod tests {
     fn parses_control_urls() {
         let url = ServerUrl::parse("https://controlplane.tailscale.com").unwrap();
         assert!(url.tls && url.port == 443 && url.host == "controlplane.tailscale.com");
-        assert!(ServerUrl::parse("http://headscale.lan:8080").is_err());
-        let url = ServerUrl::parse_insecure("http://headscale.lan:8080", true).unwrap();
-        assert!(!url.tls && url.port == 8080);
+        assert_eq!(url.path_prefix, "");
+        assert_eq!(url.host_header(), "controlplane.tailscale.com");
+        assert_eq!(url.full_path("/ts2021"), "/ts2021");
+
+        // Plain http:// Headscale with custom :port and path prefix.
+        let url = ServerUrl::parse("http://headscale.lan:8080/hs/").unwrap();
+        assert!(!url.tls && url.port == 8080 && url.host == "headscale.lan");
+        assert_eq!(url.path_prefix, "/hs");
+        assert_eq!(url.host_header(), "headscale.lan:8080");
+        assert_eq!(url.full_path("/key?v=115"), "/hs/key?v=115");
+        assert_eq!(url.full_path("/ts2021"), "/hs/ts2021");
+
+        // Custom HTTPS port + nested path prefix.
+        let url = ServerUrl::parse("https://hs.example.com:8443/sub/path").unwrap();
+        assert!(url.tls && url.port == 8443);
+        assert_eq!(url.host_header(), "hs.example.com:8443");
+        assert_eq!(url.path_prefix, "/sub/path");
+
+        // Explicit insecure-disallowed mode still rejects http://.
+        assert!(ServerUrl::parse_insecure("http://headscale.lan:8080", false).is_err());
         assert!(ServerUrl::parse("ftp://x").is_err());
+    }
+
+    #[test]
+    fn decodes_both_zstd_and_plain_json_map_frames() {
+        let plain = br#"{"KeepAlive":true,"Domain":"hs.local"}"#;
+        let decoded_plain = decode_map_json(plain, MAX_MAP_JSON).unwrap();
+        assert_eq!(decoded_plain, plain);
+
+        let compressed = zstd::stream::encode_all(&plain[..], 3).unwrap();
+        assert!(compressed.starts_with(&ZSTD_MAGIC));
+        let decoded_zstd = decode_map_json(&compressed, MAX_MAP_JSON).unwrap();
+        assert_eq!(decoded_zstd, plain);
+    }
+
+    #[tokio::test]
+    async fn map_stream_accepts_plain_json_and_zstd_frames_and_preserves_port_authority() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut h2_server = h2::server::handshake(server_io).await.unwrap();
+            let (req, mut respond) = h2_server.accept().await.unwrap().unwrap();
+            assert_eq!(req.uri().authority().unwrap().as_str(), "hs.lan:8080");
+            assert_eq!(req.uri().scheme_str(), Some("http"));
+            let mut send_stream = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            // Frame 1: plain uncompressed JSON (as some Headscale setups send).
+            let plain = br#"{"Domain":"plain.ts.net"}"#;
+            let mut frame1 = (plain.len() as u32).to_le_bytes().to_vec();
+            frame1.extend_from_slice(plain);
+            send_stream.send_data(Bytes::from(frame1), false).unwrap();
+
+            // Frame 2: zstd-compressed JSON.
+            let zstd_src = br#"{"Domain":"zstd.ts.net"}"#;
+            let zstd_body = zstd::stream::encode_all(&zstd_src[..], 3).unwrap();
+            let mut frame2 = (zstd_body.len() as u32).to_le_bytes().to_vec();
+            frame2.extend_from_slice(&zstd_body);
+            send_stream.send_data(Bytes::from(frame2), true).unwrap();
+            let _ = h2_server.accept().await;
+        });
+
+        let (send, connection) = h2::client::Builder::new()
+            .handshake(client_io)
+            .await
+            .unwrap();
+        let guard =
+            spawn_h2_with_keepalive(connection, H2_KEEPALIVE_INTERVAL, H2_KEEPALIVE_TIMEOUT);
+        let mut control = Control {
+            scheme: "http",
+            authority: "hs.lan:8080".into(),
+            send,
+            guard,
+        };
+        let mut stream = control
+            .map(&MapRequest {
+                version: tailcfg::CAPABILITY_VERSION,
+                compress: "zstd",
+                keep_alive: true,
+                node_key: crate::key::NodeKey(Public([1; 32])),
+                disco_key: Public([2; 32]).disco(),
+                stream: true,
+                hostinfo: tailcfg::Hostinfo::default(),
+                omit_peers: false,
+                endpoints: vec![],
+                endpoint_types: vec![],
+            })
+            .await
+            .unwrap();
+        let m1 = stream.next().await.unwrap().unwrap();
+        assert_eq!(m1.domain, "plain.ts.net");
+        let m2 = stream.next().await.unwrap().unwrap();
+        assert_eq!(m2.domain, "zstd.ts.net");
+        assert!(stream.next().await.unwrap().is_none());
+        server_task.abort();
     }
 
     #[test]
@@ -421,7 +600,8 @@ mod tests {
             Duration::from_millis(120),
         );
         let mut control = Control {
-            host: "control.test".into(),
+            scheme: "https",
+            authority: "control.test".into(),
             send,
             guard,
         };

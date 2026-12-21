@@ -45,12 +45,17 @@ pub struct Link {
 enum Frame {
     Send(Public, Vec<u8>),
     Pong([u8; 8]),
+    NotePreferred(bool),
 }
 impl Link {
     /// Queues a packet; drops it when the connection is congested or gone,
     /// as a network would. WireGuard retransmits.
     pub fn send(&self, to: Public, packet: Vec<u8>) -> bool {
         self.tx.try_send(Frame::Send(to, packet)).is_ok()
+    }
+    /// Tells the DERP server whether this region is currently our home region.
+    pub fn note_preferred(&self, preferred: bool) -> bool {
+        self.tx.try_send(Frame::NotePreferred(preferred)).is_ok()
     }
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
@@ -128,11 +133,18 @@ pub async fn connect(
     } else {
         node.derp_port
     };
+    let host_header = if port == 443 {
+        node.host_name.clone()
+    } else if node.host_name.contains(':') && !node.host_name.starts_with('[') {
+        format!("[{}]:{port}", node.host_name)
+    } else {
+        format!("{}:{port}", node.host_name)
+    };
     let mut stream = dialer.connect_tls(&node.host_name, port).await?;
     let response = http1::request(
         &mut stream,
         "GET",
-        &node.host_name,
+        &host_header,
         "/derp",
         &[("Upgrade", "DERP"), ("Connection", "Upgrade")],
     )
@@ -215,6 +227,7 @@ pub async fn connect(
                 frame(SEND_PACKET, &payload)
             }
             Frame::Pong(data) => frame(PONG, &data),
+            Frame::NotePreferred(preferred) => frame(NOTE_PREFERRED, &[u8::from(preferred)]),
         };
         let result: Result<()> = async {
             loop {
@@ -461,6 +474,64 @@ mod tests {
         }
         assert_eq!(sends, 48);
         assert_eq!(pongs, vec![b"pong-001".to_vec(), b"pong-002".to_vec()]);
+        drop(link);
+    }
+
+    #[tokio::test]
+    async fn preserves_non_default_port_in_host_header_and_sends_note_preferred_zero() {
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let dialer = Pipe(Mutex::new(Some(client)));
+        let (inbound, _inbound_rx) = mpsc::channel(8);
+        let node = DerpNode {
+            host_name: "derp.headscale.test".into(),
+            derp_port: 8443,
+            ..Default::default()
+        };
+        let client_key = Private::generate();
+
+        let serve = async {
+            let server_key = Private::generate();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0u8; 1];
+                server.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&request).into_owned();
+            assert!(
+                text.contains("Host: derp.headscale.test:8443\r\n"),
+                "expected non-default port in Host header, got: {text}"
+            );
+            server
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut greeting = MAGIC.to_vec();
+            greeting.extend_from_slice(&server_key.public().0);
+            server
+                .write_all(&frame(SERVER_KEY, &greeting))
+                .await
+                .unwrap();
+            let mut pending = Vec::new();
+            let (kind, hello) = read_frame(&mut server, &mut pending).await.unwrap();
+            assert_eq!(kind, CLIENT_INFO);
+            let client = Public(hello[..32].try_into().unwrap());
+            let info = seal(&server_key, &client, b"{}");
+            server.write_all(&frame(SERVER_INFO, &info)).await.unwrap();
+            (server, pending)
+        };
+
+        let (link, (mut server, mut pending)) =
+            tokio::join!(connect(&dialer, &node, &client_key, true, inbound), serve);
+        let link = link.unwrap();
+        let (kind, payload) = read_frame(&mut server, &mut pending).await.unwrap();
+        assert_eq!((kind, payload), (NOTE_PREFERRED, vec![1]));
+
+        assert!(link.note_preferred(false));
+        let (kind, payload) = read_frame(&mut server, &mut pending).await.unwrap();
+        assert_eq!((kind, payload), (NOTE_PREFERRED, vec![0]));
         drop(link);
     }
 }

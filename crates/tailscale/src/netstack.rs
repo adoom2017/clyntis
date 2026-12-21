@@ -6,7 +6,7 @@ use clyntis_protocol::BoxStream;
 use smoltcp::{
     iface::{Config, Interface, PollResult, SocketHandle, SocketSet},
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
-    socket::tcp,
+    socket::{tcp, udp},
     time::{Duration as NetDuration, Instant as NetInstant},
     wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint},
 };
@@ -34,7 +34,13 @@ pub const MTU: usize = 1280;
 const CHUNK: usize = 8192;
 const BUFFER: usize = 64 * 1024;
 const COMPACT_BUFFER: usize = 16 * 1024;
+const UDP_PACKETS: usize = 64;
+const COMPACT_UDP_PACKETS: usize = 16;
+const UDP_QUEUE: usize = 64;
 const QUEUE: usize = 8;
+/// Number of listening smoltcp TCP sockets kept per `serve` port so concurrent
+/// SYNs arriving in the same poll batch are accepted instead of RST'd.
+const SERVE_BACKLOG: usize = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Retry interval while packets wait for room in a full router queue.
 const BACKLOG_RETRY: Duration = Duration::from_millis(10);
@@ -45,7 +51,52 @@ const LAST_PORT: u16 = 65000;
 
 pub enum Command {
     Connect(SocketAddr, oneshot::Sender<Result<BoxStream>>),
+    BindUdp {
+        ipv6: bool,
+        initial_remote: Option<IpAddr>,
+        reply: oneshot::Sender<Result<UdpHandle>>,
+    },
     Addresses(Vec<ipnet::IpNet>),
+}
+
+/// One userspace UDP socket backed by smoltcp inside the Tailscale netstack.
+pub struct UdpHandle {
+    local: SocketAddr,
+    tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
+    wake: Arc<Notify>,
+}
+impl UdpHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    pub async fn send_to(&self, remote: SocketAddr, data: &[u8]) -> Result<()> {
+        if remote.is_ipv6() != self.local.is_ipv6() {
+            bail!(
+                "tailnet UDP address family mismatch: local is {}, target is {remote}",
+                self.local
+            );
+        }
+        self.tx
+            .send((remote, data.to_vec()))
+            .await
+            .map_err(|_| anyhow::anyhow!("tailnet UDP socket closed"))?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    pub async fn recv_from(&self) -> Result<(SocketAddr, Vec<u8>)> {
+        let mut rx = self.rx.lock().await;
+        rx.recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("tailnet UDP socket closed"))
+    }
+}
+impl Drop for UdpHandle {
+    fn drop(&mut self) {
+        self.wake.notify_one();
+    }
 }
 
 /// Matches an IP address against a Tailscale `FilterRule` selector (`*`, IP,
@@ -400,6 +451,8 @@ enum Waiter {
 struct Flow {
     handle: SocketHandle,
     remote: IpAddr,
+    /// Ephemeral port held by outbound TCP flows (0 for inbound `serve` flows).
+    local_port: u16,
     input: Option<mpsc::Sender<Vec<u8>>>,
     output: mpsc::Receiver<Vec<u8>>,
     pending: Option<(Vec<u8>, usize)>,
@@ -409,7 +462,13 @@ struct Flow {
     inbound: bool,
 }
 impl Flow {
-    fn new(handle: SocketHandle, remote: IpAddr, waiter: Waiter, wake: &Arc<Notify>) -> Self {
+    fn new(
+        handle: SocketHandle,
+        remote: IpAddr,
+        local_port: u16,
+        waiter: Waiter,
+        wake: &Arc<Notify>,
+    ) -> Self {
         let (input, receiver) = mpsc::channel(QUEUE);
         let (sender, output) = mpsc::channel(QUEUE);
         let stream = Stream {
@@ -421,6 +480,7 @@ impl Flow {
         Self {
             handle,
             remote,
+            local_port,
             input: Some(input),
             output,
             pending: None,
@@ -429,6 +489,37 @@ impl Flow {
             connecting: Some((waiter, Instant::now() + CONNECT_TIMEOUT, Some(stream))),
         }
     }
+}
+
+struct UdpFlow {
+    handle: SocketHandle,
+    local_port: u16,
+    remotes: Vec<IpAddr>,
+    input: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    output: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+}
+impl UdpFlow {
+    fn record_remote(&mut self, ip: IpAddr) {
+        if !self.remotes.contains(&ip) && self.remotes.len() < 16 {
+            self.remotes.push(ip);
+        }
+    }
+}
+
+fn allocate_ephemeral_port(next_port: &mut u16, is_used: impl Fn(u16) -> bool) -> Option<u16> {
+    let total = usize::from(LAST_PORT - FIRST_PORT) + 1;
+    for _ in 0..total {
+        let candidate = *next_port;
+        *next_port = if candidate >= LAST_PORT {
+            FIRST_PORT
+        } else {
+            candidate + 1
+        };
+        if !is_used(candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn tcp_socket_with(buffer: usize) -> tcp::Socket<'static> {
@@ -443,23 +534,33 @@ fn tcp_socket_with(buffer: usize) -> tcp::Socket<'static> {
     socket
 }
 
+fn udp_socket_with(packets: usize, buffer: usize) -> udp::Socket<'static> {
+    udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; packets], vec![0; buffer]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; packets], vec![0; buffer]),
+    )
+}
+
 #[cfg(test)]
 fn tcp_socket() -> tcp::Socket<'static> {
     tcp_socket_with(BUFFER)
 }
 
-/// Keeps one listening socket per `serve` port once the node has addresses.
+/// Keeps a backlog pool of listening sockets per `serve` port once the node
+/// has addresses, so concurrent SYNs in the same poll batch are never RST'd.
 fn sync_listeners(
-    listeners: &mut BTreeMap<u16, SocketHandle>,
+    listeners: &mut BTreeMap<u16, Vec<SocketHandle>>,
     sockets: &mut SocketSet<'static>,
     gate: &Gate,
     addressed: bool,
     buffer: usize,
 ) {
-    listeners.retain(|port, handle| {
+    listeners.retain(|port, handles| {
         let keep = addressed && gate.ports.contains_key(port);
         if !keep {
-            sockets.remove(*handle);
+            for handle in handles.drain(..) {
+                sockets.remove(handle);
+            }
         }
         keep
     });
@@ -467,15 +568,16 @@ fn sync_listeners(
         return;
     }
     for &port in gate.ports.keys() {
-        if listeners.contains_key(&port) {
-            continue;
-        }
-        let mut socket = tcp_socket_with(buffer);
-        match socket.listen(port) {
-            Ok(()) => {
-                listeners.insert(port, sockets.add(socket));
+        let pool = listeners.entry(port).or_default();
+        while pool.len() < SERVE_BACKLOG {
+            let mut socket = tcp_socket_with(buffer);
+            match socket.listen(port) {
+                Ok(()) => pool.push(sockets.add(socket)),
+                Err(error) => {
+                    tracing::warn!(port, %error, "Tailscale serve cannot listen");
+                    break;
+                }
             }
-            Err(error) => tracing::warn!(port, %error, "Tailscale serve cannot listen"),
         }
     }
 }
@@ -540,6 +642,11 @@ pub(crate) async fn run_with_compact(
     compact: bool,
 ) {
     let buffer = if compact { COMPACT_BUFFER } else { BUFFER };
+    let udp_packets = if compact {
+        COMPACT_UDP_PACKETS
+    } else {
+        UDP_PACKETS
+    };
     let Inbound {
         mut gate,
         accepted,
@@ -547,7 +654,7 @@ pub(crate) async fn run_with_compact(
     } = inbound;
     let mut current = gate.borrow_and_update().clone();
     let mut gate_open = true;
-    let mut listeners: BTreeMap<u16, SocketHandle> = BTreeMap::new();
+    let mut listeners: BTreeMap<u16, Vec<SocketHandle>> = BTreeMap::new();
     let started = Instant::now();
     let now = || NetInstant::from_millis(started.elapsed().as_millis() as i64);
     let mut device = PacketDevice {
@@ -559,6 +666,7 @@ pub(crate) async fn run_with_compact(
     let mut iface = Interface::new(config, &mut device, now());
     let mut sockets = SocketSet::new(vec![]);
     let mut flows: Vec<Flow> = Vec::new();
+    let mut udp_flows: Vec<UdpFlow> = Vec::new();
     let mut next_port: u16 = FIRST_PORT;
     let wake = Arc::new(Notify::new());
     // When smoltcp next needs to run (retransmits, keep-alives, timeouts) or
@@ -612,15 +720,64 @@ pub(crate) async fn run_with_compact(
                         let _ = reply.send(Err(anyhow::anyhow!("this node has no tailnet address for {remote}")));
                         continue;
                     };
+                    let Some(local_port) = allocate_ephemeral_port(&mut next_port, |port| {
+                        flows.iter().any(|flow| flow.local_port == port)
+                            || udp_flows.iter().any(|flow| flow.local_port == port)
+                    }) else {
+                        let _ = reply.send(Err(anyhow::anyhow!("no free tailnet ephemeral ports")));
+                        continue;
+                    };
                     let mut socket = tcp_socket_with(buffer);
-                    next_port = if next_port >= LAST_PORT { FIRST_PORT } else { next_port + 1 };
                     let endpoint = IpEndpoint::new(remote.ip().into(), remote.port());
-                    if let Err(error) = socket.connect(iface.context(), endpoint, (local, next_port)) {
+                    if let Err(error) = socket.connect(iface.context(), endpoint, (local, local_port)) {
                         let _ = reply.send(Err(anyhow::anyhow!("tailnet connect: {error}")));
                         continue;
                     }
                     let handle = sockets.add(socket);
-                    flows.push(Flow::new(handle, remote.ip(), Waiter::Dial(reply), &wake));
+                    flows.push(Flow::new(handle, remote.ip(), local_port, Waiter::Dial(reply), &wake));
+                }
+                Some(Command::BindUdp { ipv6, initial_remote, reply }) => {
+                    let local = iface.ip_addrs().iter().map(|c| c.address()).find(|a| {
+                        matches!((a, ipv6), (IpAddress::Ipv4(_), false) | (IpAddress::Ipv6(_), true))
+                    });
+                    let Some(local) = local else {
+                        let family = if ipv6 { "IPv6" } else { "IPv4" };
+                        let _ = reply.send(Err(anyhow::anyhow!("this node has no {family} tailnet address for UDP")));
+                        continue;
+                    };
+                    let Some(local_port) = allocate_ephemeral_port(&mut next_port, |port| {
+                        flows.iter().any(|flow| flow.local_port == port)
+                            || udp_flows.iter().any(|flow| flow.local_port == port)
+                    }) else {
+                        let _ = reply.send(Err(anyhow::anyhow!("no free tailnet ephemeral ports")));
+                        continue;
+                    };
+                    let mut socket = udp_socket_with(udp_packets, buffer);
+                    if let Err(error) = socket.bind((local, local_port)) {
+                        let _ = reply.send(Err(anyhow::anyhow!("tailnet UDP bind: {error}")));
+                        continue;
+                    }
+                    let handle = sockets.add(socket);
+                    let (in_tx, in_rx) = mpsc::channel(UDP_QUEUE);
+                    let (out_tx, out_rx) = mpsc::channel(UDP_QUEUE);
+                    let mut remotes = Vec::new();
+                    if let Some(ip) = initial_remote {
+                        remotes.push(ip);
+                    }
+                    udp_flows.push(UdpFlow {
+                        handle,
+                        local_port,
+                        remotes,
+                        input: in_tx,
+                        output: out_rx,
+                    });
+                    let local_addr = SocketAddr::new(IpAddr::from(local), local_port);
+                    let _ = reply.send(Ok(UdpHandle {
+                        local: local_addr,
+                        tx: out_tx,
+                        rx: tokio::sync::Mutex::new(in_rx),
+                        wake: wake.clone(),
+                    }));
                 }
             },
             packet = incoming.recv() => match packet {
@@ -637,25 +794,30 @@ pub(crate) async fn run_with_compact(
             _ = timer => {},
         }
         poll(&mut iface, now(), &mut device, &mut sockets);
-        // A listening socket that took a SYN carries that connection from
-        // now on (smoltcp has no backlog); a fresh one takes the next.
-        for (&port, handle) in listeners.iter_mut() {
-            let socket = sockets.get::<tcp::Socket>(*handle);
-            if socket.state() == tcp::State::Listen {
-                continue;
-            }
-            let remote = socket
-                .remote_endpoint()
-                .map(|endpoint| IpAddr::from(endpoint.addr));
-            let mut fresh = tcp_socket_with(buffer);
-            if fresh.listen(port).is_err() {
-                continue;
-            }
-            let taken = std::mem::replace(handle, sockets.add(fresh));
-            match remote {
-                Some(remote) => flows.push(Flow::new(taken, remote, Waiter::Accept(port), &wake)),
-                None => {
-                    sockets.remove(taken);
+        // Any listening socket in the backlog pool that took a SYN carries
+        // that connection from now on; replenish its slot immediately so
+        // concurrent SYNs in the next batch also find listeners ready.
+        for (&port, handles) in listeners.iter_mut() {
+            for handle in handles.iter_mut() {
+                let socket = sockets.get::<tcp::Socket>(*handle);
+                if socket.state() == tcp::State::Listen {
+                    continue;
+                }
+                let remote = socket
+                    .remote_endpoint()
+                    .map(|endpoint| IpAddr::from(endpoint.addr));
+                let mut fresh = tcp_socket_with(buffer);
+                if fresh.listen(port).is_err() {
+                    continue;
+                }
+                let taken = std::mem::replace(handle, sockets.add(fresh));
+                match remote {
+                    Some(remote) => {
+                        flows.push(Flow::new(taken, remote, 0, Waiter::Accept(port), &wake))
+                    }
+                    None => {
+                        sockets.remove(taken);
+                    }
                 }
             }
         }
@@ -759,12 +921,66 @@ pub(crate) async fn run_with_compact(
                 true
             }
         });
+        udp_flows.retain_mut(|flow| {
+            let socket = sockets.get_mut::<udp::Socket>(flow.handle);
+            let mut closed = flow.input.is_closed();
+            while socket.can_recv() {
+                if closed {
+                    let _ = socket.recv();
+                    break;
+                }
+                let Ok(permit) = flow.input.try_reserve() else {
+                    if flow.input.is_closed() {
+                        closed = true;
+                    }
+                    break;
+                };
+                match socket.recv() {
+                    Ok((payload, meta)) => {
+                        let remote =
+                            SocketAddr::new(IpAddr::from(meta.endpoint.addr), meta.endpoint.port);
+                        permit.send((remote, payload.to_vec()));
+                        flow.record_remote(remote.ip());
+                    }
+                    Err(_) => break,
+                }
+            }
+            while !closed && socket.can_send() {
+                match flow.output.try_recv() {
+                    Ok((remote, payload)) => {
+                        flow.record_remote(remote.ip());
+                        let endpoint = IpEndpoint::new(remote.ip().into(), remote.port());
+                        let _ = socket.send_slice(&payload, udp::UdpMetadata::from(endpoint));
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        closed = true;
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                }
+            }
+            if closed || !socket.is_open() {
+                socket.close();
+                sockets.remove(flow.handle);
+                false
+            } else {
+                true
+            }
+        });
         poll(&mut iface, now(), &mut device, &mut sockets);
         stats.active.store(
             flows.iter().filter(|flow| flow.inbound).count(),
             Ordering::Relaxed,
         );
-        let mut remotes: Vec<IpAddr> = flows.iter().map(|flow| flow.remote).collect();
+        let mut remotes: Vec<IpAddr> = flows
+            .iter()
+            .map(|flow| flow.remote)
+            .chain(
+                udp_flows
+                    .iter()
+                    .flat_map(|flow| flow.remotes.iter().copied()),
+            )
+            .collect();
         remotes.sort();
         remotes.dedup();
         open.send_if_modified(|current| {
@@ -814,6 +1030,25 @@ impl Handle {
         if self
             .commands
             .send(Command::Connect(remote, reply))
+            .await
+            .is_err()
+        {
+            bail!("Tailscale node stopped");
+        }
+        result
+            .await
+            .map_err(|_| anyhow::anyhow!("Tailscale node stopped"))?
+    }
+
+    pub async fn bind_udp(&self, ipv6: bool, initial_remote: Option<IpAddr>) -> Result<UdpHandle> {
+        let (reply, result) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::BindUdp {
+                ipv6,
+                initial_remote,
+                reply,
+            })
             .await
             .is_err()
         {
@@ -1235,13 +1470,246 @@ mod tests {
     fn outbound_ports_stay_out_of_the_serve_range() {
         let mut port = FIRST_PORT;
         for _ in 0..40000 {
-            port = if port >= LAST_PORT {
-                FIRST_PORT
-            } else {
-                port + 1
-            };
-            assert!((FIRST_PORT..=LAST_PORT).contains(&port));
+            let allocated = allocate_ephemeral_port(&mut port, |_| false).unwrap();
+            assert!((FIRST_PORT..=LAST_PORT).contains(&allocated));
         }
+    }
+
+    #[test]
+    fn ephemeral_port_allocator_skips_active_ports_on_wraparound() {
+        let mut next = LAST_PORT;
+        let held = [FIRST_PORT, FIRST_PORT + 1];
+        assert_eq!(
+            allocate_ephemeral_port(&mut next, |p| held.contains(&p)),
+            Some(LAST_PORT)
+        );
+        // Wraps past FIRST_PORT and FIRST_PORT + 1 which are held by active flows.
+        assert_eq!(
+            allocate_ephemeral_port(&mut next, |p| held.contains(&p)),
+            Some(FIRST_PORT + 2)
+        );
+        assert_eq!(
+            allocate_ephemeral_port(&mut next, |p| held.contains(&p)),
+            Some(FIRST_PORT + 3)
+        );
+        // When every port in the range is occupied, returns None instead of colliding.
+        assert_eq!(allocate_ephemeral_port(&mut next, |_| true), None);
+    }
+
+    #[tokio::test]
+    async fn serve_backlog_accepts_concurrent_syns_in_same_batch_without_rst() {
+        let (served_commands, served_rx) = mpsc::channel(4);
+        let (to_served, served_in) = mpsc::channel(1024);
+        let (to_client, mut client_in) = mpsc::channel(1024);
+        let (served_open, _) = watch::channel(Vec::new());
+        let stop = CancellationToken::new();
+        let (_gate, served_inbound, mut accepted) = inbound(served(47821, None));
+        let stats = served_inbound.stats.clone();
+        tokio::spawn(run(
+            served_rx,
+            served_in,
+            to_client,
+            served_open,
+            served_inbound,
+            stop.clone(),
+        ));
+        served_commands
+            .send(Command::Addresses(vec!["100.64.0.1/32".parse().unwrap()]))
+            .await
+            .unwrap();
+        // Give the stack a moment to apply the address and open the 4-slot listener pool.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::spawn(async move {
+            while let Some(Accepted { stream, .. }) = accepted.recv().await {
+                tokio::spawn(async move {
+                    let (mut read, mut write) = tokio::io::split(stream);
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+
+        // Build a peer stack that opens SERVE_BACKLOG (4) TCP connections
+        // simultaneously and flushes all 4 SYNs into `to_served` in one burst!
+        let (sink, mut sent) = mpsc::channel(256);
+        let mut device = PacketDevice {
+            incoming: VecDeque::new(),
+            outgoing: sink,
+        };
+        let started = Instant::now();
+        let now = || NetInstant::from_millis(started.elapsed().as_millis() as i64);
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, now());
+        iface.update_ip_addrs(|list| {
+            let _ = list.push(IpCidr::new(IpAddress::v4(100, 64, 0, 2), 32));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(smoltcp::wire::Ipv4Address::new(100, 64, 0, 2));
+        let mut sockets = SocketSet::new(vec![]);
+        let mut handles = Vec::new();
+        for i in 0..SERVE_BACKLOG {
+            let mut sock = tcp_socket();
+            sock.connect(
+                iface.context(),
+                (IpAddress::v4(100, 64, 0, 1), 47821),
+                41000 + i as u16,
+            )
+            .unwrap();
+            handles.push(sockets.add(sock));
+        }
+        poll(&mut iface, now(), &mut device, &mut sockets);
+        let mut initial_syns = Vec::new();
+        while let Ok(pkt) = sent.try_recv() {
+            initial_syns.push(pkt);
+        }
+        assert_eq!(initial_syns.len(), SERVE_BACKLOG);
+        for pkt in initial_syns {
+            to_served.send(pkt).await.unwrap();
+        }
+
+        let mut greeted = [false; SERVE_BACKLOG];
+        let mut received = vec![Vec::new(); SERVE_BACKLOG];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received.iter().any(|r| r.len() < 4) {
+            assert!(
+                Instant::now() < deadline,
+                "concurrent SYN backlog connections did not complete; states={:?}",
+                handles
+                    .iter()
+                    .map(|h| sockets.get::<tcp::Socket>(*h).state())
+                    .collect::<Vec<_>>()
+            );
+            while let Ok(pkt) = client_in.try_recv() {
+                device.incoming.push_back(pkt);
+            }
+            poll(&mut iface, now(), &mut device, &mut sockets);
+            for (i, &h) in handles.iter().enumerate() {
+                let sock = sockets.get_mut::<tcp::Socket>(h);
+                assert_ne!(
+                    sock.state(),
+                    tcp::State::Closed,
+                    "concurrent SYN #{i} received RST"
+                );
+                if !greeted[i] && sock.can_send() {
+                    sock.send_slice(format!("ok-{i}").as_bytes()).unwrap();
+                    greeted[i] = true;
+                }
+                if sock.can_recv() {
+                    let _ = sock.recv(|b| {
+                        received[i].extend_from_slice(b);
+                        (b.len(), ())
+                    });
+                }
+            }
+            poll(&mut iface, now(), &mut device, &mut sockets);
+            while let Ok(pkt) = sent.try_recv() {
+                to_served.send(pkt).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        for (i, got) in received.iter().enumerate() {
+            assert_eq!(got, format!("ok-{i}").as_bytes());
+        }
+        assert_eq!(stats.accepted.load(Ordering::Relaxed), SERVE_BACKLOG as u64);
+        assert_eq!(stats.active.load(Ordering::Relaxed), SERVE_BACKLOG);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn udp_round_trips_ipv4_and_ipv6_and_tracks_open_peers() {
+        let (a_cmd, a_rx) = mpsc::channel(8);
+        let (b_cmd, b_rx) = mpsc::channel(8);
+        let (to_a, a_in) = mpsc::channel(256);
+        let (to_b, b_in) = mpsc::channel(256);
+        let (a_open, mut a_open_rx) = watch::channel(Vec::new());
+        let (b_open, _) = watch::channel(Vec::new());
+        let stop = CancellationToken::new();
+        let (_g1, a_inbound, _) = inbound(Gate::default());
+        let (_g2, b_inbound, _) = inbound(Gate::default());
+        tokio::spawn(run(a_rx, a_in, to_b, a_open, a_inbound, stop.clone()));
+        tokio::spawn(run(b_rx, b_in, to_a, b_open, b_inbound, stop.clone()));
+
+        a_cmd
+            .send(Command::Addresses(vec![
+                "100.64.0.1/32".parse().unwrap(),
+                "fd7a:115c:a1e0::1/128".parse().unwrap(),
+            ]))
+            .await
+            .unwrap();
+        b_cmd
+            .send(Command::Addresses(vec![
+                "100.64.0.2/32".parse().unwrap(),
+                "fd7a:115c:a1e0::2/128".parse().unwrap(),
+            ]))
+            .await
+            .unwrap();
+
+        let a = Handle { commands: a_cmd };
+        let b = Handle { commands: b_cmd };
+
+        // IPv4 UDP round-trip
+        let udp_a4 = a
+            .bind_udp(false, Some("100.64.0.2".parse().unwrap()))
+            .await
+            .unwrap();
+        let udp_b4 = b.bind_udp(false, None).await.unwrap();
+        udp_a4
+            .send_to(udp_b4.local_addr(), b"ping-v4")
+            .await
+            .unwrap();
+        let (from, data) = tokio::time::timeout(Duration::from_secs(3), udp_b4.recv_from())
+            .await
+            .expect("v4 UDP recv timed out")
+            .unwrap();
+        assert_eq!(from, udp_a4.local_addr());
+        assert_eq!(data, b"ping-v4");
+        udp_b4.send_to(from, b"pong-v4").await.unwrap();
+        let (from, data) = tokio::time::timeout(Duration::from_secs(3), udp_a4.recv_from())
+            .await
+            .expect("v4 UDP reply timed out")
+            .unwrap();
+        assert_eq!(from, udp_b4.local_addr());
+        assert_eq!(data, b"pong-v4");
+        assert!(
+            a_open_rx
+                .borrow_and_update()
+                .contains(&"100.64.0.2".parse::<IpAddr>().unwrap())
+        );
+
+        // IPv6 UDP round-trip
+        let udp_a6 = a
+            .bind_udp(true, Some("fd7a:115c:a1e0::2".parse().unwrap()))
+            .await
+            .unwrap();
+        let udp_b6 = b.bind_udp(true, None).await.unwrap();
+        udp_a6
+            .send_to(udp_b6.local_addr(), b"ping-v6")
+            .await
+            .unwrap();
+        let (from, data) = tokio::time::timeout(Duration::from_secs(3), udp_b6.recv_from())
+            .await
+            .expect("v6 UDP recv timed out")
+            .unwrap();
+        assert_eq!(from, udp_a6.local_addr());
+        assert_eq!(data, b"ping-v6");
+        udp_b6.send_to(from, b"pong-v6").await.unwrap();
+        let (from, data) = tokio::time::timeout(Duration::from_secs(3), udp_a6.recv_from())
+            .await
+            .expect("v6 UDP reply timed out")
+            .unwrap();
+        assert_eq!(from, udp_b6.local_addr());
+        assert_eq!(data, b"pong-v6");
+
+        // Dropping UDP handles removes peer IPs from `open`.
+        drop(udp_a4);
+        drop(udp_a6);
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            a_open_rx.wait_for(|open| open.is_empty()),
+        )
+        .await
+        .expect("closed UDP handles still listed in open")
+        .unwrap();
+        stop.cancel();
     }
 
     /// Two nodes' stacks back to back, as with a phone running Clyntis: the
