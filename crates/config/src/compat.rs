@@ -183,6 +183,10 @@ pub struct GrpcOptions {
     pub max_connections: usize,
     pub min_streams: usize,
     pub max_streams: usize,
+    #[serde(default, alias = "multiMode")]
+    pub multi_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
 }
 impl Default for GrpcOptions {
     fn default() -> Self {
@@ -193,6 +197,8 @@ impl Default for GrpcOptions {
             max_connections: 0,
             min_streams: 0,
             max_streams: 0,
+            multi_mode: false,
+            authority: None,
         }
     }
 }
@@ -208,4 +214,23 @@ pub fn string_or_number<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Strin
         V::S(s) => s,
         V::N(n) => format!("{n}s"),
     })
+}
+
+pub fn option_string_or_number<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum V {
+        S(String),
+        U(u64),
+        I(i64),
+        F(f64),
+    }
+    Ok(Option::<V>::deserialize(de)?.map(|v| match v {
+        V::S(s) => s,
+        V::U(n) => n.to_string(),
+        V::I(n) => n.to_string(),
+        V::F(n) => n.to_string(),
+    }))
 }

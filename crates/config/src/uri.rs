@@ -125,6 +125,7 @@ struct ParsedUri<'a> {
     userinfo: String,
     host: String,
     port: u16,
+    ports: Option<String>,
     query: BTreeMap<String, String>,
     fragment: Option<String>,
     _marker: std::marker::PhantomData<&'a str>,
@@ -184,8 +185,15 @@ fn split_uri(raw: &str) -> Result<ParsedUri<'_>> {
         bail!("missing port");
     };
     ensure!(!host.is_empty(), "empty server host");
-    let port: u16 = port_str.parse().context("invalid port number")?;
-    ensure!(port > 0, "port must be 1..65535");
+    let (port, ports) = if default_hy2_port && (port_str.contains(',') || port_str.contains('-')) {
+        let parsed_ports =
+            crate::parse_ports(port_str).context("invalid multi-port specification")?;
+        (parsed_ports[0], Some(port_str.to_owned()))
+    } else {
+        let port: u16 = port_str.parse().context("invalid port number")?;
+        ensure!(port > 0, "port must be 1..65535");
+        (port, None)
+    };
 
     let mut query = BTreeMap::new();
     for pair in query_raw.split('&') {
@@ -193,8 +201,8 @@ fn split_uri(raw: &str) -> Result<ParsedUri<'_>> {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = percent_decode(k, true).to_ascii_lowercase();
-        let val = percent_decode(v, true);
+        let key = percent_decode(k, false).to_ascii_lowercase();
+        let val = percent_decode(v, false);
         if !key.is_empty() {
             query.insert(key, val);
         }
@@ -205,6 +213,7 @@ fn split_uri(raw: &str) -> Result<ParsedUri<'_>> {
         userinfo,
         host,
         port,
+        ports,
         query,
         fragment,
         _marker: std::marker::PhantomData,
@@ -264,10 +273,11 @@ fn parse_vless_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping, No
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        ensure!(
-            enc.eq_ignore_ascii_case("none"),
-            "unsupported VLESS encryption: {enc}"
-        );
+        crate::validate_vless_encryption(enc)
+            .with_context(|| format!("unsupported VLESS encryption: {enc}"))?;
+        if !enc.eq_ignore_ascii_case("none") {
+            map.insert(Value::from("encryption"), Value::from(enc));
+        }
     }
 
     let security = uri
@@ -344,6 +354,30 @@ fn parse_vless_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping, No
         map.insert(Value::from("client-fingerprint"), Value::from(fp));
     }
 
+    if let Some(pin) = uri
+        .query
+        .get("pcs")
+        .or_else(|| uri.query.get("pinsha256"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        map.insert(Value::from("fingerprint"), Value::from(pin));
+    }
+
+    if let Some(ech) = uri
+        .query
+        .get("ech")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let mut ech_map = Mapping::new();
+        ech_map.insert(Value::from("enable"), Value::from(true));
+        if ech != "1" && !ech.eq_ignore_ascii_case("true") {
+            ech_map.insert(Value::from("config"), Value::from(ech));
+        }
+        map.insert(Value::from("ech-opts"), Value::Mapping(ech_map));
+    }
+
     if let Some(alpn) = uri.query.get("alpn").filter(|s| !s.trim().is_empty()) {
         let list: Vec<Value> = alpn
             .split(',')
@@ -356,15 +390,16 @@ fn parse_vless_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping, No
         }
     }
 
-    let net = match uri
+    let (net, http_upgrade) = match uri
         .query
         .get("type")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .as_deref()
     {
-        None | Some("tcp") | Some("raw") => "tcp".to_owned(),
-        Some(other) => other.to_owned(),
+        None | Some("tcp") | Some("raw") => ("tcp".to_owned(), false),
+        Some("httpupgrade") => ("ws".to_owned(), true),
+        Some(other) => (other.to_owned(), false),
     };
     ensure!(
         matches!(net.as_str(), "tcp" | "ws" | "grpc"),
@@ -388,6 +423,9 @@ fn parse_vless_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping, No
             .filter(|s| !s.is_empty())
             .unwrap_or("/");
         ws.insert(Value::from("path"), Value::from(path));
+        if http_upgrade {
+            ws.insert(Value::from("v2ray-http-upgrade"), Value::from(true));
+        }
         if let Some(host) = uri
             .query
             .get("host")
@@ -399,16 +437,34 @@ fn parse_vless_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping, No
             ws.insert(Value::from("headers"), Value::Mapping(headers));
         }
         map.insert(Value::from("ws-opts"), Value::Mapping(ws));
-    } else if net == "grpc"
-        && let Some(service) = uri
+    } else if net == "grpc" {
+        let mut grpc = Mapping::new();
+        if let Some(service) = uri
             .query
             .get("servicename")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-    {
-        let mut grpc = Mapping::new();
-        grpc.insert(Value::from("grpc-service-name"), Value::from(service));
-        map.insert(Value::from("grpc-opts"), Value::Mapping(grpc));
+        {
+            grpc.insert(Value::from("grpc-service-name"), Value::from(service));
+        }
+        if uri
+            .query
+            .get("mode")
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("multi"))
+        {
+            grpc.insert(Value::from("multi-mode"), Value::from(true));
+        }
+        if let Some(authority) = uri
+            .query
+            .get("authority")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            grpc.insert(Value::from("authority"), Value::from(authority));
+        }
+        if !grpc.is_empty() {
+            map.insert(Value::from("grpc-opts"), Value::Mapping(grpc));
+        }
     }
 
     if uri
@@ -452,6 +508,27 @@ fn parse_hysteria2_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping
     ) {
         map.insert(Value::from("skip-cert-verify"), Value::from(true));
     }
+    if let Some(pin) = uri
+        .query
+        .get("pinsha256")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        map.insert(Value::from("fingerprint"), Value::from(pin));
+    }
+    if let Some(ech) = uri
+        .query
+        .get("ech")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let mut ech_map = Mapping::new();
+        ech_map.insert(Value::from("enable"), Value::from(true));
+        if ech != "1" && !ech.eq_ignore_ascii_case("true") {
+            ech_map.insert(Value::from("config"), Value::from(ech));
+        }
+        map.insert(Value::from("ech-opts"), Value::Mapping(ech_map));
+    }
     if let Some(obfs) = uri
         .query
         .get("obfs")
@@ -468,13 +545,13 @@ fn parse_hysteria2_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping
     {
         map.insert(Value::from("obfs-password"), Value::from(obfs_pw));
     }
-    if let Some(mport) = uri
-        .query
-        .get("mport")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        map.insert(Value::from("ports"), Value::from(mport));
+    if let Some(ports) = uri.ports.as_deref().or_else(|| {
+        uri.query
+            .get("mport")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    }) {
+        map.insert(Value::from("ports"), Value::from(ports));
     }
     if let Some(alpn) = uri.query.get("alpn").filter(|s| !s.trim().is_empty()) {
         let list: Vec<Value> = alpn
@@ -710,9 +787,20 @@ fn proxy_to_uri(proxy: &Proxy) -> Result<Option<String>> {
                 "" | "raw" => "tcp",
                 other => other,
             };
+            let encryption = proxy
+                .encryption
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                .unwrap_or("none");
+            let uri_type = if network == "ws" && proxy.ws_opts.v2ray_http_upgrade {
+                "httpupgrade"
+            } else {
+                network
+            };
             let mut query = vec![
-                "encryption=none".to_owned(),
-                format!("type={}", percent_encode(network)),
+                format!("encryption={}", percent_encode(encryption)),
+                format!("type={}", percent_encode(uri_type)),
             ];
             if !proxy.flow.is_empty() && network == "tcp" {
                 query.push(format!("flow={}", percent_encode(&proxy.flow)));
@@ -749,6 +837,16 @@ fn proxy_to_uri(proxy: &Proxy) -> Result<Option<String>> {
             {
                 query.push(format!("fp={}", percent_encode(fp)));
             }
+            if let Some(pin) = proxy.fingerprint.as_deref().filter(|s| !s.is_empty()) {
+                query.push(format!("pcs={}", percent_encode(pin)));
+            }
+            if let Some(ech) = proxy.ech_opts.as_ref().filter(|e| e.enable) {
+                if let Some(cfg) = ech.config.as_deref().filter(|s| !s.is_empty()) {
+                    query.push(format!("ech={}", percent_encode(cfg)));
+                } else {
+                    query.push("ech=true".to_owned());
+                }
+            }
             if !proxy.alpn.is_empty() {
                 query.push(format!("alpn={}", percent_encode(&proxy.alpn.join(","))));
             }
@@ -766,11 +864,24 @@ fn proxy_to_uri(proxy: &Proxy) -> Result<Option<String>> {
                 {
                     query.push(format!("host={}", percent_encode(host)));
                 }
-            } else if network == "grpc" && !proxy.grpc_opts.grpc_service_name.is_empty() {
-                query.push(format!(
-                    "serviceName={}",
-                    percent_encode(&proxy.grpc_opts.grpc_service_name)
-                ));
+            } else if network == "grpc" {
+                if !proxy.grpc_opts.grpc_service_name.is_empty() {
+                    query.push(format!(
+                        "serviceName={}",
+                        percent_encode(&proxy.grpc_opts.grpc_service_name)
+                    ));
+                }
+                if proxy.grpc_opts.multi_mode {
+                    query.push("mode=multi".to_owned());
+                }
+                if let Some(authority) = proxy
+                    .grpc_opts
+                    .authority
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    query.push(format!("authority={}", percent_encode(authority)));
+                }
             }
             if proxy.xudp
                 || proxy
@@ -806,6 +917,16 @@ fn proxy_to_uri(proxy: &Proxy) -> Result<Option<String>> {
             }
             if proxy.skip_cert_verify {
                 query.push("insecure=1".to_owned());
+            }
+            if let Some(pin) = proxy.fingerprint.as_deref().filter(|s| !s.is_empty()) {
+                query.push(format!("pinSHA256={}", percent_encode(pin)));
+            }
+            if let Some(ech) = proxy.ech_opts.as_ref().filter(|e| e.enable) {
+                if let Some(cfg) = ech.config.as_deref().filter(|s| !s.is_empty()) {
+                    query.push(format!("ech={}", percent_encode(cfg)));
+                } else {
+                    query.push("ech=true".to_owned());
+                }
             }
             if let Some(obfs) = proxy
                 .obfs
@@ -1123,6 +1244,9 @@ pub fn append_links_with_password(
         .as_mapping_mut()
         .context("configuration must be a YAML mapping")?;
     let mut used: HashSet<String> = cfg.proxies.iter().map(|p| p.name.clone()).collect();
+    for g in &cfg.proxy_groups {
+        used.insert(g.name.clone());
+    }
     seed_reserved_names(&mut used);
     let (new_values, nodes, skipped) = parse_links_into(&decrypted, &mut used)?;
 
@@ -1466,5 +1590,127 @@ mod tests {
         let encrypted_link = "vless://11111111-1111-4111-8111-111111111111@example.com:443?encryption=mlkem768x25519plus.native.0rtt&security=none&type=raw#Enc";
         let err = import_links(encrypted_link, AutoRouting::Whitelist).unwrap_err();
         assert!(err.to_string().contains("unsupported VLESS encryption"));
+    }
+
+    #[test]
+    fn vless_encryption_ech_pin_httpupgrade_grpc_and_plus_in_query() {
+        let key32 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42u8; 32]);
+        let enc_val = format!("mlkem768x25519plus.native.0rtt.100-111-1111.{key32}");
+        let pin = "ab".repeat(32);
+        let ech_cfg = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"ech-list");
+
+        // Unescaped `+` in standard Base64 pbk must NOT become a space.
+        let pbk_with_plus = base64::engine::general_purpose::STANDARD.encode([0xfbu8; 32]);
+        assert!(pbk_with_plus.contains('+'));
+        let plus_link = format!(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=reality&pbk={pbk_with_plus}&sni=example.com&type=tcp#PlusPbk"
+        );
+        let res_plus = import_links(&plus_link, AutoRouting::Whitelist).unwrap();
+        let cfg_plus = Config::parse(res_plus.yaml.as_bytes()).unwrap();
+        assert_eq!(
+            cfg_plus.proxies[0]
+                .reality_opts
+                .as_ref()
+                .unwrap()
+                .public_key,
+            pbk_with_plus
+        );
+
+        // VLESS encryption + pcs + ech + httpupgrade
+        let vless_link = format!(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?encryption={enc_val}&security=tls&sni=example.com&pcs={pin}&ech={ech_cfg}&type=httpupgrade&path=%2Fup&host=cdn.example.com#EncHttpUp"
+        );
+        let res = import_links(&vless_link, AutoRouting::Whitelist).unwrap();
+        let cfg = Config::parse(res.yaml.as_bytes()).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.encryption.as_deref(), Some(enc_val.as_str()));
+        assert_eq!(p.fingerprint.as_deref(), Some(pin.as_str()));
+        assert_eq!(
+            p.ech_opts.as_ref().and_then(|e| e.config.as_deref()),
+            Some(ech_cfg.as_str())
+        );
+        assert_eq!(p.network, "ws");
+        assert!(p.ws_opts.v2ray_http_upgrade);
+        assert_eq!(p.ws_opts.path, "/up");
+
+        let exported = export_links(&res.yaml, None).unwrap();
+        assert!(exported.text.contains(&format!("encryption={enc_val}")));
+        assert!(exported.text.contains("type=httpupgrade"));
+        assert!(exported.text.contains(&format!("pcs={pin}")));
+        assert!(exported.text.contains(&format!("ech={ech_cfg}")));
+
+        // gRPC mode=multi + authority import and export
+        let grpc_link = "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=grpc&serviceName=mySvc&mode=multi&authority=auth.example.com#GrpcMulti";
+        let res_g = import_links(grpc_link, AutoRouting::Whitelist).unwrap();
+        let cfg_g = Config::parse(res_g.yaml.as_bytes()).unwrap();
+        assert_eq!(cfg_g.proxies[0].grpc_opts.grpc_service_name, "mySvc");
+        assert!(cfg_g.proxies[0].grpc_opts.multi_mode);
+        assert_eq!(
+            cfg_g.proxies[0].grpc_opts.authority.as_deref(),
+            Some("auth.example.com")
+        );
+        let exp_g = export_links(&res_g.yaml, None).unwrap();
+        assert!(exp_g.text.contains("serviceName=mySvc"));
+        assert!(exp_g.text.contains("mode=multi"));
+        assert!(exp_g.text.contains("authority=auth.example.com"));
+    }
+
+    #[test]
+    fn hysteria2_multi_port_authority_pin_sha256_ech_and_group_dedup() {
+        let pin = "cd".repeat(32);
+        let ech_cfg = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"hy2-ech");
+        let links = format!(
+            "hysteria2://auth@example.com:123,5000-6000/?sni=example.com&pinSHA256={pin}&ech={ech_cfg}#Multi1\n\
+             hy2://auth@example.com:20000-50000/?sni=example.com#Multi2\n\
+             hysteria2://auth@[::1]:443,5000-6000/?sni=example.com#MultiV6"
+        );
+        let res = import_links(&links, AutoRouting::Whitelist).unwrap();
+        assert!(res.skipped.is_empty(), "{:?}", res.skipped);
+        let cfg = Config::parse(res.yaml.as_bytes()).unwrap();
+        assert_eq!(cfg.proxies.len(), 3);
+        assert_eq!(cfg.proxies[0].port, 123);
+        assert_eq!(cfg.proxies[0].ports.as_deref(), Some("123,5000-6000"));
+        assert_eq!(cfg.proxies[0].fingerprint.as_deref(), Some(pin.as_str()));
+        assert_eq!(
+            cfg.proxies[0]
+                .ech_opts
+                .as_ref()
+                .and_then(|e| e.config.as_deref()),
+            Some(ech_cfg.as_str())
+        );
+        assert_eq!(cfg.proxies[1].port, 20000);
+        assert_eq!(cfg.proxies[1].ports.as_deref(), Some("20000-50000"));
+        assert_eq!(cfg.proxies[2].server, "::1");
+        assert_eq!(cfg.proxies[2].port, 443);
+        assert_eq!(cfg.proxies[2].ports.as_deref(), Some("443,5000-6000"));
+
+        let exported = export_links(&res.yaml, None).unwrap();
+        assert!(exported.text.contains(&format!("pinSHA256={pin}")));
+        assert!(exported.text.contains(&format!("ech={ech_cfg}")));
+
+        // Invalid pinSHA256 must NOT be silently dropped; it must cause the node to fail validation.
+        let bad_pin = "hy2://auth@example.com:443?pinSHA256=not-a-valid-hash#BadPin";
+        assert!(import_links(bad_pin, AutoRouting::Whitelist).is_err());
+
+        // Appending a link whose name matches an existing proxy-group must dedup.
+        let existing = "\
+proxies:
+  - name: NodeA
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+proxy-groups:
+  - name: MyGroup
+    type: select
+    proxies: [NodeA]
+rules:
+  - MATCH,MyGroup
+";
+        let link_colliding = "hy2://pw@example.com:443#MyGroup";
+        let appended = append_links_with_password(existing, link_colliding, None).unwrap();
+        assert_eq!(appended.nodes[0].name, "MyGroup (2)");
+        let cfg_appended = Config::parse(appended.yaml.as_bytes()).unwrap();
+        assert_eq!(cfg_appended.proxies[1].name, "MyGroup (2)");
     }
 }

@@ -195,8 +195,23 @@ pub struct Proxy {
     pub network: String,
     #[serde(default)]
     pub flow: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<String>,
     #[serde(default)]
     pub client_fingerprint: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "pinSHA256",
+        alias = "pin-sha256"
+    )]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "caStr")]
+    pub ca_str: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "echOpts")]
+    pub ech_opts: Option<EchOpts>,
     #[serde(default)]
     pub reality_opts: Option<Reality>,
     #[serde(default)]
@@ -211,9 +226,9 @@ pub struct Proxy {
     pub ports: Option<String>,
     #[serde(default = "hop", deserialize_with = "compat::string_or_number")]
     pub hop_interval: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "compat::option_string_or_number")]
     pub up: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "compat::option_string_or_number")]
     pub down: Option<String>,
     #[serde(default)]
     pub ip_version: String,
@@ -348,6 +363,156 @@ pub fn decode_reality_base64(raw: &str) -> Result<Vec<u8>> {
         .context("invalid base64 encoding")
 }
 
+/// Validates a VLESS `encryption` string: `"none"` or Xray-core v25.8+
+/// `mlkem768x25519plus.<mode>.<rtt>[.<padding>...].<encapsulation-key>...`.
+pub fn validate_vless_encryption(raw: &str) -> Result<()> {
+    use base64::{
+        Engine,
+        engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
+    };
+    let s = raw.trim();
+    ensure!(!s.is_empty(), "VLESS encryption must not be empty");
+    if s.eq_ignore_ascii_case("none") {
+        return Ok(());
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    ensure!(
+        parts.len() >= 4 && parts[0] == "mlkem768x25519plus",
+        "unsupported VLESS encryption: {s}"
+    );
+    ensure!(
+        matches!(parts[1], "native" | "xorpub" | "random"),
+        "invalid VLESS encryption mode {:?} (expected native, xorpub, or random)",
+        parts[1]
+    );
+    ensure!(
+        matches!(parts[2], "0rtt" | "1rtt"),
+        "invalid VLESS encryption RTT {:?} (expected 0rtt or 1rtt)",
+        parts[2]
+    );
+    let mut keys = 0usize;
+    for part in &parts[3..] {
+        ensure!(!part.is_empty(), "empty segment in VLESS encryption string");
+        let decoded_key = URL_SAFE_NO_PAD
+            .decode(part)
+            .or_else(|_| URL_SAFE.decode(part))
+            .ok()
+            .filter(|b| b.len() == 32 || b.len() == 1184);
+        if decoded_key.is_some() {
+            keys += 1;
+            continue;
+        }
+        if keys == 0 && part.contains('-') {
+            let nums: Vec<&str> = part.split('-').collect();
+            ensure!(
+                nums.len() == 3
+                    && nums
+                        .iter()
+                        .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+                "invalid VLESS encryption padding spec {part:?}"
+            );
+            let prob: u32 = nums[0]
+                .parse()
+                .with_context(|| format!("invalid padding probability in {part:?}"))?;
+            let min: u32 = nums[1]
+                .parse()
+                .with_context(|| format!("invalid padding min in {part:?}"))?;
+            let max: u32 = nums[2]
+                .parse()
+                .with_context(|| format!("invalid padding max in {part:?}"))?;
+            ensure!(
+                prob <= 100 && min <= max,
+                "invalid VLESS encryption padding bounds in {part:?}"
+            );
+            continue;
+        }
+        bail!(
+            "invalid VLESS encryption segment {part:?} (expected 32-byte X25519 or 1184-byte ML-KEM-768 base64url key)"
+        );
+    }
+    ensure!(
+        keys > 0,
+        "VLESS mlkem768x25519plus encryption requires at least one encapsulation key"
+    );
+    Ok(())
+}
+
+/// Parses a SHA-256 certificate fingerprint from either 64 hexadecimal digits
+/// (with optional `:` separators) or Base64 encoding 32 bytes.
+pub fn parse_sha256_fingerprint(raw: &str) -> Result<[u8; 32]> {
+    let s = raw.trim();
+    ensure!(!s.is_empty(), "SHA-256 fingerprint must not be empty");
+    let decode_hex = |hex_str: &str| -> Result<[u8; 32]> {
+        ensure!(
+            hex_str.len() == 64 && hex_str.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid hex SHA-256 fingerprint"
+        );
+        let mut out = [0u8; 32];
+        let bytes = hex_str.as_bytes();
+        for i in 0..32 {
+            let hi = (bytes[i * 2] as char).to_digit(16).unwrap() as u8;
+            let lo = (bytes[i * 2 + 1] as char).to_digit(16).unwrap() as u8;
+            out[i] = (hi << 4) | lo;
+        }
+        Ok(out)
+    };
+    if s.contains(':') {
+        ensure!(
+            !s.starts_with(':') && !s.ends_with(':') && !s.contains("::"),
+            "invalid colon-separated SHA-256 fingerprint"
+        );
+        let stripped: String = s.chars().filter(|&c| c != ':').collect();
+        return decode_hex(&stripped);
+    }
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return decode_hex(s);
+    }
+    if let Ok(decoded) = decode_reality_base64(s)
+        && decoded.len() == 32
+    {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&decoded);
+        return Ok(out);
+    }
+    bail!(
+        "invalid SHA-256 fingerprint (expected 64 hex chars with optional ':' separators, or base64 of 32 bytes)"
+    )
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct EchOpts {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "queryServerName"
+    )]
+    pub query_server_name: Option<String>,
+}
+
+fn validate_ech_opts(ech: &EchOpts) -> Result<()> {
+    if let Some(cfg) = ech.config.as_deref().filter(|s| !s.trim().is_empty()) {
+        let decoded = decode_reality_base64(cfg).context("invalid base64 in ech-opts.config")?;
+        ensure!(!decoded.is_empty(), "ech-opts.config must not be empty");
+    }
+    if let Some(qsn) = ech
+        .query_server_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        ensure!(
+            !qsn.bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()),
+            "invalid ech-opts.query-server-name"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Reality {
@@ -409,6 +574,44 @@ pub enum GroupKind {
     UrlTest,
 }
 
+fn default_geoip_code() -> String {
+    "CN".into()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct FallbackFilter {
+    #[serde(default = "yes")]
+    pub geoip: bool,
+    #[serde(default = "default_geoip_code")]
+    pub geoip_code: String,
+    #[serde(default)]
+    pub geosite: Vec<String>,
+    #[serde(default)]
+    pub ipcidr: Vec<String>,
+    #[serde(default)]
+    pub domain: Vec<String>,
+}
+impl Default for FallbackFilter {
+    fn default() -> Self {
+        Self {
+            geoip: true,
+            geoip_code: "CN".into(),
+            geosite: vec![],
+            ipcidr: vec![],
+            domain: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FakeIpFilterMode {
+    #[default]
+    Blacklist,
+    Whitelist,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Dns {
@@ -423,6 +626,16 @@ pub struct Dns {
     pub ipv6: bool,
     pub proxy_server_nameserver: Vec<String>,
     pub nameserver_policy: std::collections::BTreeMap<String, Strings>,
+    pub fallback: Vec<String>,
+    pub fallback_filter: FallbackFilter,
+    pub direct_nameserver: Vec<String>,
+    pub respect_rules: bool,
+    pub fake_ip_filter_mode: FakeIpFilterMode,
+    pub prefer_h3: bool,
+    pub use_system_hosts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecs: Option<String>,
+    pub ecs_override: bool,
 }
 impl Default for Dns {
     fn default() -> Self {
@@ -438,6 +651,15 @@ impl Default for Dns {
             ipv6: true,
             proxy_server_nameserver: vec![],
             nameserver_policy: Default::default(),
+            fallback: vec![],
+            fallback_filter: FallbackFilter::default(),
+            direct_nameserver: vec![],
+            respect_rules: false,
+            fake_ip_filter_mode: FakeIpFilterMode::default(),
+            prefer_h3: false,
+            use_system_hosts: false,
+            ecs: None,
+            ecs_override: false,
         }
     }
 }
@@ -637,6 +859,10 @@ impl Config {
                 p.name
             );
             ensure!(
+                p.kind == ProxyKind::Vless || p.encryption.is_none(),
+                "proxies[{index}].encryption requires type: vless"
+            );
+            ensure!(
                 p.kind != ProxyKind::Vless
                     || ["tcp", "raw", "ws", "grpc"].contains(&p.network.as_str()),
                 "proxy {}: VLESS network must be tcp, raw, ws, or grpc",
@@ -644,6 +870,10 @@ impl Config {
             );
             match p.kind {
                 ProxyKind::Vless => {
+                    if let Some(enc) = &p.encryption {
+                        validate_vless_encryption(enc)
+                            .with_context(|| format!("proxies[{index}].encryption"))?;
+                    }
                     ensure!(
                         p.client_fingerprint.as_deref().is_none_or(|v| (self
                             .internal_allow_native_profile
@@ -667,6 +897,14 @@ impl Config {
                         p.alpn.iter().all(|v| !v.is_empty() && v.len() <= 255),
                         "proxies[{index}].alpn: entries must be 1..255 bytes"
                     );
+                    if let Some(fp) = &p.fingerprint {
+                        parse_sha256_fingerprint(fp)
+                            .with_context(|| format!("proxies[{index}].fingerprint"))?;
+                    }
+                    if let Some(ech) = &p.ech_opts {
+                        validate_ech_opts(ech)
+                            .with_context(|| format!("proxies[{index}].ech-opts"))?;
+                    }
                     ensure!(p.uuid.is_some(), "proxy {}: uuid required", p.name);
                     ensure!(
                         p.flow.is_empty()
@@ -760,29 +998,67 @@ impl Config {
                     }
                 }
                 ProxyKind::Hysteria2 => {
-                    if !p.auth_str.is_empty() && p.password.is_empty() {
-                        continue;
-                    }
                     ensure!(
-                        !p.password.is_empty(),
-                        "proxy {}: password required",
+                        !p.password.is_empty() || !p.auth_str.is_empty(),
+                        "proxy {}: password or auth-str required",
                         p.name
                     );
+                    match p.obfs.as_deref().map(str::trim) {
+                        None | Some("") | Some("none") => {}
+                        Some("salamander") => {
+                            ensure!(
+                                !p.obfs_password.is_empty(),
+                                "proxy {}: obfs-password required for salamander obfs",
+                                p.name
+                            );
+                        }
+                        Some(other) => {
+                            bail!(
+                                "proxy {}: unsupported obfs {other:?} (only salamander or none supported)",
+                                p.name
+                            );
+                        }
+                    }
                     ensure!(
-                        p.obfs.as_deref().is_none_or(|v| v == "salamander"),
-                        "only salamander obfs supported"
+                        p.client_fingerprint.as_deref().is_none_or(|v| (self
+                            .internal_allow_native_profile
+                            && v == "native")
+                            || [
+                                "firefox",
+                                "chrome",
+                                "safari",
+                                "ios",
+                                "android",
+                                "edge",
+                                "360",
+                                "qq",
+                                "random",
+                                "randomized"
+                            ]
+                            .contains(&v)),
+                        "proxies[{index}].client-fingerprint: unknown TLS profile"
                     );
                     ensure!(
-                        p.obfs.is_none() || !p.obfs_password.is_empty(),
-                        "obfs-password required"
+                        p.alpn.iter().all(|v| !v.is_empty() && v.len() <= 255),
+                        "proxies[{index}].alpn: entries must be 1..255 bytes"
                     );
+                    if let Some(fp) = &p.fingerprint {
+                        parse_sha256_fingerprint(fp)
+                            .with_context(|| format!("proxies[{index}].fingerprint"))?;
+                    }
+                    if let Some(ech) = &p.ech_opts {
+                        validate_ech_opts(ech)
+                            .with_context(|| format!("proxies[{index}].ech-opts"))?;
+                    }
                     port_list(p)?;
                     duration_seconds(&p.hop_interval)?;
                     for value in [&p.up, &p.down].into_iter().flatten() {
                         bandwidth(value)?;
                     }
                 }
-                ProxyKind::Trojan => {}
+                ProxyKind::Trojan => {
+                    bail!("proxy `{}`: trojan outbound is not supported", p.name);
+                }
                 ProxyKind::Tailscale => {
                     let t = &p.tailscale;
                     if let Some(url) = &t.control_url {
@@ -971,8 +1247,8 @@ impl Config {
         );
         for (protocol, sniff) in &self.sniffer.sniff {
             ensure!(
-                ["HTTP", "TLS"].contains(&protocol.as_str()),
-                "only HTTP/TLS sniffing is supported"
+                ["HTTP", "TLS", "QUIC"].contains(&protocol.as_str()),
+                "only HTTP/TLS/QUIC sniffing is supported"
             );
             for port in &sniff.ports {
                 port.bounds()?;
@@ -1025,9 +1301,22 @@ impl Config {
                 .iter()
                 .chain(&self.dns.default_nameserver)
                 .chain(&self.dns.proxy_server_nameserver)
+                .chain(&self.dns.fallback)
+                .chain(&self.dns.direct_nameserver)
                 .all(|server| dns_upstream(server)),
             "unsupported DNS upstream scheme"
         );
+        for (i, cidr) in self.dns.fallback_filter.ipcidr.iter().enumerate() {
+            cidr.trim()
+                .parse::<ipnet::IpNet>()
+                .with_context(|| format!("dns.fallback-filter.ipcidr[{i}]: invalid CIDR"))?;
+        }
+        if let Some(ecs) = &self.dns.ecs {
+            let ecs = ecs.trim();
+            ensure!(!ecs.is_empty(), "dns.ecs must not be empty");
+            ecs.parse::<ipnet::IpNet>()
+                .with_context(|| format!("dns.ecs: invalid IPv4/IPv6 CIDR {ecs:?}"))?;
+        }
         ensure!(
             (1280..=9000).contains(&self.tun.mtu),
             "tun.mtu must be 1280..9000"
@@ -1091,7 +1380,7 @@ impl Config {
 fn dns_upstream(value: &str) -> bool {
     !value.is_empty()
         && (!value.contains("://")
-            || ["udp://", "tcp://", "tls://", "https://"]
+            || ["udp://", "tcp://", "tls://", "https://", "quic://", "h3://"]
                 .iter()
                 .any(|prefix| value.starts_with(prefix)))
 }
@@ -1112,31 +1401,45 @@ pub fn duration_seconds(value: &str) -> Result<u64> {
     Ok(n)
 }
 pub fn bandwidth(value: &str) -> Result<u64> {
-    let v = value.trim().to_ascii_lowercase();
-    let (number, scale) = if let Some(n) = v.strip_suffix("gbps") {
-        (n, 1_000_000_000.0)
-    } else if let Some(n) = v.strip_suffix("mbps") {
-        (n, 1_000_000.0)
-    } else if let Some(n) = v.strip_suffix("kbps") {
-        (n, 1_000.0)
-    } else {
-        (v.as_str(), 1_000_000.0)
-    };
-    let rate = number.trim().parse::<f64>()? * scale / 8.0;
+    let v = value.trim();
+    ensure!(!v.is_empty(), "invalid bandwidth");
+    let (number, bytes_per_unit) =
+        if let Some(n) = v.strip_suffix("GBps").or_else(|| v.strip_suffix("gBps")) {
+            (n, 1_000_000_000.0)
+        } else if let Some(n) = v.strip_suffix("MBps").or_else(|| v.strip_suffix("mBps")) {
+            (n, 1_000_000.0)
+        } else if let Some(n) = v.strip_suffix("KBps").or_else(|| v.strip_suffix("kBps")) {
+            (n, 1_000.0)
+        } else if let Some(n) = v.strip_suffix("Bps") {
+            (n, 1.0)
+        } else if let Some(n) = v.strip_suffix("Gbps").or_else(|| v.strip_suffix("gbps")) {
+            (n, 1_000_000_000.0 / 8.0)
+        } else if let Some(n) = v.strip_suffix("Mbps").or_else(|| v.strip_suffix("mbps")) {
+            (n, 1_000_000.0 / 8.0)
+        } else if let Some(n) = v.strip_suffix("Kbps").or_else(|| v.strip_suffix("kbps")) {
+            (n, 1_000.0 / 8.0)
+        } else if let Some(n) = v.strip_suffix("bps") {
+            (n, 1.0 / 8.0)
+        } else {
+            (v, 1_000_000.0 / 8.0)
+        };
+    let raw = number.trim().parse::<f64>()?;
+    ensure!(raw.is_finite() && raw >= 0.0, "invalid bandwidth");
+    if raw == 0.0 {
+        return Ok(0);
+    }
+    let rate = raw * bytes_per_unit;
     ensure!(
         rate.is_finite() && (1.0..=1e12).contains(&rate),
         "invalid bandwidth"
     );
     Ok(rate as u64)
 }
-pub fn port_list(proxy: &Proxy) -> Result<Vec<u16>> {
-    let Some(ports) = &proxy.ports else {
-        return Ok(vec![proxy.port]);
-    };
+pub fn parse_ports(spec: &str) -> Result<Vec<u16>> {
     let mut output = Vec::new();
-    for part in ports.split(',') {
+    for part in spec.split(',') {
         let (lo, hi) = if let Some((a, b)) = part.trim().split_once('-') {
-            (a.parse::<u16>()?, b.parse::<u16>()?)
+            (a.trim().parse::<u16>()?, b.trim().parse::<u16>()?)
         } else {
             let n = part.trim().parse::<u16>()?;
             (n, n)
@@ -1149,6 +1452,12 @@ pub fn port_list(proxy: &Proxy) -> Result<Vec<u16>> {
         bail!("empty port list");
     }
     Ok(output)
+}
+pub fn port_list(proxy: &Proxy) -> Result<Vec<u16>> {
+    let Some(ports) = &proxy.ports else {
+        return Ok(vec![proxy.port]);
+    };
+    parse_ports(ports)
 }
 
 #[cfg(test)]
@@ -1233,7 +1542,11 @@ rules: ['MATCH,DIRECT']
         let cfg = Config::parse(b"log-level: info\nlog:\n  log-level: debug\n").unwrap();
         assert_eq!(cfg.log.log_level, "info");
         assert!(Config::parse(b"dns:\n  nameserver: [tls://1.1.1.1]\n").is_ok());
-        assert!(Config::parse(b"dns:\n  nameserver: [quic://1.1.1.1]\n").is_err());
+        assert!(
+            Config::parse(b"dns:\n  nameserver: [quic://1.1.1.1, h3://dns.google/dns-query]\n")
+                .is_ok()
+        );
+        assert!(Config::parse(b"dns:\n  nameserver: [ftp://1.1.1.1]\n").is_err());
     }
     #[test]
     fn reject_unknown_and_cycles() {
@@ -1289,6 +1602,221 @@ rules: ['MATCH,DIRECT']
             "feb54431-301b-52bb-a6dd-e1e93e81bb9e"
         );
         assert!(Config::parse(b"proxies:\n- name: test\n  type: vless\n  server: localhost\n  port: 443\n  uuid: ''\n").is_err());
+    }
+
+    #[test]
+    fn rejects_trojan_outbound_at_validation() {
+        let yaml = b"proxies:\n  - name: bad-trojan\n    type: trojan\n    server: example.com\n    port: 443\n    password: secret\n";
+        let err = Config::parse(yaml).unwrap_err();
+        assert!(
+            err.to_string().contains("trojan outbound is not supported"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn validates_vless_encryption_spec() {
+        use base64::Engine;
+        let key32 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x11u8; 32]);
+        let key1184 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x22u8; 1184]);
+        let key16 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x33u8; 16]);
+        let std_b64_plus = base64::engine::general_purpose::STANDARD.encode([0xfbu8; 32]);
+        assert!(std_b64_plus.contains('+'));
+
+        assert!(validate_vless_encryption("none").is_ok());
+        assert!(
+            validate_vless_encryption(&format!("mlkem768x25519plus.native.0rtt.{key32}")).is_ok()
+        );
+        assert!(
+            validate_vless_encryption(&format!("mlkem768x25519plus.xorpub.1rtt.{key1184}")).is_ok()
+        );
+        assert!(
+            validate_vless_encryption(&format!(
+                "mlkem768x25519plus.random.1rtt.100-111-1111.75-0-111.50-0-3333.{key32}.{key1184}"
+            ))
+            .is_ok()
+        );
+        assert!(
+            validate_vless_encryption(&format!("mlkem768x25519plus.native.0rtt.0-0-0.{key32}"))
+                .is_ok()
+        );
+
+        for bad in [
+            "",
+            "aes-128-gcm",
+            "mlkem768x25519plus.native.0rtt",
+            &format!("mlkem768x25519plus.badmode.0rtt.{key32}"),
+            &format!("mlkem768x25519plus.native.2rtt.{key32}"),
+            &format!("mlkem768x25519plus.native.1rtt.101-0-100.{key32}"),
+            &format!("mlkem768x25519plus.native.1rtt.100-500-100.{key32}"),
+            &format!("mlkem768x25519plus.native.0rtt.{key16}"),
+            &format!("mlkem768x25519plus.native.0rtt.{key32}.100-111-1111"),
+            &format!("mlkem768x25519plus.native.0rtt.{key32}."),
+            &format!("mlkem768x25519plus.native.0rtt.{std_b64_plus}"),
+            "mlkem768x25519plus.native.1rtt.100-111-1111",
+        ] {
+            assert!(
+                validate_vless_encryption(bad).is_err(),
+                "should fail: {bad}"
+            );
+        }
+
+        let yaml_ok = format!(
+            "proxies:\n  - name: v\n    type: vless\n    server: example.com\n    port: 443\n    uuid: 11111111-1111-4111-8111-111111111111\n    encryption: mlkem768x25519plus.native.0rtt.{key32}\n"
+        );
+        let cfg = Config::parse(yaml_ok.as_bytes()).unwrap();
+        assert_eq!(
+            cfg.proxies[0].encryption.as_deref(),
+            Some(format!("mlkem768x25519plus.native.0rtt.{key32}").as_str())
+        );
+
+        let yaml_hy2_enc = b"proxies:\n  - name: h\n    type: hysteria2\n    server: example.com\n    port: 443\n    password: secret\n    encryption: none\n";
+        assert!(Config::parse(yaml_hy2_enc).is_err());
+    }
+
+    #[test]
+    fn validates_tls_fingerprint_ca_and_ech_opts() {
+        use base64::Engine;
+        let raw_bytes = [0xabu8; 32];
+        let hex64 = "ab".repeat(32);
+        let colon_hex = vec!["AB"; 32].join(":");
+        let b64_32 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+        let b64_url_32 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_bytes);
+
+        assert_eq!(parse_sha256_fingerprint(&hex64).unwrap(), raw_bytes);
+        assert_eq!(parse_sha256_fingerprint(&colon_hex).unwrap(), raw_bytes);
+        assert_eq!(parse_sha256_fingerprint(&b64_32).unwrap(), raw_bytes);
+        assert_eq!(parse_sha256_fingerprint(&b64_url_32).unwrap(), raw_bytes);
+        for bad in ["", "abcd", "zz".repeat(32).as_str(), "::ab", "ab::cd"] {
+            assert!(parse_sha256_fingerprint(bad).is_err(), "{bad}");
+        }
+
+        let ech_cfg = base64::engine::general_purpose::STANDARD.encode(b"ech-config-bytes");
+        let yaml = format!(
+            "proxies:\n  - name: v\n    type: vless\n    server: example.com\n    port: 443\n    uuid: 11111111-1111-4111-8111-111111111111\n    tls: true\n    pinSHA256: '{colon_hex}'\n    ca: /etc/ssl/ca.pem\n    ca-str: '-----BEGIN CERTIFICATE-----'\n    ech-opts:\n      enable: true\n      config: '{ech_cfg}'\n      query-server-name: cloudflare-ech.com\n"
+        );
+        let cfg = Config::parse(yaml.as_bytes()).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.fingerprint.as_deref(), Some(colon_hex.as_str()));
+        assert_eq!(p.ca.as_deref(), Some("/etc/ssl/ca.pem"));
+        assert_eq!(p.ca_str.as_deref(), Some("-----BEGIN CERTIFICATE-----"));
+        let ech = p.ech_opts.as_ref().unwrap();
+        assert!(ech.enable);
+        assert_eq!(ech.config.as_deref(), Some(ech_cfg.as_str()));
+        assert_eq!(ech.query_server_name.as_deref(), Some("cloudflare-ech.com"));
+
+        let bad_fp = yaml.replace(&colon_hex, "not-a-sha256");
+        assert!(Config::parse(bad_fp.as_bytes()).is_err());
+        let bad_ech = yaml.replace(&ech_cfg, "not!valid!base64!");
+        assert!(Config::parse(bad_ech.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn validates_hysteria2_auth_str_obfs_and_bandwidth() {
+        assert_eq!(bandwidth("100 Mbps").unwrap(), 12_500_000);
+        assert_eq!(bandwidth("100 MBps").unwrap(), 100_000_000);
+        assert_eq!(bandwidth("100 kbps").unwrap(), 12_500);
+        assert_eq!(bandwidth("100 KBps").unwrap(), 100_000);
+        assert_eq!(bandwidth("1 Gbps").unwrap(), 125_000_000);
+        assert_eq!(bandwidth("1 GBps").unwrap(), 1_000_000_000);
+        assert_eq!(bandwidth("800 bps").unwrap(), 100);
+        assert_eq!(bandwidth("800 Bps").unwrap(), 800);
+        assert_eq!(bandwidth("50").unwrap(), 6_250_000);
+        assert_eq!(bandwidth("0").unwrap(), 0);
+        assert_eq!(bandwidth("0 Mbps").unwrap(), 0);
+        assert!(bandwidth("-10 Mbps").is_err());
+        assert!(bandwidth("100 Foo").is_err());
+
+        // auth-str must NOT bypass obfs, ports, hop-interval, bandwidth, client-fingerprint, or fingerprint checks.
+        let ok_auth_str = b"proxies:\n  - name: h\n    type: hysteria2\n    server: example.com\n    port: 443\n    auth-str: legacy-secret\n    obfs: none\n    up: 50\n    down: 0\n";
+        let cfg = Config::parse(ok_auth_str).unwrap();
+        assert_eq!(cfg.proxies[0].up.as_deref(), Some("50"));
+        assert_eq!(cfg.proxies[0].down.as_deref(), Some("0"));
+
+        for bad in [
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, auth-str: pw, obfs: salamander}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, auth-str: pw, obfs: gecko, obfs-password: x}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, auth-str: pw, ports: 6000-5000}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, auth-str: pw, hop-interval: 1s}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, auth-str: pw, up: -5}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, auth-str: pw, client-fingerprint: invalid}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, auth-str: pw, fingerprint: bad}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, auth-str: pw, ech-opts: {enable: true, config: '!!!'}}\n",
+        ] {
+            assert!(Config::parse(bad.as_bytes()).is_err(), "should fail: {bad}");
+        }
+    }
+
+    #[test]
+    fn accepts_quic_sniffer_grpc_fields_and_extended_dns_schema() {
+        let yaml = br#"
+sniffer:
+  enable: true
+  sniff:
+    HTTP: {ports: [80]}
+    TLS: {ports: [443]}
+    QUIC: {ports: [443]}
+dns:
+  enable: true
+  nameserver:
+    - quic://dns.adguard.com:853
+    - h3://dns.google/dns-query
+  fallback:
+    - quic://1.1.1.1:853
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+    geosite: [gfw]
+    ipcidr: [240.0.0.0/4]
+    domain: [+.google.com]
+  direct-nameserver:
+    - 223.5.5.5
+  respect-rules: true
+  fake-ip-filter-mode: whitelist
+  prefer-h3: true
+  use-system-hosts: true
+  ecs: 1.2.3.0/24
+  ecs-override: true
+proxies:
+  - name: g
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    network: grpc
+    grpc-opts:
+      grpc-service-name: gun
+      multi-mode: true
+      authority: grpc.example.com
+"#;
+        let cfg = Config::parse(yaml).unwrap();
+        assert!(cfg.sniffer.sniff.contains_key("QUIC"));
+        assert_eq!(cfg.dns.fallback, ["quic://1.1.1.1:853"]);
+        assert!(cfg.dns.fallback_filter.geoip);
+        assert_eq!(cfg.dns.fallback_filter.geoip_code, "CN");
+        assert_eq!(cfg.dns.fallback_filter.geosite, ["gfw"]);
+        assert_eq!(cfg.dns.fallback_filter.ipcidr, ["240.0.0.0/4"]);
+        assert_eq!(cfg.dns.fallback_filter.domain, ["+.google.com"]);
+        assert_eq!(cfg.dns.direct_nameserver, ["223.5.5.5"]);
+        assert!(cfg.dns.respect_rules);
+        assert_eq!(cfg.dns.fake_ip_filter_mode, FakeIpFilterMode::Whitelist);
+        assert!(cfg.dns.prefer_h3);
+        assert!(cfg.dns.use_system_hosts);
+        assert_eq!(cfg.dns.ecs.as_deref(), Some("1.2.3.0/24"));
+        assert!(cfg.dns.ecs_override);
+        assert!(cfg.proxies[0].grpc_opts.multi_mode);
+        assert_eq!(
+            cfg.proxies[0].grpc_opts.authority.as_deref(),
+            Some("grpc.example.com")
+        );
+
+        // Invalid ECS / fallback scheme / fallback-filter CIDR are rejected.
+        assert!(Config::parse(b"dns:\n  ecs: not-a-cidr\n").is_err());
+        assert!(Config::parse(b"dns:\n  ecs: 1.2.3.4\n").is_err());
+        assert!(Config::parse(b"dns:\n  ecs: 2001:db8::/48\n").is_ok());
+        assert!(Config::parse(b"dns:\n  fallback: [ftp://1.1.1.1]\n").is_err());
+        assert!(Config::parse(b"dns:\n  direct-nameserver: [ftp://1.1.1.1]\n").is_err());
+        assert!(Config::parse(b"dns:\n  fallback-filter:\n    ipcidr: [bad]\n").is_err());
     }
 }
 
