@@ -224,39 +224,16 @@ where
             ca_hash,
             ech_hash
         );
-        let grpc_stream = if secure && !tls_extras.is_empty() {
-            let tls_cfg = tls.clone();
-            let extras = tls_extras.clone();
-            let tls_connector = connector.clone();
-            crate::grpc::connect_lazy(
-                &endpoint,
-                &http_authority,
-                &proxy.grpc_opts,
-                None,
-                &transport_identity,
-                move || async move {
-                    let raw = dial().await?;
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(20),
-                        tls_connector.connect_with_extras(raw, &tls_cfg, &extras),
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!("gRPC TLS handshake timed out"))?
-                },
-            )
-            .await?
-        } else {
-            let tls_transport = secure.then(|| (tls.clone(), connector.clock()));
-            crate::grpc::connect_lazy(
-                &endpoint,
-                &http_authority,
-                &proxy.grpc_opts,
-                tls_transport,
-                &transport_identity,
-                dial,
-            )
-            .await?
-        };
+        let tls_transport = secure.then(|| (tls.clone(), tls_extras.clone(), connector.clock()));
+        let grpc_stream = crate::grpc::connect_lazy_with_extras(
+            &endpoint,
+            &http_authority,
+            &proxy.grpc_opts,
+            tls_transport,
+            &transport_identity,
+            dial,
+        )
+        .await?;
         let mut stream: BoxStream = Box::new(grpc_stream);
         if let Some(enc) = encryption {
             let client = crate::vless_encryption::client_for_proxy(&proxy.server, proxy.port, enc)?;
@@ -1252,12 +1229,14 @@ mod tests {
         grpc_proxy.ca_str = Some(ca_pem);
         grpc_proxy.fingerprint = Some(pin_hex);
         let expected_grpc = request(grpc_proxy.uuid.unwrap(), &target, 1, "")?;
+        let (scheme_tx, scheme_rx) = tokio::sync::oneshot::channel();
         let (client, server) = tokio::io::duplex(64 * 1024);
         let acc = acceptor;
         let srv = tokio::spawn(async move {
             let tls = tokio_boring::accept(&acc, server).await?;
             let mut h2_conn = h2::server::handshake(tls).await?;
             let (req, mut respond) = h2_conn.accept().await.context("missing h2 req")??;
+            let _ = scheme_tx.send(req.uri().scheme_str().map(str::to_owned));
             let handler = tokio::spawn(async move {
                 let mut body = req.into_body();
                 let resp = http::Response::builder().status(200).body(())?;
@@ -1298,6 +1277,11 @@ mod tests {
         .await
         .context("gRPC TLS read timed out")??;
         assert_eq!(&reply, b"ok");
+        assert_eq!(
+            scheme_rx.await.context("missing gRPC scheme")?,
+            Some("https".to_owned()),
+            "VLESS+gRPC+TLS with TlsExtras must send :scheme: https"
+        );
         srv.abort();
         Ok(())
     }

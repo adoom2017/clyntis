@@ -950,6 +950,7 @@ impl Drop for QuicDnsGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_quic_dns(
     addrs: &[SocketAddr],
     server_name: &str,
@@ -957,13 +958,15 @@ async fn connect_quic_dns(
     insecure: bool,
     custom_ca: Option<&[u8]>,
     ech_config: Option<&[u8]>,
+    hooks: &dyn clyntis_platform::PlatformHooks,
+    clock: Arc<Clock>,
 ) -> Result<QuicDnsGuard> {
     ensure!(!addrs.is_empty(), "no DNS server address");
     let client_cfg = quinn::ClientConfig::new(Arc::new(ClientConfig {
         alpn,
         verify: !insecure,
         fingerprint: TlsFingerprint::Chrome,
-        clock: Arc::new(Clock::default()),
+        clock,
         pin_sha256: None,
         custom_ca_pem: custom_ca.map(ToOwned::to_owned),
         ech_config_list: ech_config.map(ToOwned::to_owned),
@@ -975,10 +978,12 @@ async fn connect_quic_dns(
         } else {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
-        let socket = match std::net::UdpSocket::bind(bind_addr) {
+        let socket = match clyntis_platform::udp_bind_for(bind_addr, Some(addr), hooks)
+            .and_then(|sock| Ok(sock.into_std()?))
+        {
             Ok(sock) => sock,
             Err(err) => {
-                last_err = err.into();
+                last_err = err;
                 continue;
             }
         };
@@ -1046,6 +1051,7 @@ async fn read_doq_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>>
 }
 
 /// Sends a single DNS-over-QUIC (RFC 9250) query over ALPN `"doq"`.
+#[allow(clippy::too_many_arguments)]
 pub async fn query_doq(
     addrs: &[SocketAddr],
     server_name: &str,
@@ -1054,6 +1060,8 @@ pub async fn query_doq(
     insecure: bool,
     custom_ca: Option<&[u8]>,
     ech_config: Option<&[u8]>,
+    hooks: &dyn clyntis_platform::PlatformHooks,
+    clock: Arc<Clock>,
 ) -> Result<Vec<u8>> {
     let framed = encode_doq_frame(query)?;
     tokio::time::timeout(timeout, async {
@@ -1064,6 +1072,8 @@ pub async fn query_doq(
             insecure,
             custom_ca,
             ech_config,
+            hooks,
+            clock,
         )
         .await?;
         let conn = guard.connection.as_ref().expect("QUIC connection open");
@@ -1090,6 +1100,8 @@ pub async fn query_doh3(
     insecure: bool,
     custom_ca: Option<&[u8]>,
     ech_config: Option<&[u8]>,
+    hooks: &dyn clyntis_platform::PlatformHooks,
+    clock: Arc<Clock>,
 ) -> Result<Vec<u8>> {
     ensure!(
         !query.is_empty() && query.len() <= MAX_DNS_MESSAGE,
@@ -1110,6 +1122,8 @@ pub async fn query_doh3(
             insecure,
             custom_ca,
             ech_config,
+            hooks,
+            clock,
         )
         .await?;
         let conn = guard
@@ -1577,6 +1591,26 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Debug, Default)]
+    struct RecordingHooks {
+        destinations: std::sync::Mutex<Vec<Option<SocketAddr>>>,
+    }
+
+    impl clyntis_platform::PlatformHooks for RecordingHooks {
+        fn protect_socket(&self, _: &socket2::Socket) -> Result<()> {
+            Ok(())
+        }
+
+        fn prepare_socket(
+            &self,
+            _: &socket2::Socket,
+            destination: Option<SocketAddr>,
+        ) -> Result<()> {
+            self.destinations.lock().unwrap().push(destination);
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn query_doq_end_to_end_over_localhost_quic() -> Result<()> {
         let (server_ep, addr, ca_pem, _) = test_quic_server("dns.example", b"doq")?;
@@ -1600,6 +1634,7 @@ mod tests {
             server_ep.close(0u32.into(), b"");
         });
 
+        let hooks = RecordingHooks::default();
         let got = query_doq(
             &[addr],
             "dns.example",
@@ -1608,9 +1643,12 @@ mod tests {
             false,
             Some(ca_pem.as_bytes()),
             None,
+            &hooks,
+            Arc::new(Clock::default()),
         )
         .await?;
         assert_eq!(got, expected_resp);
+        assert_eq!(*hooks.destinations.lock().unwrap(), vec![Some(addr)]);
         server_task.await?;
         Ok(())
     }
@@ -1669,6 +1707,7 @@ mod tests {
             server_ep.close(0u32.into(), b"");
         });
 
+        let hooks = RecordingHooks::default();
         let got = query_doh3(
             &[addr],
             "doh3.example",
@@ -1679,9 +1718,12 @@ mod tests {
             false,
             Some(ca_pem.as_bytes()),
             None,
+            &hooks,
+            Arc::new(Clock::default()),
         )
         .await?;
         assert_eq!(got, expected_resp);
+        assert_eq!(*hooks.destinations.lock().unwrap(), vec![Some(addr)]);
         server_task.await?;
         Ok(())
     }

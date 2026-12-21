@@ -956,9 +956,16 @@ impl Config {
                         p.network == "grpc" || p.grpc_opts == GrpcOptions::default(),
                         "proxies[{index}].grpc-opts requires network: grpc"
                     );
+                    let has_vless_encryption =
+                        p.encryption.as_deref().map(str::trim).is_some_and(|enc| {
+                            !enc.is_empty() && !enc.eq_ignore_ascii_case("none")
+                        });
                     ensure!(
-                        p.flow.is_empty() || p.tls || p.reality_opts.is_some(),
-                        "Vision requires TLS 1.3"
+                        p.flow.is_empty()
+                            || p.tls
+                            || p.reality_opts.is_some()
+                            || has_vless_encryption,
+                        "Vision requires TLS 1.3 or VLESS encryption"
                     );
                     if let Some(r) = &p.reality_opts {
                         ensure!(
@@ -1933,5 +1940,34 @@ mod tailscale_tests {
         assert!(Config::parse(bad_pqv.as_bytes()).is_err());
         let bad_spx = yaml.replace("/login", "login");
         assert!(Config::parse(bad_spx.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn vless_vision_allows_mlkem768x25519plus_without_tls_and_rejects_none() {
+        use base64::Engine;
+        let key32 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42u8; 32]);
+        let enc = format!("mlkem768x25519plus.native.0rtt.{key32}");
+        for flow in ["xtls-rprx-vision", "xtls-rprx-vision-udp443"] {
+            let yaml = format!(
+                "proxies:\n  - name: v1\n    type: vless\n    server: 1.2.3.4\n    port: 443\n    uuid: 11111111-1111-4111-8111-111111111111\n    network: tcp\n    tls: false\n    flow: {flow}\n    encryption: '{enc}'\n"
+            );
+            let cfg = Config::parse(yaml.as_bytes()).unwrap_or_else(|e| {
+                panic!("Vision+encryption without TLS must pass for {flow}: {e}")
+            });
+            assert_eq!(cfg.proxies[0].flow, flow);
+            assert!(!cfg.proxies[0].tls);
+            assert_eq!(cfg.proxies[0].encryption.as_deref(), Some(enc.as_str()));
+
+            let none_yaml = yaml.replace(&enc, "none");
+            assert!(
+                Config::parse(none_yaml.as_bytes()).is_err(),
+                "Vision with encryption: none and tls: false must be rejected"
+            );
+            let omitted_yaml = yaml.replace(&format!("    encryption: '{enc}'\n"), "");
+            assert!(
+                Config::parse(omitted_yaml.as_bytes()).is_err(),
+                "Vision without encryption and tls: false must be rejected"
+            );
+        }
     }
 }

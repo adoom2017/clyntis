@@ -2284,6 +2284,8 @@ impl Resolver {
             false,
             None,
             None,
+            &*self.hooks,
+            self.clock.clone(),
         )
         .await?;
         let mut response = Message::from_vec(&raw)?;
@@ -2325,6 +2327,8 @@ impl Resolver {
             false,
             None,
             None,
+            &*self.hooks,
+            self.clock.clone(),
         )
         .await?;
         let mut response = Message::from_vec(&raw)?;

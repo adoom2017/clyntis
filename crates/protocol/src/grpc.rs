@@ -223,6 +223,29 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<BoxStream>>,
 {
+    let tls = tls.map(|(config, clock)| (config, crate::tls::TlsExtras::default(), clock));
+    connect_lazy_with_extras(endpoint, authority, options, tls, transport_identity, dial).await
+}
+
+/// Acquires a pooled HTTP/2 connection before invoking `dial()`, applying
+/// `TlsExtras` (pinning, custom CA, ECH) inside the handshake timeout while
+/// preserving `:scheme: https` on TLS/REALITY connections.
+pub async fn connect_lazy_with_extras<F, Fut>(
+    endpoint: &str,
+    authority: &str,
+    options: &clyntis_config::GrpcOptions,
+    tls: Option<(
+        crate::tls::TlsConnectConfig,
+        crate::tls::TlsExtras,
+        Arc<crate::tls::Clock>,
+    )>,
+    transport_identity: &str,
+    dial: F,
+) -> Result<GrpcStream>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<BoxStream>>,
+{
     let secure = tls.is_some();
     let effective_auth = effective_authority(authority, options);
     let pool_key = key(
@@ -252,9 +275,9 @@ where
         let dial_fn = dial.take().expect("gRPC transport dialer invoked once");
         let mut stream = dial_fn().await?;
         let (sender, mut connection) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            if let Some((config, clock)) = tls.as_ref() {
+            if let Some((config, extras, clock)) = tls.as_ref() {
                 stream = crate::tls::SecureConnector::new(clock.clone())
-                    .connect(stream, config)
+                    .connect_with_extras(stream, config, extras)
                     .await?;
             }
             let mut builder = h2::client::Builder::new();
