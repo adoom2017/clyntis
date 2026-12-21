@@ -7,7 +7,7 @@ use hickory_proto::{
     rr::{
         DNSClass, Name, RData, Record, RecordType,
         rdata::{
-            A, AAAA,
+            A, AAAA, PTR,
             opt::{ClientSubnet, EdnsCode, EdnsOption},
         },
     },
@@ -663,10 +663,12 @@ impl<T> ConnPool<T> {
         None
     }
 
+    #[cfg(test)]
     fn pop(&self, key: &str) -> Option<T> {
         self.pop_at(key, Instant::now())
     }
 
+    #[cfg(test)]
     fn pop_at(&self, key: &str, now: Instant) -> Option<T> {
         let mut expired = Vec::new();
         let conn = {
@@ -795,6 +797,7 @@ pub struct Resolver {
     doh_pool: Arc<ConnPool<DohConn>>,
     dot_pool: Arc<ConnPool<clyntis_protocol::BoxStream>>,
     tailnet: RwLock<Option<TailnetNames>>,
+    route_direct: Arc<RwLock<Option<RouteDirectFn>>>,
     adblock: RwLock<Option<Arc<crate::adblock::Filter>>>,
     /// Kept across resource refreshes so counts survive list updates.
     pub(crate) adblock_stats: Arc<crate::adblock::Stats>,
@@ -802,6 +805,10 @@ pub struct Resolver {
 }
 /// MagicDNS names of the running Tailscale proxies.
 pub type TailnetNames = Arc<dyn Fn(&str) -> Option<IpAddr> + Send + Sync>;
+/// Optional route classifier used when `dns.respect-rules` is enabled.
+/// Returns `Some(true)` if the domain routes `DIRECT`, `Some(false)` if it
+/// routes via a proxy, or `None` if undecided.
+pub type RouteDirectFn = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 #[derive(Clone, Default)]
 struct DnsPolicy {
     hosts: HashMap<String, clyntis_config::Strings>,
@@ -964,6 +971,7 @@ impl Resolver {
             doh_pool: Arc::new(ConnPool::default()),
             dot_pool: Arc::new(ConnPool::default()),
             tailnet: RwLock::new(None),
+            route_direct: Arc::new(RwLock::new(None)),
             adblock: RwLock::new(None),
             adblock_stats: Default::default(),
             configured: AtomicBool::new(false),
@@ -990,6 +998,7 @@ impl Resolver {
             doh_pool: Arc::clone(&self.doh_pool),
             dot_pool: Arc::clone(&self.dot_pool),
             tailnet: RwLock::new(None),
+            route_direct: Arc::clone(&self.route_direct),
             adblock: RwLock::new(None),
             adblock_stats: Arc::clone(&self.adblock_stats),
             configured: AtomicBool::new(self.configured.load(Ordering::Relaxed)),
@@ -1135,6 +1144,17 @@ impl Resolver {
     /// keep the domain for rules.
     pub fn set_tailnet_names(&self, names: Option<TailnetNames>) {
         *self.tailnet.write().unwrap() = names;
+    }
+    /// Installs a route classifier for `dns.respect-rules` resolution.
+    pub fn set_route_direct_fn(&self, f: RouteDirectFn) {
+        *self.route_direct.write().unwrap() = Some(f);
+    }
+    fn has_route_direct_fn(&self) -> bool {
+        self.route_direct.read().unwrap().is_some()
+    }
+    fn classify_route_direct(&self, host: &str) -> Option<bool> {
+        let classifier = self.route_direct.read().unwrap().clone()?;
+        classifier(host)
     }
     pub(crate) fn adblock(&self) -> Option<Arc<crate::adblock::Filter>> {
         self.adblock.read().unwrap().clone()
@@ -1354,7 +1374,9 @@ impl Resolver {
         self.cache.lock().unwrap().entries.len()
     }
     pub async fn lookup(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-        let scope = if self.config.direct_nameserver.is_empty() {
+        let scope = if (self.config.respect_rules && self.has_route_direct_fn())
+            || self.config.direct_nameserver.is_empty()
+        {
             LookupScope::Default
         } else {
             LookupScope::Direct
@@ -1728,6 +1750,24 @@ impl Resolver {
         let host = Self::query_host(request);
         if let Some(servers) = self.policy_servers_for(&host) {
             return self.exchange_policy(&host, &servers, request).await;
+        }
+        if self.config.respect_rules
+            && let Some(is_direct) = self.classify_route_direct(&host)
+        {
+            if is_direct {
+                let servers = if self.config.direct_nameserver.is_empty() {
+                    &self.config.nameserver
+                } else {
+                    &self.config.direct_nameserver
+                };
+                return self.race(servers, request).await;
+            }
+            let servers = if self.config.fallback.is_empty() {
+                &self.config.nameserver
+            } else {
+                &self.config.fallback
+            };
+            return self.race(servers, request).await;
         }
         if self.config.fallback.is_empty() {
             return self.race(&self.config.nameserver, request).await;
@@ -2392,30 +2432,69 @@ impl Resolver {
         server: &str,
         request: &Message,
         pooled_timeout: Duration,
-        connect: F,
+        mut connect: F,
     ) -> Result<Message>
     where
-        F: FnOnce() -> Fut,
+        F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<clyntis_protocol::BoxStream>>,
     {
         let mut pooled_attempts = 0usize;
-        while pooled_attempts < MAX_POOLED_CONNS_PER_KEY {
-            let Some(mut stream) = pool.pop(server) else {
-                break;
-            };
-            pooled_attempts += 1;
-            match tokio::time::timeout(
-                pooled_timeout,
-                Self::exchange_stream_ref(&mut stream, request),
-            )
-            .await
-            {
-                Ok(Ok(response)) => {
-                    pool.push(server, stream);
-                    return Ok(response);
+        let mut allow_pooled = true;
+        while allow_pooled && pooled_attempts < MAX_POOLED_CONNS_PER_KEY {
+            match pool.pop_or_enter_handshake(server) {
+                AcquireConn::Conn(mut stream) => {
+                    pooled_attempts += 1;
+                    match tokio::time::timeout(
+                        pooled_timeout,
+                        Self::exchange_stream_ref(&mut stream, request),
+                    )
+                    .await
+                    {
+                        Ok(Ok(response)) => {
+                            pool.push(server, stream);
+                            return Ok(response);
+                        }
+                        Ok(Err(_)) => {
+                            // Fast failure on a stale pooled socket; drop and try next.
+                        }
+                        Err(_) => {
+                            // Half-open/hung pooled socket timed out; drop it and dial fresh
+                            // immediately without draining other potentially dead entries.
+                            allow_pooled = false;
+                        }
+                    }
                 }
-                Ok(Err(_)) => {}
-                Err(_) => break,
+                AcquireConn::Lead(guard) => {
+                    let mut stream = match connect().await {
+                        Ok(stream) => stream,
+                        Err(err) => {
+                            guard.finish_err(&err);
+                            return Err(err);
+                        }
+                    };
+                    match Self::exchange_stream_ref(&mut stream, request).await {
+                        Ok(response) => {
+                            pool.push(server, stream);
+                            guard.finish_ok();
+                            return Ok(response);
+                        }
+                        Err(err) => {
+                            guard.finish_ok();
+                            return Err(err);
+                        }
+                    }
+                }
+                AcquireConn::Wait(mut rx) => loop {
+                    if let Some(res) = rx.borrow_and_update().as_ref() {
+                        match res {
+                            Ok(()) => break,
+                            Err(err) => anyhow::bail!("{err}"),
+                        }
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                },
             }
         }
         let mut stream = connect().await?;
@@ -2644,6 +2723,31 @@ impl Resolver {
         }
         if self.config.enhanced_mode == "fake-ip"
             && query.query_class() == DNSClass::IN
+            && query.query_type() == RecordType::PTR
+            && let Some(ip) = parse_reverse_ptr(&host)
+            && self.is_fake_ip(ip)
+        {
+            if let Some(domain) = self.original(ip) {
+                match absolute_name(&domain) {
+                    Ok(target) => {
+                        response.add_answer(Record::from_rdata(
+                            query.name().clone(),
+                            60,
+                            RData::PTR(PTR(target)),
+                        ));
+                    }
+                    Err(_) => {
+                        response.set_response_code(ResponseCode::ServFail);
+                    }
+                }
+            } else {
+                response.set_response_code(ResponseCode::NXDomain);
+            }
+            echo_edns(&request, &mut response);
+            return Ok(response.to_vec()?);
+        }
+        if self.config.enhanced_mode == "fake-ip"
+            && query.query_class() == DNSClass::IN
             && !self.is_fake_ip_excluded(&host)
         {
             // Return NODATA for HTTPS/SVCB in fake-ip mode so clients do not
@@ -2758,6 +2862,47 @@ fn parse_doh3_server(server: &str) -> Result<(Target, String, String)> {
         .to_owned();
     Ok((target, authority, path))
 }
+fn parse_reverse_ptr(host: &str) -> Option<IpAddr> {
+    if let Some(prefix) = host.strip_suffix(".in-addr.arpa") {
+        let mut parts = prefix.split('.');
+        let d = parts.next()?;
+        let c = parts.next()?;
+        let b = parts.next()?;
+        let a = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let parse_octet = |s: &str| -> Option<u8> {
+            (!s.is_empty() && s.bytes().all(|ch| ch.is_ascii_digit()))
+                .then(|| s.parse::<u8>().ok())
+                .flatten()
+        };
+        return Some(IpAddr::V4(std::net::Ipv4Addr::new(
+            parse_octet(a)?,
+            parse_octet(b)?,
+            parse_octet(c)?,
+            parse_octet(d)?,
+        )));
+    }
+    if let Some(prefix) = host.strip_suffix(".ip6.arpa") {
+        let mut bits = 0u128;
+        let mut count = 0usize;
+        for label in prefix.split('.') {
+            if count >= 32 || label.len() != 1 {
+                return None;
+            }
+            let nibble = (label.as_bytes()[0] as char).to_digit(16)? as u128;
+            bits |= nibble << (count * 4);
+            count += 1;
+        }
+        if count != 32 {
+            return None;
+        }
+        return Some(IpAddr::V6(std::net::Ipv6Addr::from(bits)));
+    }
+    None
+}
+
 fn absolute_name(host: &str) -> Result<Name> {
     let mut name = Name::from_ascii(host)?;
     // Wire names are always absolute; keep the original question equivalent

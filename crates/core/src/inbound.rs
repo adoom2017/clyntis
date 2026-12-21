@@ -30,7 +30,9 @@ const SOCKS_UDP_SEND_TIMEOUT: Duration = Duration::from_secs(20);
 const SOCKS_UDP_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const SOCKS_UDP_MAX_FLOWS: usize = 256;
 const SOCKS_UDP_FLOW_QUEUE: usize = 64;
+const MAX_SOCKS4_FIELD_BYTES: usize = 512;
 const MIN_DNS_UDP_PAYLOAD: usize = 512;
+const DNS_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -96,12 +98,113 @@ pub async fn serve(core: Arc<Core>, listener: TcpListener, kind: Kind) {
 }
 async fn handle(core: Arc<Core>, stream: TcpStream, peer: SocketAddr, kind: Kind) -> Result<()> {
     let mut first = [0];
-    tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first)).await??;
-    let socks = matches!(kind, Kind::Socks) || (matches!(kind, Kind::Mixed) && first[0] == 5);
-    if socks {
-        socks_connection(core, stream, peer).await
-    } else {
-        http_connection(core, stream, peer).await
+    let n = tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first)).await??;
+    if n == 0 {
+        return Ok(());
+    }
+    match kind {
+        Kind::Socks if first[0] == 4 => socks4_connection(core, stream, peer).await,
+        Kind::Socks => socks_connection(core, stream, peer).await,
+        Kind::Mixed if first[0] == 4 => socks4_connection(core, stream, peer).await,
+        Kind::Mixed if first[0] == 5 => socks_connection(core, stream, peer).await,
+        Kind::Mixed | Kind::Http => http_connection(core, stream, peer).await,
+    }
+}
+
+async fn read_null_terminated<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    max_len: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let b = stream.read_u8().await?;
+        if b == 0 {
+            return Ok(out);
+        }
+        ensure!(out.len() < max_len, "SOCKS4 field exceeds maximum length");
+        out.push(b);
+    }
+}
+
+async fn socks4_connection(core: Arc<Core>, mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
+    let handshake = async {
+        ensure!(stream.read_u8().await? == 4, "SOCKS4 version");
+        let cmd = stream.read_u8().await?;
+        let port = stream.read_u16().await?;
+        let mut dstip = [0u8; 4];
+        stream.read_exact(&mut dstip).await?;
+        let userid = read_null_terminated(&mut stream, MAX_SOCKS4_FIELD_BYTES).await?;
+        let is_socks4a = dstip[0] == 0 && dstip[1] == 0 && dstip[2] == 0 && dstip[3] != 0;
+        let host = if is_socks4a {
+            let raw = read_null_terminated(&mut stream, MAX_SOCKS4_FIELD_BYTES).await?;
+            ensure!(!raw.is_empty(), "empty SOCKS4a domain");
+            String::from_utf8(raw).context("invalid UTF-8 in SOCKS4a domain")?
+        } else {
+            Ipv4Addr::from(dstip).to_string()
+        };
+        Ok::<_, anyhow::Error>((cmd, port, dstip, userid, host))
+    };
+    let (cmd, port, dstip, userid, host) =
+        match tokio::time::timeout(Duration::from_secs(10), handshake).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                let _ = stream.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]).await;
+                return Err(err);
+            }
+            Err(elapsed) => {
+                let _ = stream.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]).await;
+                return Err(elapsed.into());
+            }
+        };
+    let reply = |code: u8| {
+        let p = port.to_be_bytes();
+        [
+            0x00, code, p[0], p[1], dstip[0], dstip[1], dstip[2], dstip[3],
+        ]
+    };
+    if !core.config.authentication.is_empty() {
+        let valid = core.config.authentication.iter().any(|auth| {
+            auth.split_once(':')
+                .is_some_and(|(u, p)| u.as_bytes() == userid.as_slice() && p.is_empty())
+        });
+        if !valid {
+            let _ = stream.write_all(&reply(0x5B)).await;
+            anyhow::bail!("SOCKS4 authentication rejected");
+        }
+    }
+    if cmd != 1 {
+        let _ = stream.write_all(&reply(0x5B)).await;
+        anyhow::bail!("SOCKS4 command unsupported: {cmd}");
+    }
+    let target = match Target::new(host, port) {
+        Ok(target) => target,
+        Err(err) => {
+            let _ = stream.write_all(&reply(0x5B)).await;
+            return Err(err);
+        }
+    };
+    if core.inspects(&target) {
+        stream.write_all(&reply(0x5A)).await?;
+        return core.inspect_tcp(stream, target, peer.to_string()).await;
+    }
+    if core.wants_sniff(&core.restore_target(&target)) {
+        stream.write_all(&reply(0x5A)).await?;
+        let (route, destination, prefix) = core.sniff_target(&mut stream, &target).await?;
+        let (mut outbound, name) = core
+            .dial_sniffed(&route, &destination, &target, &peer.to_string())
+            .await?;
+        outbound.write_all(&prefix).await?;
+        return core.relay(Box::new(stream), route, outbound, name).await;
+    }
+    match core.dial_logged(&target, None, &peer.to_string()).await {
+        Ok((outbound, name)) => {
+            stream.write_all(&reply(0x5A)).await?;
+            core.relay(Box::new(stream), target, outbound, name).await
+        }
+        Err(e) => {
+            let _ = stream.write_all(&reply(0x5B)).await;
+            Err(e)
+        }
     }
 }
 #[derive(Debug)]
@@ -1324,6 +1427,58 @@ pub async fn dns_tcp(core: Arc<Core>, listener: TcpListener) {
 pub async fn dns_tcp_local(core: Arc<Core>, listener: TcpListener, local_ip: std::net::IpAddr) {
     dns_tcp_inner(core, listener, Some(local_ip)).await;
 }
+fn dns_tcp_frame_len(reply: &[u8]) -> Result<u16> {
+    u16::try_from(reply.len()).context("DNS TCP response exceeds 65535-byte wire framing limit")
+}
+
+async fn serve_dns_tcp_stream(
+    core: Arc<Core>,
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    idle_timeout: Duration,
+) {
+    for _ in 0..100 {
+        let query_step = async {
+            let n = match stream.read_u16().await {
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok::<_, anyhow::Error>(false);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let mut bytes = vec![0; n as usize];
+            stream.read_exact(&mut bytes).await?;
+            let reply = core.resolver.answer(&bytes).await?;
+            let frame_len = dns_tcp_frame_len(&reply)?;
+            tracing::debug!(
+                %peer,
+                request_bytes = bytes.len(),
+                response_bytes = reply.len(),
+                "DNS TCP query answered"
+            );
+            stream.write_u16(frame_len).await?;
+            stream.write_all(&reply).await?;
+            Ok(true)
+        };
+        let step = tokio::select! {
+            _ = core.stop.cancelled() => break,
+            res = tokio::time::timeout(idle_timeout, query_step) => res,
+        };
+        match step {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => break,
+            Ok(Err(error)) => {
+                tracing::debug!(%peer, %error, "DNS TCP query failed");
+                break;
+            }
+            Err(_) => {
+                tracing::debug!(%peer, "DNS TCP connection timed out");
+                break;
+            }
+        }
+    }
+}
+
 async fn dns_tcp_inner(core: Arc<Core>, listener: TcpListener, local_ip: Option<std::net::IpAddr>) {
     let mut tasks = JoinSet::new();
     let mut warned = Throttle::new();
@@ -1332,7 +1487,7 @@ async fn dns_tcp_inner(core: Arc<Core>, listener: TcpListener, local_ip: Option<
             _ = core.stop.cancelled() => break,
             _ = tasks.join_next(), if !tasks.is_empty() => {},
             accepted = listener.accept() => {
-                let (mut stream, peer) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => { accept_failed(&mut warned, "DNS TCP", &error).await; continue; }
                 };
@@ -1340,23 +1495,7 @@ async fn dns_tcp_inner(core: Arc<Core>, listener: TcpListener, local_ip: Option<
                 if tasks.len() >= 256 { continue; }
                 let core = core.clone();
                 tasks.spawn(async move {
-                    let run = async {
-                        for _ in 0..100 {
-                            let n = stream.read_u16().await?;
-                            let mut bytes = vec![0; n as usize];
-                            stream.read_exact(&mut bytes).await?;
-                            let reply = core.resolver.answer(&bytes).await?;
-                            tracing::debug!(%peer, request_bytes = bytes.len(), response_bytes = reply.len(), "DNS TCP query answered");
-                            stream.write_u16(reply.len() as u16).await?;
-                            stream.write_all(&reply).await?;
-                        }
-                        Ok::<_, anyhow::Error>(())
-                    };
-                    match tokio::time::timeout(Duration::from_secs(30), run).await {
-                        Ok(Err(error)) => tracing::debug!(%peer, %error, "DNS TCP query failed"),
-                        Err(_) => tracing::debug!(%peer, "DNS TCP connection timed out"),
-                        Ok(Ok(())) => {},
-                    }
+                    serve_dns_tcp_stream(core, stream, peer, DNS_TCP_IDLE_TIMEOUT).await;
                 });
             }
         }
@@ -2183,6 +2322,132 @@ mod tests {
         assert!(!msg.truncated());
         assert_eq!(msg.answers().len(), 9);
 
+        core.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn mixed_port_supports_socks4_ipv4_and_socks4a_domain() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let core = direct_core("hosts:\n  socks4a.local: 127.0.0.1\nrules:\n- MATCH,DIRECT\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mixed_addr = listener.local_addr().unwrap();
+        let server_core = core.clone();
+        tokio::spawn(async move {
+            serve(server_core, listener, Kind::Mixed).await;
+        });
+
+        // 1. SOCKS4 (IPv4 127.0.0.1)
+        let mut c4 = TcpStream::connect(mixed_addr).await.unwrap();
+        let mut req4 = vec![0x04, 0x01];
+        req4.extend_from_slice(&echo_addr.port().to_be_bytes());
+        req4.extend_from_slice(&[127, 0, 0, 1]);
+        req4.extend_from_slice(b"alice\0");
+        c4.write_all(&req4).await.unwrap();
+        let mut resp4 = [0u8; 8];
+        c4.read_exact(&mut resp4).await.unwrap();
+        assert_eq!(resp4[0], 0x00);
+        assert_eq!(resp4[1], 0x5A);
+        assert_eq!(&resp4[2..4], &echo_addr.port().to_be_bytes());
+        assert_eq!(&resp4[4..8], &[127, 0, 0, 1]);
+        c4.write_all(b"ping-v4").await.unwrap();
+        let mut echoed = [0u8; 7];
+        c4.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping-v4");
+        drop(c4);
+
+        // 2. SOCKS4a (IP 0.0.0.1 + null-terminated domain `socks4a.local`)
+        let mut c4a = TcpStream::connect(mixed_addr).await.unwrap();
+        let mut req4a = vec![0x04, 0x01];
+        req4a.extend_from_slice(&echo_addr.port().to_be_bytes());
+        req4a.extend_from_slice(&[0, 0, 0, 1]);
+        req4a.extend_from_slice(b"\0"); // empty userid
+        req4a.extend_from_slice(b"socks4a.local\0");
+        c4a.write_all(&req4a).await.unwrap();
+        let mut resp4a = [0u8; 8];
+        c4a.read_exact(&mut resp4a).await.unwrap();
+        assert_eq!(resp4a[0], 0x00);
+        assert_eq!(resp4a[1], 0x5A);
+        c4a.write_all(b"ping-4a").await.unwrap();
+        let mut echoed4a = [0u8; 7];
+        c4a.read_exact(&mut echoed4a).await.unwrap();
+        assert_eq!(&echoed4a, b"ping-4a");
+        drop(c4a);
+
+        // 3. Unsupported command (BIND = 0x02) -> 0x00 0x5B rejected
+        let mut bad = TcpStream::connect(mixed_addr).await.unwrap();
+        let mut req_bad = vec![0x04, 0x02];
+        req_bad.extend_from_slice(&echo_addr.port().to_be_bytes());
+        req_bad.extend_from_slice(&[127, 0, 0, 1]);
+        req_bad.push(0);
+        bad.write_all(&req_bad).await.unwrap();
+        let mut resp_bad = [0u8; 8];
+        bad.read_exact(&mut resp_bad).await.unwrap();
+        assert_eq!(resp_bad[0], 0x00);
+        assert_eq!(resp_bad[1], 0x5B);
+
+        core.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_idle_timeout_resets_per_query_and_guards_reply_length() {
+        // 1. Frame length guard rejects responses exceeding u16::MAX instead of truncating.
+        assert_eq!(
+            dns_tcp_frame_len(&vec![0u8; u16::MAX as usize]).unwrap(),
+            u16::MAX
+        );
+        assert!(dns_tcp_frame_len(&vec![0u8; u16::MAX as usize + 1]).is_err());
+
+        // 2. Per-query idle timeout resets between queries on a persistent DNS-over-TCP connection.
+        let core = direct_core("hosts:\n  keep.test: 192.0.2.55\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let idle = Duration::from_millis(120);
+        let server_core = core.clone();
+        let srv = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            serve_dns_tcp_stream(server_core, stream, peer, idle).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut msg = Message::new();
+        msg.set_id(0x1234)
+            .set_message_type(MessageType::Query)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true);
+        msg.add_query(Query::query(
+            Name::from_str("keep.test.").unwrap(),
+            RecordType::A,
+        ));
+        let q = msg.to_vec().unwrap();
+        // Send 3 queries spaced 60ms apart (~180ms total > 120ms idle timeout): all must succeed.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            client.write_u16(q.len() as u16).await.unwrap();
+            client.write_all(&q).await.unwrap();
+            let resp_len = client.read_u16().await.unwrap() as usize;
+            let mut resp = vec![0u8; resp_len];
+            client.read_exact(&mut resp).await.unwrap();
+            let parsed = Message::from_vec(&resp).unwrap();
+            assert_eq!(parsed.id(), 0x1234);
+        }
+
+        // Now go idle past 120ms: server must close the connection cleanly.
+        tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("idle DNS TCP connection should time out")
+            .unwrap();
         core.stop.cancel();
     }
 }

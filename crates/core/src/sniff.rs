@@ -44,6 +44,40 @@ fn valid_host(host: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.')
         && !host.contains("..")
+        && host
+            .trim_end_matches('.')
+            .parse::<std::net::IpAddr>()
+            .is_err()
+}
+
+const HTTP_METHODS: &[&[u8]] = &[
+    b"GET ",
+    b"POST ",
+    b"PUT ",
+    b"DELETE ",
+    b"HEAD ",
+    b"OPTIONS ",
+    b"PATCH ",
+    b"CONNECT ",
+    b"TRACE ",
+];
+
+fn could_be_tls_client_hello(buf: &[u8]) -> bool {
+    buf.is_empty() || matches!(parse_client_hello(buf), ClientHelloStatus::Incomplete)
+}
+
+fn could_be_http_request(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    let method_matches = HTTP_METHODS.iter().any(|m| {
+        let len = buf.len().min(m.len());
+        buf[..len] == m[..len]
+    });
+    if !method_matches {
+        return false;
+    }
+    !buf.windows(4).any(|w| w == b"\r\n\r\n")
 }
 fn parse_sni(mut value: &[u8]) -> Option<String> {
     let n = length(&mut value)?;
@@ -862,6 +896,17 @@ impl crate::Core {
             return Ok((route, destination, prefix));
         }
         let s = &self.config.sniffer;
+        let want_tls = stale
+            || s.sniff
+                .get("TLS")
+                .is_some_and(|p| p.ports.iter().any(|r| r.contains(target.port)));
+        let want_http = stale
+            || s.sniff
+                .get("HTTP")
+                .is_some_and(|p| p.ports.iter().any(|r| r.contains(target.port)));
+        if !want_tls && !want_http {
+            return Ok((route, destination, prefix));
+        }
         let _ = tokio::time::timeout(Duration::from_millis(300), async {
             loop {
                 prefix.reserve(4096);
@@ -877,7 +922,9 @@ impl crate::Core {
                         destination = route.clone();
                         return Ok::<_, std::io::Error>(());
                     }
-                    if prefix.len() >= 32768 {
+                    if prefix.len() >= MAX_CLIENT_HELLO
+                        || !(could_be_tls_client_hello(&prefix) || could_be_http_request(&prefix))
+                    {
                         break;
                     }
                     continue;
@@ -902,8 +949,8 @@ impl crate::Core {
                     }
                 }
                 if prefix.len() >= MAX_CLIENT_HELLO
-                    || (prefix.first() == Some(&22)
-                        && !matches!(parse_client_hello(&prefix), ClientHelloStatus::Incomplete))
+                    || !((want_tls && could_be_tls_client_hello(&prefix))
+                        || (want_http && could_be_http_request(&prefix)))
                 {
                     break;
                 }
@@ -1545,5 +1592,92 @@ pub(crate) mod tests {
         }
         assert!(reassembler.buffered_len() <= MAX_QUIC_CRYPTO_BUFFER);
         assert!(reassembler.pending.len() <= MAX_QUIC_PENDING_SEGMENTS);
+    }
+
+    #[test]
+    fn valid_host_rejects_ip_literals_in_sni_and_http() {
+        assert!(valid_host("example.com"));
+        assert!(valid_host("sub-1.example.test"));
+        assert!(!valid_host("1.2.3.4"));
+        assert!(!valid_host("192.168.0.1"));
+        assert!(!valid_host("192.168.0.1."));
+        assert!(!valid_host("::1"));
+        assert!(!valid_host("2001:db8::1"));
+
+        let ipv4_hello = client_hello_with_alpn("1.2.3.4", &[b"http/1.1"]);
+        assert_eq!(tls(&ipv4_hello), None);
+
+        let ipv4_dot_hello = client_hello_with_alpn("192.168.1.1.", &[b"http/1.1"]);
+        assert_eq!(tls(&ipv4_dot_hello), None);
+
+        assert_eq!(
+            http(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            http(b"GET / HTTP/1.1\r\nHost: api.example.test:8080\r\n\r\n").as_deref(),
+            Some("api.example.test")
+        );
+    }
+
+    #[tokio::test]
+    async fn sniff_target_early_breaks_on_binary_protocols_without_300ms_stall() {
+        let yaml = "sniffer:\n  enable: true\n  sniff:\n    TLS: {ports: [80, 443]}\n    HTTP: {ports: [80, 443]}\n";
+        let cfg = clyntis_config::Config::parse(yaml.as_bytes()).unwrap();
+        let core =
+            crate::Core::new(cfg, std::sync::Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        let target = Target::new("203.0.113.5", 443).unwrap();
+
+        let binary_payloads: &[(&str, &[u8])] = &[
+            ("ssh", b"SSH-2.0-OpenSSH_9.6\r\n"),
+            ("redis", b"*1\r\n$4\r\nPING\r\n"),
+            ("postgres", b"\x00\x00\x00\x08\x04\xd2\x16\x2f"),
+            ("smtp", b"EHLO client.example.test\r\n"),
+            (
+                "http-no-host",
+                b"GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n",
+            ),
+        ];
+
+        for (label, payload) in binary_payloads {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            tokio::io::AsyncWriteExt::write_all(&mut client, payload)
+                .await
+                .unwrap();
+            // Keep `client` alive (no EOF) to ensure we do NOT wait out the 300ms timeout.
+            let started = std::time::Instant::now();
+            let (route, destination, prefix) =
+                core.sniff_target(&mut server, &target).await.unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(150),
+                "{label} stalled for {elapsed:?} instead of early-breaking"
+            );
+            assert_eq!(route.host, "203.0.113.5");
+            assert_eq!(destination.host, "203.0.113.5");
+            assert_eq!(prefix.as_slice(), *payload);
+            drop(client);
+        }
+
+        // Split HTTP method + headers across chunks still sniffs cleanly.
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            tokio::io::AsyncWriteExt::write_all(&mut client, b"GE")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::io::AsyncWriteExt::write_all(
+                &mut client,
+                b"T / HTTP/1.1\r\nHost: split.http.test\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            client
+        });
+        let (route, destination, prefix) = core.sniff_target(&mut server, &target).await.unwrap();
+        let _keep = writer.await.unwrap();
+        assert_eq!(route.host, "split.http.test");
+        assert_eq!(destination.host, "split.http.test");
+        assert!(prefix.starts_with(b"GET / HTTP/1.1"));
     }
 }

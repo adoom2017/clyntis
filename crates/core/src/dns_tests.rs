@@ -1938,3 +1938,492 @@ async fn clear_cache_preserves_max_bytes_and_raw_udp_ignores_mismatched_packets(
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn dot_singleflight_coalesces_cold_handshakes_and_handles_cancel_or_error() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let spawn_dot_server = |mut server: tokio::io::DuplexStream| {
+        tokio::spawn(async move {
+            loop {
+                let Ok(len) = server.read_u16().await else {
+                    break;
+                };
+                let mut req_buf = vec![0; len as usize];
+                if server.read_exact(&mut req_buf).await.is_err() {
+                    break;
+                }
+                let mut reply = Message::from_vec(&req_buf).unwrap();
+                let qname = reply.queries()[0].name().clone();
+                reply
+                    .set_message_type(MessageType::Response)
+                    .set_recursion_available(true)
+                    .add_answer(Record::from_rdata(
+                        qname,
+                        60,
+                        RData::A(A("192.0.2.66".parse().unwrap())),
+                    ));
+                let out = reply.to_vec().unwrap();
+                if server.write_u16(out.len() as u16).await.is_err() {
+                    break;
+                }
+                if server.write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        })
+    };
+
+    // 1. Concurrent cold burst on `query_dot_with` performs 1 handshake and reuses the TLS stream.
+    let pool: Arc<ConnPool<clyntis_protocol::BoxStream>> = Arc::new(ConnPool::default());
+    let server_key = "tls://dot-singleflight.test:853";
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let servers = Arc::new(Mutex::new(Vec::new()));
+    let (lead_started_tx, lead_started_rx) = tokio::sync::watch::channel(false);
+
+    let mut tasks = Vec::new();
+    for (idx, id) in [401u16, 402u16].into_iter().enumerate() {
+        let pool = Arc::clone(&pool);
+        let handshakes = Arc::clone(&handshakes);
+        let servers = Arc::clone(&servers);
+        let mut lead_started_rx = lead_started_rx.clone();
+        let lead_started_tx = lead_started_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            if idx != 0 {
+                let _ = lead_started_rx.wait_for(|v| *v).await;
+            }
+            let q = request("dot-burst.test.", id);
+            Resolver::query_dot_with(&pool, server_key, &q, POOLED_QUERY_TIMEOUT, || {
+                let handshakes = Arc::clone(&handshakes);
+                let servers = Arc::clone(&servers);
+                let lead_started_tx = lead_started_tx.clone();
+                async move {
+                    handshakes.fetch_add(1, Ordering::SeqCst);
+                    let _ = lead_started_tx.send(true);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let (client, server) = tokio::io::duplex(4096);
+                    servers.lock().unwrap().push(spawn_dot_server(server));
+                    Ok(Box::new(client) as clyntis_protocol::BoxStream)
+                }
+            })
+            .await
+            .unwrap()
+            .id()
+        }));
+    }
+    let mut ids = Vec::new();
+    for t in tasks {
+        ids.push(t.await.unwrap());
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, vec![401, 402]);
+    assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+    assert_eq!(pool.len_for(server_key), 1);
+    drop(pool);
+    let server_tasks: Vec<_> = servers.lock().unwrap().drain(..).collect();
+    for s in server_tasks {
+        s.await.unwrap();
+    }
+
+    // 2. Leader cancellation wakes waiter so waiter takes over handshake and succeeds.
+    let pool2: Arc<ConnPool<clyntis_protocol::BoxStream>> = Arc::new(ConnPool::default());
+    let key2 = "tls://dot-cancel.test:853";
+    let (cancel_ready_tx, mut cancel_ready_rx) = tokio::sync::watch::channel(false);
+    let leader = {
+        let pool2 = Arc::clone(&pool2);
+        tokio::spawn(async move {
+            let q = request("dot-cancel.test.", 403);
+            Resolver::query_dot_with(&pool2, key2, &q, POOLED_QUERY_TIMEOUT, || {
+                let tx = cancel_ready_tx.clone();
+                async move {
+                    let _ = tx.send(true);
+                    std::future::pending::<Result<clyntis_protocol::BoxStream>>().await
+                }
+            })
+            .await
+        })
+    };
+    let _ = cancel_ready_rx.wait_for(|v| *v).await;
+    let servers2 = Arc::new(Mutex::new(Vec::new()));
+    let follower = {
+        let pool2 = Arc::clone(&pool2);
+        let servers2 = Arc::clone(&servers2);
+        tokio::spawn(async move {
+            let q = request("dot-cancel.test.", 404);
+            Resolver::query_dot_with(&pool2, key2, &q, POOLED_QUERY_TIMEOUT, || {
+                let servers2 = Arc::clone(&servers2);
+                async move {
+                    let (client, server) = tokio::io::duplex(4096);
+                    servers2.lock().unwrap().push(spawn_dot_server(server));
+                    Ok(Box::new(client) as clyntis_protocol::BoxStream)
+                }
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    leader.abort();
+    let reply = tokio::time::timeout(Duration::from_secs(3), follower)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.id(), 404);
+    drop(pool2);
+    let server_tasks2: Vec<_> = servers2.lock().unwrap().drain(..).collect();
+    for s in server_tasks2 {
+        s.await.unwrap();
+    }
+
+    // 3. Leader connect error propagates to concurrent waiter without extra handshakes.
+    let pool3: Arc<ConnPool<clyntis_protocol::BoxStream>> = Arc::new(ConnPool::default());
+    let key3 = "tls://dot-fail.test:853";
+    let fail_dials = Arc::new(AtomicUsize::new(0));
+    let (err_ready_tx, err_ready_rx) = tokio::sync::watch::channel(false);
+    let mut err_tasks = Vec::new();
+    for idx in 0..2 {
+        let pool3 = Arc::clone(&pool3);
+        let fail_dials = Arc::clone(&fail_dials);
+        let mut err_ready_rx = err_ready_rx.clone();
+        let err_ready_tx = err_ready_tx.clone();
+        err_tasks.push(tokio::spawn(async move {
+            if idx != 0 {
+                let _ = err_ready_rx.wait_for(|v| *v).await;
+            }
+            let q = request("dot-fail.test.", 405 + idx as u16);
+            Resolver::query_dot_with(&pool3, key3, &q, POOLED_QUERY_TIMEOUT, || {
+                let fail_dials = Arc::clone(&fail_dials);
+                let err_ready_tx = err_ready_tx.clone();
+                async move {
+                    fail_dials.fetch_add(1, Ordering::SeqCst);
+                    let _ = err_ready_tx.send(true);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    anyhow::bail!("dot tls handshake refused")
+                }
+            })
+            .await
+        }));
+    }
+    for t in err_tasks {
+        let err = t.await.unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("dot tls handshake refused"));
+    }
+    assert_eq!(fail_dials.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn fake_ip_reverse_ptr_synthesizes_ipv4_and_ipv6_with_edns_echo() {
+    fn to_arpa(ip: IpAddr) -> String {
+        match ip {
+            IpAddr::V4(v4) => {
+                let [a, b, c, d] = v4.octets();
+                format!("{d}.{c}.{b}.{a}.in-addr.arpa.")
+            }
+            IpAddr::V6(v6) => {
+                let mut labels = Vec::with_capacity(32);
+                for byte in v6.octets().into_iter().rev() {
+                    labels.push(format!("{:x}", byte & 0x0f));
+                    labels.push(format!("{:x}", byte >> 4));
+                }
+                format!("{}.ip6.arpa.", labels.join("."))
+            }
+        }
+    }
+
+    // 1. Unit checks for reverse ARPA parser.
+    assert_eq!(
+        parse_reverse_ptr("4.0.18.198.in-addr.arpa"),
+        Some("198.18.0.4".parse().unwrap())
+    );
+    assert_eq!(
+        parse_reverse_ptr(
+            "4.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.6.7.8.9.a.b.c.d.e.f.d.f.ip6.arpa"
+        ),
+        Some("fdfe:dcba:9876::4".parse().unwrap())
+    );
+    assert_eq!(parse_reverse_ptr("1.2.3.in-addr.arpa"), None);
+    assert_eq!(parse_reverse_ptr("1.2.3.4.5.in-addr.arpa"), None);
+    assert_eq!(parse_reverse_ptr("zz.0.18.198.in-addr.arpa"), None);
+    assert_eq!(parse_reverse_ptr("4.0.ip6.arpa"), None);
+    assert_eq!(parse_reverse_ptr("example.com"), None);
+
+    // 2. End-to-end PTR synthesis via Resolver::answer() with upstream hit counter.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = udp.local_addr().unwrap().to_string();
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let upstream_hits_srv = Arc::clone(&upstream_hits);
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
+                upstream_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reply = Message::from_vec(&buf[..n]).unwrap();
+                let qname = reply.queries()[0].name().clone();
+                reply
+                    .set_message_type(MessageType::Response)
+                    .set_recursion_available(true)
+                    .add_answer(Record::from_rdata(
+                        qname,
+                        60,
+                        RData::PTR(PTR(Name::from_ascii("dns.google.").unwrap())),
+                    ));
+                udp.send_to(&reply.to_vec().unwrap(), peer).await.unwrap();
+            }
+        }));
+
+        let resolver = Resolver::new(
+            Dns {
+                enhanced_mode: "fake-ip".into(),
+                nameserver: vec![upstream_addr],
+                // Even in whitelist mode where *.arpa is not whitelisted,
+                // mapped Fake-IP PTRs must still resolve locally.
+                fake_ip_filter_mode: clyntis_config::FakeIpFilterMode::Whitelist,
+                fake_ip_filter: vec!["*.example.test".into()],
+                ipv6: true,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+
+        let ip4 = resolver.fake_address("api.example.test", false).unwrap();
+        let ip6 = resolver.fake_address("v6.example.test", true).unwrap();
+
+        let query_ptr = |arpa: String, id: u16, with_edns: bool| {
+            let mut msg = Message::new();
+            msg.set_id(id)
+                .set_recursion_desired(true)
+                .add_query(Query::query(
+                    Name::from_ascii(&arpa).unwrap(),
+                    RecordType::PTR,
+                ));
+            if with_edns {
+                let mut edns = Edns::new();
+                edns.set_max_payload(4096);
+                msg.set_edns(edns);
+            }
+            msg.to_vec().unwrap()
+        };
+
+        // IPv4 mapped Fake-IP PTR without EDNS0 -> PTR api.example.test., no OPT, 0 upstream hits.
+        let r4_raw = resolver
+            .answer(&query_ptr(to_arpa(ip4), 11, false))
+            .await
+            .unwrap();
+        let r4 = Message::from_vec(&r4_raw).unwrap();
+        assert_eq!(r4.id(), 11);
+        assert_eq!(r4.response_code(), ResponseCode::NoError);
+        assert!(r4.extensions().is_none());
+        assert_eq!(
+            r4.answers()[0].data(),
+            &RData::PTR(PTR(Name::from_ascii("api.example.test.").unwrap()))
+        );
+
+        // IPv6 mapped Fake-IP PTR WITH EDNS0 -> PTR v6.example.test., OPT echoed, 0 upstream hits.
+        let r6_raw = resolver
+            .answer(&query_ptr(to_arpa(ip6), 12, true))
+            .await
+            .unwrap();
+        let r6 = Message::from_vec(&r6_raw).unwrap();
+        assert_eq!(r6.id(), 12);
+        assert_eq!(r6.response_code(), ResponseCode::NoError);
+        assert_eq!(
+            r6.extensions().as_ref().map(Edns::max_payload),
+            Some(EDNS0_UDP_PAYLOAD)
+        );
+        assert_eq!(
+            r6.answers()[0].data(),
+            &RData::PTR(PTR(Name::from_ascii("v6.example.test.").unwrap()))
+        );
+
+        // Unmapped Fake-IP PTR -> NXDomain locally, 0 upstream hits.
+        let unmapped_raw = resolver
+            .answer(&query_ptr(
+                to_arpa("198.18.99.99".parse().unwrap()),
+                13,
+                true,
+            ))
+            .await
+            .unwrap();
+        let unmapped = Message::from_vec(&unmapped_raw).unwrap();
+        assert_eq!(unmapped.response_code(), ResponseCode::NXDomain);
+        assert!(unmapped.extensions().is_some());
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
+        // Non-Fake-IP PTR (8.8.8.8) -> forwarded upstream as normal.
+        let public_raw = resolver
+            .answer(&query_ptr(to_arpa("8.8.8.8".parse().unwrap()), 14, false))
+            .await
+            .unwrap();
+        let public = Message::from_vec(&public_raw).unwrap();
+        assert_eq!(public.response_code(), ResponseCode::NoError);
+        assert_eq!(
+            public.answers()[0].data(),
+            &RData::PTR(PTR(Name::from_ascii("dns.google.").unwrap()))
+        );
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn respect_rules_routes_direct_and_proxy_queries_via_classifier() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let primary_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_udp.local_addr().unwrap().to_string();
+        let _primary_srv = serve(
+            primary_udp,
+            ResponseCode::NoError,
+            Duration::ZERO,
+            Some("192.0.2.1"),
+            true,
+        );
+
+        let direct_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_udp.local_addr().unwrap().to_string();
+        let _direct_srv = serve(
+            direct_udp,
+            ResponseCode::NoError,
+            Duration::ZERO,
+            Some("192.0.2.2"),
+            true,
+        );
+
+        let fallback_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_udp.local_addr().unwrap().to_string();
+        let _fallback_srv = serve(
+            fallback_udp,
+            ResponseCode::NoError,
+            Duration::ZERO,
+            Some("192.0.2.3"),
+            true,
+        );
+
+        let classifier: RouteDirectFn = Arc::new(|host: &str| match host {
+            "direct.example" => Some(true),
+            "proxy.example" => Some(false),
+            _ => None,
+        });
+
+        async fn answer_ip(resolver: &Resolver, name: &str) -> std::net::Ipv4Addr {
+            let raw = resolver
+                .answer(&request(name, 77).to_vec().unwrap())
+                .await
+                .unwrap();
+            let msg = Message::from_vec(&raw).unwrap();
+            match msg.answers()[0].data() {
+                RData::A(ip) => ip.0,
+                other => panic!("unexpected rdata: {other:?}"),
+            }
+        }
+
+        // 1. respect_rules = true with direct_nameserver + fallback configured.
+        let resolver = Resolver::new(
+            Dns {
+                enhanced_mode: "redir-host".into(),
+                nameserver: vec![primary_addr.clone()],
+                direct_nameserver: vec![direct_addr.clone()],
+                fallback: vec![fallback_addr.clone()],
+                fallback_filter: clyntis_config::FallbackFilter {
+                    geoip: false,
+                    // Even though direct.example is listed here, respect_rules DIRECT skips fallback.
+                    domain: vec!["direct.example".into(), "undecided-fb.example".into()],
+                    ..Default::default()
+                },
+                respect_rules: true,
+                ipv6: false,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        resolver.set_route_direct_fn(Arc::clone(&classifier));
+
+        // DIRECT -> direct_nameserver (192.0.2.2), never triggers fallback.
+        assert_eq!(
+            answer_ip(&resolver, "direct.example.").await,
+            "192.0.2.2".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(
+            resolver.lookup("direct.example", 443).await.unwrap(),
+            vec!["192.0.2.2:443".parse::<SocketAddr>().unwrap()]
+        );
+
+        // PROXY -> fallback (192.0.2.3).
+        assert_eq!(
+            answer_ip(&resolver, "proxy.example.").await,
+            "192.0.2.3".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(
+            resolver.lookup("proxy.example", 443).await.unwrap(),
+            vec!["192.0.2.3:443".parse::<SocketAddr>().unwrap()]
+        );
+
+        // Undecided (None) -> normal nameserver + fallback_filter behavior.
+        assert_eq!(
+            answer_ip(&resolver, "undecided.example.").await,
+            "192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(
+            answer_ip(&resolver, "undecided-fb.example.").await,
+            "192.0.2.3".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+
+        // 2. respect_rules = true WITHOUT direct_nameserver: DIRECT uses nameserver, never fallback.
+        let no_direct_ns = Resolver::new(
+            Dns {
+                enhanced_mode: "redir-host".into(),
+                nameserver: vec![primary_addr.clone()],
+                fallback: vec![fallback_addr.clone()],
+                fallback_filter: clyntis_config::FallbackFilter {
+                    geoip: false,
+                    domain: vec!["direct.example".into()],
+                    ..Default::default()
+                },
+                respect_rules: true,
+                ipv6: false,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        no_direct_ns.set_route_direct_fn(Arc::clone(&classifier));
+        assert_eq!(
+            answer_ip(&no_direct_ns, "direct.example.").await,
+            "192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(
+            answer_ip(&no_direct_ns, "proxy.example.").await,
+            "192.0.2.3".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+
+        // 3. respect_rules = false ignores installed classifier.
+        let disabled = Resolver::new(
+            Dns {
+                enhanced_mode: "redir-host".into(),
+                nameserver: vec![primary_addr],
+                direct_nameserver: vec![direct_addr],
+                fallback: vec![fallback_addr],
+                fallback_filter: clyntis_config::FallbackFilter {
+                    geoip: false,
+                    domain: vec![],
+                    ..Default::default()
+                },
+                respect_rules: false,
+                ipv6: false,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        disabled.set_route_direct_fn(classifier);
+        assert_eq!(
+            answer_ip(&disabled, "proxy.example.").await,
+            "192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(
+            answer_ip(&disabled, "direct.example.").await,
+            "192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+    })
+    .await
+    .unwrap();
+}
