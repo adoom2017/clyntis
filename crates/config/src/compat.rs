@@ -180,6 +180,14 @@ pub struct GrpcOptions {
     pub grpc_service_name: String,
     pub grpc_user_agent: String,
     pub ping_interval: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "idleTimeout"
+    )]
+    pub idle_timeout: Option<u64>,
+    #[serde(default, alias = "permitWithoutStream")]
+    pub permit_without_stream: bool,
     pub max_connections: usize,
     pub min_streams: usize,
     pub max_streams: usize,
@@ -194,6 +202,8 @@ impl Default for GrpcOptions {
             grpc_service_name: "GunService".into(),
             grpc_user_agent: "grpc-go/1.36.0".into(),
             ping_interval: 0,
+            idle_timeout: None,
+            permit_without_stream: false,
             max_connections: 0,
             min_streams: 0,
             max_streams: 0,

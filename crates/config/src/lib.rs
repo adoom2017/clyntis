@@ -246,6 +246,40 @@ pub struct Proxy {
     pub recv_window_conn: Option<serde_yaml::Value>,
     #[serde(default, skip_serializing)]
     pub recv_window: Option<serde_yaml::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwnd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "udpMtu")]
+    pub udp_mtu: Option<u16>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "initialStreamReceiveWindow",
+        alias = "init-stream-receive-window",
+        alias = "initStreamReceiveWindow"
+    )]
+    pub initial_stream_receive_window: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "maxStreamReceiveWindow"
+    )]
+    pub max_stream_receive_window: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "initialConnectionReceiveWindow",
+        alias = "init-conn-receive-window",
+        alias = "initConnReceiveWindow"
+    )]
+    pub initial_connection_receive_window: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "maxConnectionReceiveWindow",
+        alias = "max-conn-receive-window",
+        alias = "maxConnReceiveWindow"
+    )]
+    pub max_connection_receive_window: Option<u64>,
     #[serde(default)]
     pub disable_mtu_discovery: bool,
     #[serde(default)]
@@ -298,6 +332,25 @@ pub struct ServeRule {
 }
 /// Local ports of the node's own outbound tailnet connections.
 pub const TAILSCALE_EPHEMERAL_PORTS: std::ops::RangeInclusive<u16> = 49152..=65000;
+impl Proxy {
+    /// Returns the proxy's primary port, deriving the first port from `ports`
+    /// for Hysteria 2 when `port` is omitted (`0`).
+    pub fn effective_port(&self) -> u16 {
+        if self.port != 0 {
+            self.port
+        } else if self.kind == ProxyKind::Hysteria2 {
+            self.ports
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| parse_ports(s).ok())
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    }
+}
 impl std::fmt::Debug for Proxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Proxy")
@@ -848,8 +901,11 @@ impl Config {
                 "duplicate/reserved proxy name: {}",
                 p.name
             );
+            let has_hy2_ports = p.kind == ProxyKind::Hysteria2
+                && p.ports.as_deref().is_some_and(|s| !s.trim().is_empty());
             ensure!(
-                p.kind == ProxyKind::Tailscale || (!p.server.is_empty() && p.port != 0),
+                p.kind == ProxyKind::Tailscale
+                    || (!p.server.is_empty() && (p.port != 0 || has_hy2_ports)),
                 "proxy {}: server/port required",
                 p.name
             );
@@ -1062,6 +1118,53 @@ impl Config {
                     for value in [&p.up, &p.down].into_iter().flatten() {
                         bandwidth(value)?;
                     }
+                    if let Some(cwnd) = p.cwnd {
+                        ensure!(cwnd > 0, "proxies[{index}].cwnd must be positive");
+                    }
+                    if let Some(mtu) = p.udp_mtu {
+                        ensure!(mtu >= 1200, "proxies[{index}].udp-mtu must be 1200..=65535");
+                    }
+                    if let Some(w) = p.initial_stream_receive_window {
+                        ensure!(
+                            w > 0,
+                            "proxies[{index}].initial-stream-receive-window must be positive"
+                        );
+                    }
+                    if let Some(w) = p.max_stream_receive_window {
+                        ensure!(
+                            w > 0,
+                            "proxies[{index}].max-stream-receive-window must be positive"
+                        );
+                    }
+                    if let (Some(init), Some(max)) =
+                        (p.initial_stream_receive_window, p.max_stream_receive_window)
+                    {
+                        ensure!(
+                            init <= max,
+                            "proxies[{index}].initial-stream-receive-window must not exceed max-stream-receive-window"
+                        );
+                    }
+                    if let Some(w) = p.initial_connection_receive_window {
+                        ensure!(
+                            w > 0,
+                            "proxies[{index}].initial-connection-receive-window must be positive"
+                        );
+                    }
+                    if let Some(w) = p.max_connection_receive_window {
+                        ensure!(
+                            w > 0,
+                            "proxies[{index}].max-connection-receive-window must be positive"
+                        );
+                    }
+                    if let (Some(init), Some(max)) = (
+                        p.initial_connection_receive_window,
+                        p.max_connection_receive_window,
+                    ) {
+                        ensure!(
+                            init <= max,
+                            "proxies[{index}].initial-connection-receive-window must not exceed max-connection-receive-window"
+                        );
+                    }
                 }
                 ProxyKind::Trojan => {
                     bail!("proxy `{}`: trojan outbound is not supported", p.name);
@@ -1069,11 +1172,8 @@ impl Config {
                 ProxyKind::Tailscale => {
                     let t = &p.tailscale;
                     if let Some(url) = &t.control_url {
-                        ensure!(
-                            url.starts_with("https://"),
-                            "proxy {}: control-url must use https://",
-                            p.name
-                        );
+                        validate_tailscale_control_url(url)
+                            .with_context(|| format!("proxy {}: invalid control-url", p.name))?;
                     }
                     if let Some(dir) = &t.state_dir {
                         // Downloaded profiles run as root in TUN mode: keep the
@@ -1299,6 +1399,14 @@ impl Config {
             "unsupported dns.enhanced-mode"
         );
         ensure!(
+            self.dns.fake_ip_range.prefix_len() <= 30,
+            "dns.fake-ip-range prefix length must be <= 30 (at least 2 usable host addresses)"
+        );
+        ensure!(
+            self.dns.fake_ip_range6.prefix_len() <= 126,
+            "dns.fake-ip-range6 prefix length must be <= 126 (at least 2 usable host addresses)"
+        );
+        ensure!(
             !self.dns.nameserver.is_empty(),
             "dns.nameserver cannot be empty"
         );
@@ -1384,6 +1492,41 @@ impl Config {
     }
 }
 
+fn validate_tailscale_control_url(url: &str) -> Result<()> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| anyhow::anyhow!("control-url must use http:// or https://"))?;
+    ensure!(
+        !url.bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()),
+        "control-url must not contain whitespace or control characters"
+    );
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let (v6, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| anyhow::anyhow!("control-url has unclosed IPv6 host"))?;
+        if !tail.is_empty() {
+            let port_str = tail
+                .strip_prefix(':')
+                .ok_or_else(|| anyhow::anyhow!("control-url has invalid host/port"))?;
+            let port: u16 = port_str.parse().context("control-url has invalid port")?;
+            ensure!(port > 0, "control-url port must be 1..65535");
+        }
+        v6
+    } else if let Some((h, port_str)) = hostport.rsplit_once(':') {
+        let port: u16 = port_str.parse().context("control-url has invalid port")?;
+        ensure!(port > 0, "control-url port must be 1..65535");
+        h
+    } else {
+        hostport
+    };
+    ensure!(!host.is_empty(), "control-url host must not be empty");
+    Ok(())
+}
+
 fn dns_upstream(value: &str) -> bool {
     !value.is_empty()
         && (!value.contains("://")
@@ -1461,10 +1604,16 @@ pub fn parse_ports(spec: &str) -> Result<Vec<u16>> {
     Ok(output)
 }
 pub fn port_list(proxy: &Proxy) -> Result<Vec<u16>> {
-    let Some(ports) = &proxy.ports else {
-        return Ok(vec![proxy.port]);
-    };
-    parse_ports(ports)
+    if let Some(ports) = proxy
+        .ports
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return parse_ports(ports);
+    }
+    ensure!(proxy.port > 0, "port must be 1..65535");
+    Ok(vec![proxy.port])
 }
 
 #[cfg(test)]
@@ -1867,6 +2016,12 @@ mod tailscale_tests {
             Config::parse(
                 b"proxies:\n  - {name: ts, type: tailscale, control-url: 'http://headscale.example'}\n"
             )
+            .is_ok()
+        );
+        assert!(
+            Config::parse(
+                b"proxies:\n  - {name: ts, type: tailscale, control-url: 'ftp://headscale.example'}\n"
+            )
             .is_err()
         );
         // The auth key never leaves through serialization.
@@ -1967,6 +2122,209 @@ mod tailscale_tests {
             assert!(
                 Config::parse(omitted_yaml.as_bytes()).is_err(),
                 "Vision without encryption and tls: false must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn hysteria2_allows_omitted_port_with_ports_and_validates_quic_tuning() {
+        let yaml = br#"
+proxies:
+  - name: hy2-hop
+    type: hysteria2
+    server: hy.example.com
+    ports: 20000-20002
+    password: secret
+    cwnd: 64
+    udp-mtu: 1200
+    initial-stream-receive-window: 8388608
+    max-stream-receive-window: 8388608
+    initial-connection-receive-window: 20971520
+    max-connection-receive-window: 20971520
+  - name: hy2-aliases
+    type: hysteria2
+    server: hy2.example.com
+    port: 0
+    ports: "443,5000-5001"
+    password: secret
+    udpMtu: 65535
+    initStreamReceiveWindow: 1024
+    maxStreamReceiveWindow: 2048
+    initConnReceiveWindow: 4096
+    maxConnReceiveWindow: 8192
+"#;
+        let cfg = Config::parse(yaml).unwrap();
+        let p0 = &cfg.proxies[0];
+        assert_eq!(p0.port, 0);
+        assert_eq!(p0.effective_port(), 20000);
+        assert_eq!(port_list(p0).unwrap(), vec![20000, 20001, 20002]);
+        assert_eq!(p0.cwnd, Some(64));
+        assert_eq!(p0.udp_mtu, Some(1200));
+        assert_eq!(p0.initial_stream_receive_window, Some(8_388_608));
+        assert_eq!(p0.max_stream_receive_window, Some(8_388_608));
+        assert_eq!(p0.initial_connection_receive_window, Some(20_971_520));
+        assert_eq!(p0.max_connection_receive_window, Some(20_971_520));
+
+        let p1 = &cfg.proxies[1];
+        assert_eq!(p1.effective_port(), 443);
+        assert_eq!(port_list(p1).unwrap(), vec![443, 5000, 5001]);
+        assert_eq!(p1.udp_mtu, Some(65535));
+        assert_eq!(p1.initial_stream_receive_window, Some(1024));
+        assert_eq!(p1.max_stream_receive_window, Some(2048));
+        assert_eq!(p1.initial_connection_receive_window, Some(4096));
+        assert_eq!(p1.max_connection_receive_window, Some(8192));
+
+        // Additional kebab/camel aliases
+        let alias_yaml = br#"
+proxies:
+  - name: hy2-kebab-short
+    type: hysteria2
+    server: hy.example.com
+    port: 443
+    password: secret
+    init-stream-receive-window: 100
+    init-conn-receive-window: 200
+    max-conn-receive-window: 400
+"#;
+        let alias_cfg = Config::parse(alias_yaml).unwrap();
+        assert_eq!(
+            alias_cfg.proxies[0].initial_stream_receive_window,
+            Some(100)
+        );
+        assert_eq!(
+            alias_cfg.proxies[0].initial_connection_receive_window,
+            Some(200)
+        );
+        assert_eq!(
+            alias_cfg.proxies[0].max_connection_receive_window,
+            Some(400)
+        );
+        // Unset tuning fields are skipped on serialization.
+        let serialized = serde_json::to_value(&alias_cfg.proxies[0]).unwrap();
+        assert!(serialized.get("cwnd").is_none());
+        assert!(serialized.get("udp-mtu").is_none());
+
+        for bad in [
+            // Missing both port and ports
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, password: pw}\n",
+            // Empty ports with omitted port
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, ports: '   ', password: pw}\n",
+            // VLESS cannot omit port even with ports
+            "proxies:\n  - {name: v, type: vless, server: a.com, ports: '443', uuid: 11111111-1111-4111-8111-111111111111}\n",
+            // Invalid QUIC bounds
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, password: pw, cwnd: 0}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, password: pw, udp-mtu: 0}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, password: pw, udp-mtu: 1199}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, password: pw, initial-stream-receive-window: 0}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, password: pw, max-stream-receive-window: 0}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, password: pw, initial-connection-receive-window: 0}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, password: pw, max-connection-receive-window: 0}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, password: pw, initial-stream-receive-window: 200, max-stream-receive-window: 100}\n",
+            "proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, password: pw, initial-connection-receive-window: 200, max-connection-receive-window: 100}\n",
+        ] {
+            assert!(Config::parse(bad.as_bytes()).is_err(), "should fail: {bad}");
+        }
+    }
+
+    #[test]
+    fn grpc_idle_timeout_and_permit_without_stream_options() {
+        let yaml = br#"
+proxies:
+  - name: g1
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    network: grpc
+    grpc-opts:
+      grpc-service-name: gun
+      idle-timeout: 15
+      permit-without-stream: true
+  - name: g2
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    network: grpc
+    grpc-opts:
+      idleTimeout: 30
+      permitWithoutStream: true
+  - name: g3
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-1111-4111-8111-111111111111
+    network: grpc
+"#;
+        let cfg = Config::parse(yaml).unwrap();
+        assert_eq!(cfg.proxies[0].grpc_opts.idle_timeout, Some(15));
+        assert!(cfg.proxies[0].grpc_opts.permit_without_stream);
+        assert_eq!(cfg.proxies[1].grpc_opts.idle_timeout, Some(30));
+        assert!(cfg.proxies[1].grpc_opts.permit_without_stream);
+        assert_eq!(cfg.proxies[2].grpc_opts.idle_timeout, None);
+        assert!(!cfg.proxies[2].grpc_opts.permit_without_stream);
+        assert!(
+            serde_json::to_value(&cfg.proxies[2].grpc_opts)
+                .unwrap()
+                .get("idle-timeout")
+                .is_none()
+        );
+
+        // Non-gRPC proxy setting grpc-opts idle-timeout or permit-without-stream must fail.
+        for bad in [
+            "proxies:\n  - {name: v, type: vless, server: a.com, port: 443, uuid: 11111111-1111-4111-8111-111111111111, grpc-opts: {idle-timeout: 10}}\n",
+            "proxies:\n  - {name: v, type: vless, server: a.com, port: 443, uuid: 11111111-1111-4111-8111-111111111111, grpc-opts: {permit-without-stream: true}}\n",
+        ] {
+            assert!(Config::parse(bad.as_bytes()).is_err(), "should fail: {bad}");
+        }
+    }
+
+    #[test]
+    fn rejects_unusable_tiny_fake_ip_ranges() {
+        assert!(Config::parse(b"dns: {fake-ip-range: 198.18.0.0/30}\n").is_ok());
+        assert!(Config::parse(b"dns: {fake-ip-range6: 'fdfe:dcba:9876::/126'}\n").is_ok());
+        for bad in [
+            "dns: {fake-ip-range: 198.18.0.0/31}\n",
+            "dns: {fake-ip-range: 198.18.0.1/32}\n",
+            "dns: {fake-ip-range6: 'fdfe:dcba:9876::/127'}\n",
+            "dns: {fake-ip-range6: 'fdfe:dcba:9876::1/128'}\n",
+        ] {
+            assert!(Config::parse(bad.as_bytes()).is_err(), "should fail: {bad}");
+        }
+    }
+
+    #[test]
+    fn tailscale_control_url_allows_http_and_https_and_rejects_invalid() {
+        for ok in [
+            "https://headscale.example",
+            "http://headscale.example",
+            "http://192.168.1.10:8080",
+            "http://192.168.1.10:8080/control",
+            "http://[::1]:8080",
+            "https://[::1]/hs",
+        ] {
+            let yaml =
+                format!("proxies:\n  - {{name: ts, type: tailscale, control-url: '{ok}'}}\n");
+            assert!(Config::parse(yaml.as_bytes()).is_ok(), "should pass: {ok}");
+        }
+        for bad in [
+            "ftp://headscale.example",
+            "headscale.example",
+            "http://",
+            "https://",
+            "http:///path",
+            "http://:8080",
+            "http://[]",
+            "http://[::1",
+            "http://headscale.example:0",
+            "http://headscale.example:notaport",
+            "http://bad host.example",
+        ] {
+            let yaml =
+                format!("proxies:\n  - {{name: ts, type: tailscale, control-url: '{bad}'}}\n");
+            assert!(
+                Config::parse(yaml.as_bytes()).is_err(),
+                "should fail: {bad}"
             );
         }
     }

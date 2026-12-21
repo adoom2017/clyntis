@@ -243,6 +243,36 @@ fn valid_fingerprint(fp: &str) -> bool {
     )
 }
 
+fn strip_ws_early_data(path: &str) -> Result<(String, Option<usize>)> {
+    let Some((base, query)) = path.split_once('?') else {
+        return Ok((path.to_owned(), None));
+    };
+    let mut kept = Vec::new();
+    let mut ed = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == "ed" {
+            let n: usize = v
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid WebSocket early-data size: {v:?}"))?;
+            ed = Some(n);
+        } else {
+            kept.push(pair);
+        }
+    }
+    let clean_base = if base.is_empty() { "/" } else { base };
+    let clean_path = if kept.is_empty() {
+        clean_base.to_owned()
+    } else {
+        format!("{clean_base}?{}", kept.join("&"))
+    };
+    Ok((clean_path, ed))
+}
+
 fn dedup_name(preferred: String, used: &mut HashSet<String>) -> String {
     let base = preferred.trim();
     let base = if base.is_empty() { "Node" } else { base };
@@ -349,8 +379,12 @@ fn parse_vless_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping, No
         .query
         .get("fp")
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| valid_fingerprint(s))
+        .filter(|s| !s.is_empty())
     {
+        ensure!(
+            valid_fingerprint(&fp),
+            "unsupported client fingerprint (fp): {fp:?}"
+        );
         map.insert(Value::from("client-fingerprint"), Value::from(fp));
     }
 
@@ -407,24 +441,43 @@ fn parse_vless_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping, No
     );
     map.insert(Value::from("network"), Value::from(net.clone()));
 
-    if let Some(flow) = uri.query.get("flow").map(|s| s.trim())
-        && matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443")
-        && net == "tcp"
-    {
-        map.insert(Value::from("flow"), Value::from(flow));
+    if let Some(flow) = uri.query.get("flow").map(|s| s.trim()) {
+        if flow.is_empty() || flow.eq_ignore_ascii_case("none") {
+            // Accepted as no flow.
+        } else if matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443") {
+            ensure!(
+                net == "tcp",
+                "VLESS flow {flow:?} requires tcp/raw transport, got {net:?}"
+            );
+            map.insert(Value::from("flow"), Value::from(flow));
+        } else {
+            bail!("unsupported VLESS flow: {flow:?}");
+        }
     }
 
     if net == "ws" {
         let mut ws = Mapping::new();
-        let path = uri
+        let raw_path = uri
             .query
             .get("path")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .unwrap_or("/");
-        ws.insert(Value::from("path"), Value::from(path));
         if http_upgrade {
+            ws.insert(Value::from("path"), Value::from(raw_path));
             ws.insert(Value::from("v2ray-http-upgrade"), Value::from(true));
+        } else {
+            let (clean_path, ed) = strip_ws_early_data(raw_path)?;
+            ws.insert(Value::from("path"), Value::from(clean_path));
+            if let Some(n) = ed.filter(|&n| n > 0) {
+                ws.insert(Value::from("max-early-data"), Value::from(n as u64));
+                if !ws.contains_key(Value::from("early-data-header-name")) {
+                    ws.insert(
+                        Value::from("early-data-header-name"),
+                        Value::from("Sec-WebSocket-Protocol"),
+                    );
+                }
+            }
         }
         if let Some(host) = uri
             .query
@@ -500,6 +553,18 @@ fn parse_hysteria2_mapping(uri: &ParsedUri<'_>, name: String) -> Result<(Mapping
         .filter(|s| !s.is_empty())
     {
         map.insert(Value::from("sni"), Value::from(sni));
+    }
+    if let Some(fp) = uri
+        .query
+        .get("fp")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        ensure!(
+            valid_fingerprint(&fp),
+            "unsupported client fingerprint (fp): {fp:?}"
+        );
+        map.insert(Value::from("client-fingerprint"), Value::from(fp));
     }
     if is_truthy(
         uri.query
@@ -730,7 +795,7 @@ fn summarize_proxy(p: &Proxy) -> NodeSummary {
             name: p.name.clone(),
             kind: "hysteria2".into(),
             server: p.server.clone(),
-            port: p.port,
+            port: p.effective_port(),
         },
         ProxyKind::Trojan => NodeSummary {
             name: p.name.clone(),
@@ -854,7 +919,19 @@ fn proxy_to_uri(proxy: &Proxy) -> Result<Option<String>> {
                 query.push("allowInsecure=1".to_owned());
             }
             if network == "ws" {
-                query.push(format!("path={}", percent_encode(&proxy.ws_opts.path)));
+                let path = if !proxy.ws_opts.v2ray_http_upgrade && proxy.ws_opts.max_early_data > 0
+                {
+                    let base = if proxy.ws_opts.path.is_empty() {
+                        "/"
+                    } else {
+                        &proxy.ws_opts.path
+                    };
+                    let sep = if base.contains('?') { '&' } else { '?' };
+                    format!("{base}{sep}ed={}", proxy.ws_opts.max_early_data)
+                } else {
+                    proxy.ws_opts.path.clone()
+                };
+                query.push(format!("path={}", percent_encode(&path)));
                 if let Some(host) = proxy
                     .ws_opts
                     .headers
@@ -900,6 +977,8 @@ fn proxy_to_uri(proxy: &Proxy) -> Result<Option<String>> {
             )))
         }
         ProxyKind::Hysteria2 => {
+            let port = proxy.effective_port();
+            ensure!(port > 0, "Hysteria2 node missing port");
             let pw = if !proxy.password.is_empty() {
                 &proxy.password
             } else {
@@ -914,6 +993,13 @@ fn proxy_to_uri(proxy: &Proxy) -> Result<Option<String>> {
                 .filter(|s| !s.is_empty())
             {
                 query.push(format!("sni={}", percent_encode(sni)));
+            }
+            if let Some(fp) = proxy
+                .client_fingerprint
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                query.push(format!("fp={}", percent_encode(fp)));
             }
             if proxy.skip_cert_verify {
                 query.push("insecure=1".to_owned());
@@ -959,10 +1045,9 @@ fn proxy_to_uri(proxy: &Proxy) -> Result<Option<String>> {
                 format!("?{}", query.join("&"))
             };
             Ok(Some(format!(
-                "hy2://{}@{}:{}{qs}#{}",
+                "hy2://{}@{}:{port}{qs}#{}",
                 percent_encode(pw),
                 format_host(&proxy.server),
-                proxy.port,
                 percent_encode(&proxy.name)
             )))
         }
@@ -1712,5 +1797,186 @@ rules:
         assert_eq!(appended.nodes[0].name, "MyGroup (2)");
         let cfg_appended = Config::parse(appended.yaml.as_bytes()).unwrap();
         assert_eq!(cfg_appended.proxies[1].name, "MyGroup (2)");
+    }
+
+    #[test]
+    fn vless_ws_early_data_stripping_export_and_httpupgrade_exemption() {
+        // Basic /ws?ed=2048
+        let ws_ed = "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=ws&path=%2Fws%3Fed%3D2048&host=cdn.example.com#WsEd";
+        let res = import_links(ws_ed, AutoRouting::Whitelist).unwrap();
+        let cfg = Config::parse(res.yaml.as_bytes()).unwrap();
+        let ws = &cfg.proxies[0].ws_opts;
+        assert_eq!(ws.path, "/ws");
+        assert_eq!(ws.max_early_data, 2048);
+        assert_eq!(ws.early_data_header_name, "Sec-WebSocket-Protocol");
+
+        let exported = export_links(&res.yaml, None).unwrap();
+        assert!(exported.text.contains("path=%2Fws%3Fed%3D2048"));
+        let reimported = import_links(&exported.text, AutoRouting::Whitelist).unwrap();
+        let cfg2 = Config::parse(reimported.yaml.as_bytes()).unwrap();
+        assert_eq!(cfg2.proxies[0].ws_opts, cfg.proxies[0].ws_opts);
+
+        // Preserve sibling query parameters
+        let ws_multi = "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=ws&path=%2Fws%3Ftoken%3Dabc%26ed%3D2048%26v%3D1#WsMulti";
+        let res_m = import_links(ws_multi, AutoRouting::Whitelist).unwrap();
+        let cfg_m = Config::parse(res_m.yaml.as_bytes()).unwrap();
+        assert_eq!(cfg_m.proxies[0].ws_opts.path, "/ws?token=abc&v=1");
+        assert_eq!(cfg_m.proxies[0].ws_opts.max_early_data, 2048);
+        assert_eq!(
+            cfg_m.proxies[0].ws_opts.early_data_header_name,
+            "Sec-WebSocket-Protocol"
+        );
+        let exp_m = export_links(&res_m.yaml, None).unwrap();
+        assert!(
+            exp_m
+                .text
+                .contains("path=%2Fws%3Ftoken%3Dabc%26v%3D1%26ed%3D2048")
+        );
+
+        // ed=0 strips parameter without enabling early data
+        let ws_zero = "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=ws&path=%2Fws%3Fed%3D0#WsZero";
+        let cfg_z = Config::parse(
+            import_links(ws_zero, AutoRouting::Whitelist)
+                .unwrap()
+                .yaml
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(cfg_z.proxies[0].ws_opts.path, "/ws");
+        assert_eq!(cfg_z.proxies[0].ws_opts.max_early_data, 0);
+        assert_eq!(cfg_z.proxies[0].ws_opts.early_data_header_name, "");
+
+        // Invalid ed values fail cleanly
+        for bad_ed in [
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=ws&path=%2Fws%3Fed%3Dabc#BadEd",
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=ws&path=%2Fws%3Fed%3D70000#HugeEd",
+        ] {
+            assert!(
+                import_links(bad_ed, AutoRouting::Whitelist).is_err(),
+                "should fail: {bad_ed}"
+            );
+        }
+
+        // httpupgrade must NOT strip ?ed= or set early-data options
+        let hu = "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=httpupgrade&path=%2Fup%3Fed%3D2048#HttpUp";
+        let res_hu = import_links(hu, AutoRouting::Whitelist).unwrap();
+        let cfg_hu = Config::parse(res_hu.yaml.as_bytes()).unwrap();
+        assert!(cfg_hu.proxies[0].ws_opts.v2ray_http_upgrade);
+        assert_eq!(cfg_hu.proxies[0].ws_opts.path, "/up?ed=2048");
+        assert_eq!(cfg_hu.proxies[0].ws_opts.max_early_data, 0);
+        assert_eq!(cfg_hu.proxies[0].ws_opts.early_data_header_name, "");
+    }
+
+    #[test]
+    fn strict_flow_and_fp_validation_on_vless_and_hysteria2() {
+        // Accepted VLESS flows
+        for flow in [
+            "",
+            "none",
+            "NONE",
+            "xtls-rprx-vision",
+            "xtls-rprx-vision-udp443",
+        ] {
+            let link = format!(
+                "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=tcp&flow={flow}#F"
+            );
+            let res = import_links(&link, AutoRouting::Whitelist)
+                .unwrap_or_else(|e| panic!("flow={flow:?} should pass: {e}"));
+            let cfg = Config::parse(res.yaml.as_bytes()).unwrap();
+            let expected = if flow.is_empty() || flow.eq_ignore_ascii_case("none") {
+                ""
+            } else {
+                flow
+            };
+            assert_eq!(cfg.proxies[0].flow, expected);
+        }
+
+        // Unrecognized VLESS flows and invalid transport combinations must error
+        for bad in [
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=tcp&flow=xtls-rprx-direct#BadFlow",
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=tcp&flow=unknown#BadFlow2",
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=ws&flow=xtls-rprx-vision#BadFlowWs",
+        ] {
+            assert!(
+                import_links(bad, AutoRouting::Whitelist).is_err(),
+                "should fail: {bad}"
+            );
+        }
+
+        // Valid mihomo fingerprints accepted on both vless:// and hy2://
+        for fp in [
+            "",
+            "chrome",
+            "Chrome",
+            "firefox",
+            "safari",
+            "ios",
+            "android",
+            "edge",
+            "360",
+            "qq",
+            "random",
+            "randomized",
+        ] {
+            let vless = format!(
+                "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=tcp&fp={fp}#V"
+            );
+            let cfg_v = Config::parse(
+                import_links(&vless, AutoRouting::Whitelist)
+                    .unwrap()
+                    .yaml
+                    .as_bytes(),
+            )
+            .unwrap();
+            let expected = (!fp.is_empty()).then(|| fp.to_ascii_lowercase());
+            assert_eq!(cfg_v.proxies[0].client_fingerprint, expected);
+
+            let hy2 = format!("hy2://secret@example.com:443?sni=example.com&fp={fp}#H");
+            let res_h = import_links(&hy2, AutoRouting::Whitelist).unwrap();
+            let cfg_h = Config::parse(res_h.yaml.as_bytes()).unwrap();
+            assert_eq!(cfg_h.proxies[0].client_fingerprint, expected);
+            if let Some(exp_fp) = &expected {
+                let exported = export_links(&res_h.yaml, None).unwrap();
+                assert!(exported.text.contains(&format!("fp={exp_fp}")));
+            }
+        }
+
+        // Unrecognized fp must fail on both vless:// and hysteria2://
+        for bad_fp in ["bogus", "rustls", "native"] {
+            let vless = format!(
+                "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=tcp&fp={bad_fp}#BadV"
+            );
+            let err_v = import_links(&vless, AutoRouting::Whitelist).unwrap_err();
+            assert!(
+                err_v.to_string().contains("unsupported client fingerprint"),
+                "{err_v:#}"
+            );
+
+            let hy2 = format!("hysteria2://secret@example.com:443?fp={bad_fp}#BadH");
+            let err_h = import_links(&hy2, AutoRouting::Whitelist).unwrap_err();
+            assert!(
+                err_h.to_string().contains("unsupported client fingerprint"),
+                "{err_h:#}"
+            );
+        }
+
+        // Hysteria 2 with omitted port (derived from ports) exports and inspects cleanly
+        let hy2_no_port = "\
+proxies:
+  - name: HyHop
+    type: hysteria2
+    server: hy.example.com
+    ports: 20000-20010
+    password: secret
+";
+        let info = inspect_profile(hy2_no_port).unwrap();
+        assert_eq!(info.nodes[0].port, 20000);
+        let exported = export_links(hy2_no_port, None).unwrap();
+        assert!(
+            exported
+                .text
+                .contains("hy2://secret@hy.example.com:20000?mport=20000-20010")
+        );
+        assert!(import_links(&exported.text, AutoRouting::Whitelist).is_ok());
     }
 }
