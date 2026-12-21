@@ -16,6 +16,7 @@ pub mod record;
 pub mod tls;
 pub mod vision;
 pub mod vless;
+pub mod vless_encryption;
 pub mod websocket;
 pub mod wire;
 pub mod xudp;

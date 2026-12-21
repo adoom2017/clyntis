@@ -64,6 +64,11 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     );
     let id = proxy.uuid.context("VLESS uuid missing")?;
     let header = request(id, target, command, wire_flow(&proxy.flow))?;
+    let encryption = proxy
+        .encryption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
     let socket: BoxStream = Box::new(socket);
     let secure = proxy.tls || proxy.reality_opts.is_some();
     let name = proxy
@@ -95,10 +100,35 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
         flow = proxy.flow,
         tls = proxy.tls,
         reality = proxy.reality_opts.is_some(),
+        encryption = encryption.is_some(),
         skip_cert_verify = proxy.skip_cert_verify,
         "connecting VLESS transport"
     );
     if is_vision_flow(&proxy.flow) {
+        if let Some(enc) = encryption {
+            ensure!(
+                is_tcp_network(&proxy.network),
+                "Vision requires TCP transport"
+            );
+            let client = crate::vless_encryption::client_for_proxy(&proxy.server, proxy.port, enc)?;
+            let transport: BoxStream = if secure {
+                let tls_stream = crate::tls::SecureConnector::new(clock)
+                    .connect_xtls(socket, &tls)
+                    .await?;
+                ensure!(tls_stream.tls13(), "Vision requires outer TLS 1.3");
+                Box::new(tls_stream)
+            } else {
+                socket
+            };
+            let encrypted = client.handshake(transport).await?;
+            let allow_direct_splice = !secure && encrypted.xor_mode() < 2;
+            return Ok(Box::new(EncryptedVisionStream::new(
+                encrypted,
+                id,
+                header,
+                allow_direct_splice,
+            )));
+        }
         ensure!(
             is_tcp_network(&proxy.network) && secure,
             "Vision requires TCP with TLS 1.3"
@@ -139,6 +169,10 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
             &transport_identity,
         )
         .await?;
+        if let Some(enc) = encryption {
+            let client = crate::vless_encryption::client_for_proxy(&proxy.server, proxy.port, enc)?;
+            stream = Box::new(client.handshake(stream).await?);
+        }
         stream.write_all(&header).await?;
         stream.flush().await?;
         return Ok(Box::new(ResponseStream::new(stream)));
@@ -153,13 +187,22 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     match proxy.network.as_str() {
         "tcp" | "raw" => {}
         "ws" => {
+            let early = if encryption.is_some() {
+                &[][..]
+            } else {
+                &header[..]
+            };
             let connected =
-                crate::websocket::connect(stream, &authority, &proxy.ws_opts, &header).await?;
+                crate::websocket::connect(stream, &authority, &proxy.ws_opts, early).await?;
             stream = connected.0;
             consumed = connected.1;
         }
         "grpc" => unreachable!("gRPC is connected before generic TLS"),
         _ => anyhow::bail!("unsupported VLESS network: {}", proxy.network),
+    }
+    if let Some(enc) = encryption {
+        let client = crate::vless_encryption::client_for_proxy(&proxy.server, proxy.port, enc)?;
+        stream = Box::new(client.handshake(stream).await?);
     }
     stream.write_all(&header[consumed..]).await?;
     stream.flush().await?;
@@ -335,6 +378,245 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ResponseStream<S> {
     }
 }
 
+/// Vision framing adapter for streams wrapped in VLESS `mlkem768x25519plus`
+/// encryption. Sends `commandPaddingEnd` (1) on the initial padded frame so
+/// upload stays encrypted inside `CommonStream`, and unpads server Vision
+/// frames (switching `CommonStream` to direct mode on `commandPaddingDirect`
+/// only when `allow_direct_splice` is enabled).
+struct EncryptedVisionStream<S> {
+    inner: ResponseStream<crate::vless_encryption::CommonStream<S>>,
+    id: [u8; 16],
+    initial_header: Vec<u8>,
+    header_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    allow_direct_splice: bool,
+    read_header: Vec<u8>,
+    read_first: bool,
+    content: usize,
+    padding: usize,
+    command: u8,
+    read_plain: bool,
+    write_plain: bool,
+    pending: Vec<u8>,
+    written: usize,
+    failed: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> EncryptedVisionStream<S> {
+    fn new(
+        inner: crate::vless_encryption::CommonStream<S>,
+        id: uuid::Uuid,
+        initial_header: Vec<u8>,
+        allow_direct_splice: bool,
+    ) -> Self {
+        Self {
+            inner: ResponseStream::new(inner),
+            id: *id.as_bytes(),
+            initial_header,
+            header_timer: None,
+            allow_direct_splice,
+            read_header: Vec::new(),
+            read_first: true,
+            content: 0,
+            padding: 0,
+            command: 0,
+            read_plain: false,
+            write_plain: false,
+            pending: Vec::new(),
+            written: 0,
+            failed: false,
+        }
+    }
+
+    fn queue_initial_frame(&mut self, content: &[u8]) {
+        use rand::Rng as _;
+        self.header_timer = None;
+        if !self.initial_header.is_empty() {
+            self.pending.extend_from_slice(&self.initial_header);
+            self.initial_header.clear();
+        }
+        let max_padding = (8192usize - 21).saturating_sub(content.len());
+        let padding = if content.len() < 900 {
+            (900 - content.len() + rand::thread_rng().gen_range(0..500)).min(max_padding)
+        } else {
+            rand::thread_rng().gen_range(0..256).min(max_padding)
+        };
+        self.pending.extend_from_slice(&self.id);
+        self.pending.push(1); // commandPaddingEnd
+        self.pending
+            .extend_from_slice(&(content.len() as u16).to_be_bytes());
+        self.pending
+            .extend_from_slice(&(padding as u16).to_be_bytes());
+        self.pending.extend_from_slice(content);
+        self.pending.resize(self.pending.len() + padding, 0);
+        self.write_plain = true;
+    }
+
+    fn flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        while self.written < self.pending.len() {
+            let n = std::task::ready!(
+                Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.written..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+            }
+            self.written += n;
+        }
+        if !self.pending.is_empty() {
+            std::task::ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+            self.pending.clear();
+            self.written = 0;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for EncryptedVisionStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.failed {
+            return Poll::Ready(Err(std::io::Error::other("invalid Vision frame")));
+        }
+        if !this.initial_header.is_empty() {
+            let timer = this.header_timer.get_or_insert_with(|| {
+                Box::pin(tokio::time::sleep(std::time::Duration::from_millis(500)))
+            });
+            if timer.as_mut().poll(cx).is_ready() {
+                this.queue_initial_frame(&[]);
+            }
+        }
+        if !this.pending.is_empty() {
+            let _ = this.flush_pending(cx)?;
+        }
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if !this.read_header.is_empty() && this.read_plain {
+                let n = this.read_header.len().min(buf.remaining());
+                buf.put_slice(&this.read_header[..n]);
+                this.read_header.drain(..n);
+                return Poll::Ready(Ok(()));
+            }
+            if this.read_plain {
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
+            if this.content > 0 {
+                let limit = this.content.min(buf.remaining());
+                let mut sub = ReadBuf::new(buf.initialize_unfilled_to(limit));
+                std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut sub))?;
+                let n = sub.filled().len();
+                if n == 0 {
+                    return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                }
+                this.content -= n;
+                buf.advance(n);
+                return Poll::Ready(Ok(()));
+            }
+            while this.padding > 0 {
+                let mut discard = [0u8; 512];
+                let limit = this.padding.min(discard.len());
+                let mut sub = ReadBuf::new(&mut discard[..limit]);
+                std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut sub))?;
+                let n = sub.filled().len();
+                if n == 0 {
+                    return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+                }
+                this.padding -= n;
+            }
+            if this.command != 0 {
+                if this.command == 2 && this.allow_direct_splice {
+                    this.inner.inner_mut().read_direct();
+                }
+                this.read_plain = true;
+                this.read_header.clear();
+                continue;
+            }
+            let need = if this.read_first { 21 } else { 5 };
+            while this.read_header.len() < need {
+                let start = this.read_header.len();
+                this.read_header.resize(need, 0);
+                let mut sub = ReadBuf::new(&mut this.read_header[start..]);
+                let res = Pin::new(&mut this.inner).poll_read(cx, &mut sub);
+                let n = sub.filled().len();
+                this.read_header.truncate(start + n);
+                std::task::ready!(res)?;
+                if n == 0 {
+                    return Poll::Ready(if start == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::ErrorKind::UnexpectedEof.into())
+                    });
+                }
+            }
+            let offset = if this.read_first {
+                this.read_first = false;
+                if this.read_header[..16] != this.id {
+                    this.read_plain = true;
+                    let n = this.read_header.len().min(buf.remaining());
+                    buf.put_slice(&this.read_header[..n]);
+                    this.read_header.drain(..n);
+                    return Poll::Ready(Ok(()));
+                }
+                16
+            } else {
+                0
+            };
+            let h = &this.read_header[offset..];
+            this.command = h[0];
+            if this.command > 2 {
+                this.failed = true;
+                return Poll::Ready(Err(std::io::Error::other("invalid Vision command")));
+            }
+            this.content = u16::from_be_bytes([h[1], h[2]]) as usize;
+            this.padding = u16::from_be_bytes([h[3], h[4]]) as usize;
+            this.read_header.clear();
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for EncryptedVisionStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        std::task::ready!(this.flush_pending(cx))?;
+        if this.write_plain {
+            return Pin::new(&mut this.inner).poll_write(cx, bytes);
+        }
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let chunk = &bytes[..bytes.len().min(8192 - 21)];
+        this.queue_initial_frame(chunk);
+        let _ = this.flush_pending(cx)?;
+        Poll::Ready(Ok(chunk.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if !this.initial_header.is_empty() {
+            this.queue_initial_frame(&[]);
+        }
+        std::task::ready!(this.flush_pending(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if !this.initial_header.is_empty() {
+            this.queue_initial_frame(&[]);
+        }
+        std::task::ready!(this.flush_pending(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
 pub struct UdpSession {
     target: Target,
     reader: tokio::sync::Mutex<(tokio::io::ReadHalf<BoxStream>, bool)>,
@@ -372,6 +654,7 @@ impl Datagram for UdpSession {
             buf.extend_from_slice(bytes);
             w.write_all(&buf).await?;
         }
+        w.flush().await?;
         writer.1 = true;
         Ok(())
     }
@@ -608,6 +891,59 @@ mod tests {
         stream.read_exact(&mut reply).await?;
         ensure!(&reply == b"ok");
         server_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_session_send_flushes_underlying_stream() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct FlushCounter {
+            flushes: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for FlushCounter {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for FlushCounter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.flushes.fetch_add(1, Ordering::SeqCst);
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let target = Target::new("1.2.3.4", 53)?;
+        let session = UdpSession::new(
+            Box::new(FlushCounter {
+                flushes: Arc::clone(&flushes),
+            }),
+            target.clone(),
+        );
+        session.send(&target, b"dns-query").await?;
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
         Ok(())
     }
 }

@@ -78,6 +78,7 @@ type RoutedPacket = std::result::Result<(Target, Vec<u8>), String>;
 struct Route {
     target: Target,
     sender: mpsc::Sender<RoutedPacket>,
+    closed: Arc<AtomicBool>,
 }
 
 struct MuxWriter {
@@ -154,11 +155,13 @@ impl Multiplexer {
                 (!routes.active.contains_key(&id) && !routes.closing.contains(&id)).then_some(id)
             })
             .ok_or_else(|| anyhow::anyhow!("XUDP session ID space exhausted"))?;
+        let closed = Arc::new(AtomicBool::new(false));
         routes.active.insert(
             id,
             Route {
                 target: target.clone(),
                 sender,
+                closed: Arc::clone(&closed),
             },
         );
         drop(routes);
@@ -167,6 +170,7 @@ impl Multiplexer {
             id,
             target,
             global_id,
+            closed,
             send: Mutex::new(MuxSendState {
                 first: true,
                 usable: true,
@@ -193,6 +197,7 @@ pub struct MuxSession {
     id: u16,
     target: Target,
     global_id: Option<[u8; 8]>,
+    closed: Arc<AtomicBool>,
     send: Mutex<MuxSendState>,
     receiver: Mutex<mpsc::Receiver<RoutedPacket>>,
 }
@@ -221,6 +226,7 @@ fn fail_multiplexer(shared: &Shared, message: &str) {
         std::mem::take(&mut routes.active)
     };
     for route in active.into_values() {
+        route.closed.store(true, Ordering::Release);
         let _ = route.sender.try_send(Err(message.to_owned()));
     }
 }
@@ -229,6 +235,7 @@ struct MuxMetadata {
     id: u16,
     status: u8,
     data: bool,
+    error: bool,
     target: Option<Target>,
 }
 
@@ -241,7 +248,6 @@ fn multiplexed_metadata(bytes: &[u8]) -> Result<MuxMetadata> {
     let status = bytes[2];
     let flags = bytes[3];
     ensure!(flags & !(DATA | ERROR) == 0, "invalid XUDP options");
-    ensure!(flags & ERROR == 0, "XUDP peer rejected session");
     ensure!(
         matches!(status, KEEP | END | KEEPALIVE),
         "unexpected XUDP frame status"
@@ -262,6 +268,7 @@ fn multiplexed_metadata(bytes: &[u8]) -> Result<MuxMetadata> {
         id,
         status,
         data: flags & DATA != 0,
+        error: flags & ERROR != 0,
         target,
     })
 }
@@ -292,7 +299,8 @@ async fn read_multiplexed(mut reader: ReadHalf<BoxStream>, shared: Weak<Shared>)
             if metadata.status == KEEPALIVE {
                 continue;
             }
-            let route = if metadata.status == END {
+            let close_session = metadata.status == END || metadata.error;
+            let route = if close_session {
                 shared
                     .routes
                     .lock()
@@ -311,7 +319,13 @@ async fn read_multiplexed(mut reader: ReadHalf<BoxStream>, shared: Weak<Shared>)
             let Some(route) = route else {
                 continue;
             };
-            if metadata.status == END {
+            if metadata.error {
+                route.closed.store(true, Ordering::Release);
+                let _ = route
+                    .sender
+                    .try_send(Err("XUDP peer rejected session".into()));
+            } else if metadata.status == END {
+                route.closed.store(true, Ordering::Release);
                 let _ = route.sender.try_send(Err("XUDP session ended".into()));
             } else if let Some(payload) = payload {
                 let target = metadata.target.unwrap_or(route.target);
@@ -382,6 +396,7 @@ impl Datagram for MuxSession {
     async fn send(&self, target: &Target, payload: &[u8]) -> Result<()> {
         ensure!(target == &self.target, "XUDP session target changed");
         ensure!(self.mux.is_alive(), "XUDP multiplexer is closed");
+        ensure!(!self.closed.load(Ordering::Acquire), "XUDP session closed");
         ensure!(payload.len() <= MAX_PAYLOAD, "XUDP payload exceeds limit");
         let mut state = self.send.lock().await;
         ensure!(state.usable, "XUDP writer interrupted or closed");
@@ -997,5 +1012,91 @@ mod tests {
         assert!(err.to_string().contains("closed"), "{err:#}");
         // Calling close a second time is idempotent.
         mux.close();
+    }
+
+    #[tokio::test]
+    async fn multiplexer_isolates_option_error_to_rejected_session() {
+        let (local, mut peer) = tokio::io::duplex(64 * 1024);
+        let mux = Multiplexer::new(Box::new(local));
+        let target_a = Target::new("1.1.1.1", 53).unwrap();
+        let target_b = Target::new("8.8.8.8", 53).unwrap();
+        let target_c = Target::new("9.9.9.9", 53).unwrap();
+        let session_a = mux.session(target_a.clone(), None).unwrap();
+        let session_b = mux.session(target_b.clone(), None).unwrap();
+        let session_c = mux.session(target_c.clone(), None).unwrap();
+        let id_a = session_a.id;
+        let id_b = session_b.id;
+        let id_c = session_c.id;
+
+        let peer_target_b = target_b.clone();
+        let peer_task = tokio::spawn(async move {
+            // Drain initial NEW frames from A, B, and C.
+            for _ in 0..3 {
+                let meta_len = peer.read_u16().await.unwrap() as usize;
+                let mut meta = vec![0u8; meta_len];
+                peer.read_exact(&mut meta).await.unwrap();
+                let payload_len = peer.read_u16().await.unwrap() as usize;
+                let mut payload = vec![0u8; payload_len];
+                peer.read_exact(&mut payload).await.unwrap();
+            }
+            // Reject session A with END | ERROR (0x02).
+            let end_err = [0, 4, (id_a >> 8) as u8, id_a as u8, END, ERROR];
+            peer.write_all(&end_err).await.unwrap();
+            // Reject session C with KEEP | DATA | ERROR (carries payload to consume).
+            let keep_err = [
+                0,
+                4,
+                (id_c >> 8) as u8,
+                id_c as u8,
+                KEEP,
+                DATA | ERROR,
+                0,
+                3,
+                b'e',
+                b'r',
+                b'r',
+            ];
+            peer.write_all(&keep_err).await.unwrap();
+            // Deliver a normal reply to session B.
+            peer.write_all(&packet(id_b, &peer_target_b, b"b-reply-1", false, None).unwrap())
+                .await
+                .unwrap();
+            // Receive a follow-up packet from session B and reply again.
+            let meta_len = peer.read_u16().await.unwrap() as usize;
+            let mut meta = vec![0u8; meta_len];
+            peer.read_exact(&mut meta).await.unwrap();
+            assert_eq!(u16::from_be_bytes([meta[0], meta[1]]), id_b);
+            let payload_len = peer.read_u16().await.unwrap() as usize;
+            let mut payload = vec![0u8; payload_len];
+            peer.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload, b"b-second");
+            peer.write_all(&packet(id_b, &peer_target_b, b"b-reply-2", false, None).unwrap())
+                .await
+                .unwrap();
+        });
+
+        session_a.send(&target_a, b"a-first").await.unwrap();
+        session_b.send(&target_b, b"b-first").await.unwrap();
+        session_c.send(&target_c, b"c-first").await.unwrap();
+
+        let err_a = session_a.recv().await.unwrap_err();
+        assert!(err_a.to_string().contains("rejected"), "{err_a:#}");
+        assert!(session_a.send(&target_a, b"a-after-error").await.is_err());
+
+        let err_c = session_c.recv().await.unwrap_err();
+        assert!(err_c.to_string().contains("rejected"), "{err_c:#}");
+        assert!(session_c.send(&target_c, b"c-after-error").await.is_err());
+
+        assert!(mux.is_alive(), "multiplexer must remain alive");
+        assert_eq!(
+            session_b.recv().await.unwrap(),
+            (target_b.clone(), b"b-reply-1".to_vec())
+        );
+        session_b.send(&target_b, b"b-second").await.unwrap();
+        assert_eq!(
+            session_b.recv().await.unwrap(),
+            (target_b.clone(), b"b-reply-2".to_vec())
+        );
+        peer_task.await.unwrap();
     }
 }

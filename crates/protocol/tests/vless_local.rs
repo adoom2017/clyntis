@@ -238,3 +238,146 @@ async fn udp_framing_preserves_packet_boundaries() -> Result<()> {
     })
     .await?
 }
+
+#[tokio::test]
+async fn vless_encryption_end_to_end_plain_tls_0rtt_and_vision() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use clyntis_protocol::vless_encryption::ServerInstance;
+
+    // Generate an X25519 keypair + ML-KEM-768 keypair via ServerInstance::new.
+    let x25519_sk = [0x37u8; 32];
+    let mlkem_seed = [0x5au8; 64];
+    let probe = ServerInstance::new(vec![x25519_sk.to_vec(), mlkem_seed.to_vec()], 0, 600, 0, "")?;
+    let pub_keys: Vec<String> = probe
+        .public_keys()
+        .iter()
+        .map(|k| URL_SAFE_NO_PAD.encode(k))
+        .collect();
+    let priv_keys = [
+        URL_SAFE_NO_PAD.encode(x25519_sk),
+        URL_SAFE_NO_PAD.encode(mlkem_seed),
+    ];
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for (mode_idx, mode) in ["native", "xorpub", "random"].iter().enumerate() {
+            for tls in [false, true] {
+                let server_cfg = format!(
+                    "mlkem768x25519plus.{mode}.600s.100-40-64.{}",
+                    priv_keys.join(".")
+                );
+                let client_cfg = format!(
+                    "mlkem768x25519plus.{mode}.0rtt.100-40-64.{}",
+                    pub_keys.join(".")
+                );
+                let server_enc = Arc::new(ServerInstance::from_config(&server_cfg)?);
+                let mut cfg = proxy(tls, true);
+                // Distinct port per scenario so client_for_proxy caches tickets per scenario.
+                cfg.port = 14000 + (mode_idx as u16) * 2 + u16::from(tls);
+                cfg.encryption = Some(client_cfg);
+
+                // Run two consecutive connections: #1 populates 0-RTT ticket, #2 uses 0-RTT!
+                for conn_idx in 0..2 {
+                    let target = Target::new("example.com", 443)?;
+                    let expected_hdr = vless::request(cfg.uuid.unwrap(), &target, 1, "")?;
+                    let payload =
+                        format!("vless-enc-{mode}-tls={tls}-conn={conn_idx}").into_bytes();
+                    let expected_payload = payload.clone();
+                    let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+                    let acceptor = tls_server();
+                    let srv_enc = Arc::clone(&server_enc);
+                    let server_task = tokio::spawn(async move {
+                        let transport: clyntis_protocol::BoxStream = if tls {
+                            Box::new(tokio_boring::accept(&acceptor, server_io).await?)
+                        } else {
+                            Box::new(server_io)
+                        };
+                        let mut enc = srv_enc.handshake(transport).await?;
+                        let mut hdr = vec![0u8; expected_hdr.len()];
+                        enc.read_exact(&mut hdr).await?;
+                        ensure!(hdr == expected_hdr, "VLESS header mismatch");
+                        let mut body = vec![0u8; expected_payload.len()];
+                        enc.read_exact(&mut body).await?;
+                        ensure!(body == expected_payload, "VLESS body mismatch");
+                        enc.write_all(&[0, 0]).await?;
+                        enc.write_all(&body).await?;
+                        enc.flush().await?;
+                        Ok::<_, anyhow::Error>(())
+                    });
+
+                    let mut stream = vless::connect(client_io, &cfg, &target, 1).await?;
+                    stream.write_all(&payload).await?;
+                    stream.flush().await?;
+                    let mut reply = vec![0u8; payload.len()];
+                    stream.read_exact(&mut reply).await?;
+                    ensure!(reply == payload, "VLESS encrypted echo mismatch");
+                    server_task.await??;
+                }
+            }
+        }
+
+        // Verify VLESS encryption + Vision flow (both bare TCP and outer TLS 1.3).
+        for tls in [false, true] {
+            let server_cfg = format!(
+                "mlkem768x25519plus.random.0s.100-40-64.{}",
+                priv_keys.join(".")
+            );
+            let client_cfg = format!(
+                "mlkem768x25519plus.random.1rtt.100-40-64.{}",
+                pub_keys.join(".")
+            );
+            let server_enc = Arc::new(ServerInstance::from_config(&server_cfg)?);
+            let mut cfg = proxy(tls, true);
+            cfg.port = 15000 + u16::from(tls);
+            cfg.flow = "xtls-rprx-vision".into();
+            cfg.encryption = Some(client_cfg);
+            let id = cfg.uuid.unwrap();
+            let target = Target::new("example.com", 443)?;
+            let expected_hdr = vless::request(id, &target, 1, "xtls-rprx-vision")?;
+            let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+            let acceptor = tls_server();
+            let server_task = tokio::spawn(async move {
+                let transport: clyntis_protocol::BoxStream = if tls {
+                    Box::new(tokio_boring::accept(&acceptor, server_io).await?)
+                } else {
+                    Box::new(server_io)
+                };
+                let mut enc = server_enc.handshake(transport).await?;
+                let mut hdr = vec![0u8; expected_hdr.len()];
+                enc.read_exact(&mut hdr).await?;
+                ensure!(hdr == expected_hdr, "Vision+enc VLESS header mismatch");
+                let mut frame_hdr = [0u8; 21];
+                enc.read_exact(&mut frame_hdr).await?;
+                ensure!(&frame_hdr[..16] == id.as_bytes(), "Vision UUID mismatch");
+                ensure!(frame_hdr[16] == 1, "expected commandPaddingEnd");
+                let content_len = u16::from_be_bytes([frame_hdr[17], frame_hdr[18]]) as usize;
+                let pad_len = u16::from_be_bytes([frame_hdr[19], frame_hdr[20]]) as usize;
+                let mut content = vec![0u8; content_len];
+                enc.read_exact(&mut content).await?;
+                let mut pad = vec![0u8; pad_len];
+                enc.read_exact(&mut pad).await?;
+                ensure!(content == b"vision-hello", "Vision first chunk mismatch");
+                // Reply with VLESS response + Vision padded reply frame (cmd=1).
+                let mut resp = vec![0u8, 0];
+                resp.extend_from_slice(id.as_bytes());
+                resp.push(1);
+                resp.extend_from_slice(&(11u16).to_be_bytes());
+                resp.extend_from_slice(&(8u16).to_be_bytes());
+                resp.extend_from_slice(b"vision-echo");
+                resp.extend_from_slice(&[0u8; 8]);
+                enc.write_all(&resp).await?;
+                enc.flush().await?;
+                Ok::<_, anyhow::Error>(())
+            });
+
+            let mut stream = vless::connect(client_io, &cfg, &target, 1).await?;
+            stream.write_all(b"vision-hello").await?;
+            stream.flush().await?;
+            let mut reply = [0u8; 11];
+            stream.read_exact(&mut reply).await?;
+            ensure!(&reply == b"vision-echo", "Vision+enc echo mismatch");
+            server_task.await??;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

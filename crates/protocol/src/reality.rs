@@ -44,6 +44,7 @@ struct State {
     now: u32,
     mldsa65_verify: Option<Vec<u8>>,
     spider_x: String,
+    session_id: Mutex<Option<[u8; SESSION_LEN]>>,
     auth_key: Mutex<Option<Zeroizing<[u8; 32]>>>,
     client_hello_raw: Mutex<Option<Vec<u8>>>,
     server_hello_raw: Mutex<Option<Vec<u8>>>,
@@ -193,6 +194,92 @@ extern "C" fn msg_callback(
     }));
 }
 
+fn process_client_hello(
+    state: &State,
+    hello: &mut [u8],
+    get_private_key: impl FnOnce() -> Option<Zeroizing<[u8; 32]>>,
+) -> bool {
+    if hello.len() < SESSION_OFFSET + SESSION_LEN {
+        return false;
+    }
+    if hello[0] != 1 || hello[38] != SESSION_LEN as u8 {
+        return false;
+    }
+    // RFC 8446 §4.1.2: On HelloRetryRequest (ClientHello2), echo the exact
+    // encrypted legacy_session_id from ClientHello1 without re-encrypting or
+    // overwriting the CH1-bound auth_key / client_hello_raw.
+    if state.succeeded.load(Ordering::Acquire) {
+        if let Ok(slot) = state.session_id.lock()
+            && let Some(saved) = *slot
+        {
+            hello[SESSION_OFFSET..SESSION_OFFSET + SESSION_LEN].copy_from_slice(&saved);
+            return true;
+        }
+        return false;
+    }
+    let Some(private) = get_private_key() else {
+        return false;
+    };
+    let shared = StaticSecret::from(*private).diffie_hellman(&PublicKey::from(state.public));
+    if !shared.was_contributory() {
+        return false;
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    if hkdf::Hkdf::<Sha256>::new(Some(&hello[6..26]), shared.as_bytes())
+        .expand(b"REALITY", key.as_mut())
+        .is_err()
+    {
+        return false;
+    }
+    let mut plain = [0u8; 16];
+    plain[..3].copy_from_slice(&REALITY_CLIENT_VERSION);
+    plain[4..8].copy_from_slice(&state.now.to_be_bytes());
+    plain[8..].copy_from_slice(&state.short_id);
+    let mut stack = [0u8; 2048];
+    let mut heap;
+    let aad: &mut [u8] = if hello.len() <= stack.len() {
+        let buf = &mut stack[..hello.len()];
+        buf.copy_from_slice(hello);
+        buf
+    } else {
+        heap = hello.to_vec();
+        &mut heap
+    };
+    aad[SESSION_OFFSET..SESSION_OFFSET + SESSION_LEN].fill(0);
+    let cipher = match Aes256Gcm::new_from_slice(key.as_ref()) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let sealed = match cipher.encrypt((&hello[26..38]).into(), Payload { msg: &plain, aad }) {
+        Ok(v) if v.len() == SESSION_LEN => v,
+        _ => return false,
+    };
+    let saved_sid: [u8; SESSION_LEN] = match sealed.as_slice().try_into() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    hello[SESSION_OFFSET..SESSION_OFFSET + SESSION_LEN].copy_from_slice(&saved_sid);
+    if let Ok(mut sid_slot) = state.session_id.lock() {
+        *sid_slot = Some(saved_sid);
+    } else {
+        return false;
+    }
+    if state.mldsa65_verify.is_some() {
+        if let Ok(mut ch_slot) = state.client_hello_raw.lock() {
+            *ch_slot = Some(hello.to_vec());
+        } else {
+            return false;
+        }
+    }
+    if let Ok(mut slot) = state.auth_key.lock() {
+        *slot = Some(key);
+    } else {
+        return false;
+    }
+    state.succeeded.store(true, Ordering::Release);
+    true
+}
+
 extern "C" fn callback(
     ssl: *mut boring_sys::SSL,
     msg: *mut u8,
@@ -213,65 +300,18 @@ extern "C" fn callback(
         }
         // SAFETY: BoringSSL provides a mutable ClientHello buffer for this callback.
         let hello = unsafe { std::slice::from_raw_parts_mut(msg, msg_len) };
-        if hello[0] != 1 || hello[38] != SESSION_LEN as u8 {
-            return false;
-        }
-        let mut private = Zeroizing::new([0u8; 32]);
-        // SAFETY: valid during this callback by the patched BoringSSL contract.
-        if unsafe { boring_sys::SSL_handshake_get_x25519_private_key(ssl, private.as_mut_ptr()) }
-            != 1
-        {
-            return false;
-        }
-        let shared = StaticSecret::from(*private).diffie_hellman(&PublicKey::from(state.public));
-        if !shared.was_contributory() {
-            return false;
-        }
-        let mut key = Zeroizing::new([0u8; 32]);
-        if hkdf::Hkdf::<Sha256>::new(Some(&hello[6..26]), shared.as_bytes())
-            .expand(b"REALITY", key.as_mut())
-            .is_err()
-        {
-            return false;
-        }
-        let mut plain = [0u8; 16];
-        plain[..3].copy_from_slice(&REALITY_CLIENT_VERSION);
-        plain[4..8].copy_from_slice(&state.now.to_be_bytes());
-        plain[8..].copy_from_slice(&state.short_id);
-        let mut stack = [0u8; 2048];
-        let mut heap;
-        let aad: &mut [u8] = if hello.len() <= stack.len() {
-            let buf = &mut stack[..hello.len()];
-            buf.copy_from_slice(hello);
-            buf
-        } else {
-            heap = hello.to_vec();
-            &mut heap
-        };
-        aad[SESSION_OFFSET..SESSION_OFFSET + SESSION_LEN].fill(0);
-        let cipher = match Aes256Gcm::new_from_slice(key.as_ref()) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        let sealed = match cipher.encrypt((&hello[26..38]).into(), Payload { msg: &plain, aad }) {
-            Ok(v) if v.len() == SESSION_LEN => v,
-            _ => return false,
-        };
-        hello[SESSION_OFFSET..SESSION_OFFSET + SESSION_LEN].copy_from_slice(&sealed);
-        if state.mldsa65_verify.is_some() {
-            if let Ok(mut ch_slot) = state.client_hello_raw.lock() {
-                *ch_slot = Some(hello.to_vec());
+        process_client_hello(state, hello, || {
+            let mut private = Zeroizing::new([0u8; 32]);
+            // SAFETY: valid during this callback by the patched BoringSSL contract.
+            if unsafe {
+                boring_sys::SSL_handshake_get_x25519_private_key(ssl, private.as_mut_ptr())
+            } == 1
+            {
+                Some(private)
             } else {
-                return false;
+                None
             }
-        }
-        if let Ok(mut slot) = state.auth_key.lock() {
-            *slot = Some(key);
-        } else {
-            return false;
-        }
-        state.succeeded.store(true, Ordering::Release);
-        true
+        })
     }));
     if !matches!(result, Ok(true)) {
         state.failed.store(true, Ordering::Release);
@@ -339,6 +379,7 @@ pub(crate) fn install(
         now,
         mldsa65_verify,
         spider_x,
+        session_id: Mutex::new(None),
         auth_key: Mutex::new(None),
         client_hello_raw: Mutex::new(None),
         server_hello_raw: Mutex::new(None),
@@ -480,6 +521,74 @@ pub(crate) async fn spider_fallback<S>(
 mod tests {
     use super::*;
     use base64::Engine as _;
+
+    #[test]
+    fn hrr_client_hello2_echoes_session_id_and_preserves_ch1_state() {
+        let server_secret = StaticSecret::from([0x11u8; 32]);
+        let server_public = PublicKey::from(&server_secret).to_bytes();
+        let state = State {
+            public: server_public,
+            short_id: [0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0],
+            now: 1_750_000_000,
+            mldsa65_verify: Some(vec![0u8; boring_sys::MLDSA65_PUBLIC_KEY_BYTES as usize]),
+            spider_x: "/".into(),
+            session_id: Mutex::new(None),
+            auth_key: Mutex::new(None),
+            client_hello_raw: Mutex::new(None),
+            server_hello_raw: Mutex::new(None),
+            succeeded: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        };
+
+        // Construct synthetic ClientHello1 (handshake type 1, 32-byte legacy_session_id).
+        let mut ch1 = vec![0u8; 128];
+        ch1[0] = 1;
+        for (i, b) in ch1[6..38].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(1);
+        }
+        ch1[38] = SESSION_LEN as u8;
+        ch1[71..].fill(0x55);
+
+        assert!(process_client_hello(&state, &mut ch1, || {
+            Some(Zeroizing::new([0x22u8; 32]))
+        }));
+        assert!(state.succeeded.load(Ordering::Acquire));
+
+        let ch1_sid: [u8; SESSION_LEN] = ch1[SESSION_OFFSET..SESSION_OFFSET + SESSION_LEN]
+            .try_into()
+            .unwrap();
+        let ch1_auth_key = **state.auth_key.lock().unwrap().as_ref().unwrap();
+        let ch1_raw = state.client_hello_raw.lock().unwrap().clone().unwrap();
+        assert_eq!(ch1_raw, ch1);
+
+        // Simulate HRR ClientHello2 with modified extensions and unencrypted session_id placeholder.
+        let mut ch2 = vec![0u8; 144];
+        ch2[0] = 1;
+        ch2[6..38].copy_from_slice(&ch1[6..38]);
+        ch2[38] = SESSION_LEN as u8;
+        ch2[SESSION_OFFSET..SESSION_OFFSET + SESSION_LEN].fill(0xee);
+        ch2[71..].fill(0x99);
+
+        assert!(process_client_hello(&state, &mut ch2, || {
+            panic!("CH2 must not fetch X25519 private key or re-encrypt");
+        }));
+
+        assert_eq!(
+            &ch2[SESSION_OFFSET..SESSION_OFFSET + SESSION_LEN],
+            &ch1_sid,
+            "CH2 must echo exact CH1 legacy_session_id"
+        );
+        assert_eq!(
+            **state.auth_key.lock().unwrap().as_ref().unwrap(),
+            ch1_auth_key,
+            "CH2 must preserve CH1 auth_key"
+        );
+        assert_eq!(
+            state.client_hello_raw.lock().unwrap().as_deref(),
+            Some(ch1_raw.as_slice()),
+            "CH2 must preserve CH1 client_hello_raw for ML-DSA-65 verification"
+        );
+    }
 
     #[test]
     fn verify_mldsa65_accepts_valid_and_rejects_tampered_inputs() {
