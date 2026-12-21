@@ -1712,7 +1712,12 @@ impl SecureConnector {
                 .map(|g| g.spider_x().to_owned())
                 .unwrap_or_else(|| "/".to_owned());
             let host = server_name.to_owned();
-            tokio::spawn(crate::reality::spider_fallback(tls, host, spider_x));
+            tokio::spawn(crate::reality::spider_fallback_with_profile(
+                tls,
+                host,
+                spider_x,
+                config.fingerprint,
+            ));
             let jitter_ms = rand::Rng::gen_range(&mut rand::thread_rng(), 50..=200);
             tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
             return Err(anyhow::Error::new(TlsHandshakeError {

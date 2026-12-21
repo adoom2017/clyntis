@@ -579,7 +579,7 @@ async fn core_selects_udp_or_xudp_from_configuration() {
                     assert_eq!(stream.read_u16().await.unwrap(), 12);
                     let mut metadata = [0; 12];
                     stream.read_exact(&mut metadata).await.unwrap();
-                    assert_eq!(metadata, [0, 0, 1, 1, 2, 0, 53, 1, 1, 2, 3, 4]);
+                    assert_eq!(metadata, [0, 1, 1, 1, 2, 0, 53, 1, 1, 2, 3, 4]);
                 } else {
                     let mut target = [0; 7];
                     stream.read_exact(&mut target).await.unwrap();
@@ -591,7 +591,7 @@ async fn core_selects_udp_or_xudp_from_configuration() {
                 assert_eq!(&data, b"ping");
                 stream.write_all(&[0, 0]).await.unwrap();
                 if xudp {
-                    stream.write_all(&[0, 4, 0, 0, 2, 1]).await.unwrap();
+                    stream.write_all(&[0, 4, 0, 1, 2, 1]).await.unwrap();
                 }
                 stream.write_all(b"\x00\x04pong").await.unwrap();
             });
@@ -698,17 +698,23 @@ async fn socks_udp_reconnects_after_outbound_closes() {
                     let mut header = vec![0; if xudp { 19 } else { 26 }];
                     stream.read_exact(&mut header).await.unwrap();
                     assert_eq!(header[18], if xudp { 3 } else { 2 });
+                    let mut session_id = [0u8; 2];
                     if xudp {
                         let length = stream.read_u16().await.unwrap();
                         let mut metadata = vec![0; length as usize];
                         stream.read_exact(&mut metadata).await.unwrap();
                         assert_eq!(metadata[2], 1);
+                        session_id = [metadata[0], metadata[1]];
+                        assert_ne!(session_id, [0, 0]);
                     }
                     assert_eq!(stream.read_u16().await.unwrap(), 1);
                     assert_eq!(stream.read_u8().await.unwrap(), round);
                     stream.write_all(&[0, 0]).await.unwrap();
                     if xudp {
-                        stream.write_all(&[0, 4, 0, 0, 2, 1]).await.unwrap();
+                        stream
+                            .write_all(&[0, 4, session_id[0], session_id[1], 2, 1])
+                            .await
+                            .unwrap();
                     }
                     stream.write_all(&[0, 1, round]).await.unwrap();
                     stream.shutdown().await.unwrap();
@@ -2133,4 +2139,186 @@ async fn quic_sni_dispatch_respects_enable_ports_skip_force_override_and_reassem
         .unwrap();
     assert_eq!(route_keep.route_target.host, "override.example.test");
     assert_eq!(route_keep.destination.host, "198.51.100.7");
+}
+
+#[tokio::test]
+async fn core_respect_rules_wires_router_domain_classification_to_dns() {
+    async fn start_fixed_udp_dns(ip: std::net::Ipv4Addr) -> (String, tokio::task::JoinHandle<()>) {
+        use hickory_proto::op::{Message, MessageType};
+        use hickory_proto::rr::{RData, Record, rdata::A};
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let Ok(mut msg) = Message::from_vec(&buf[..n]) else {
+                    continue;
+                };
+                let qname = msg.queries()[0].name().clone();
+                msg.set_message_type(MessageType::Response)
+                    .add_answer(Record::from_rdata(qname, 60, RData::A(A(ip))));
+                let _ = sock.send_to(&msg.to_vec().unwrap(), peer).await;
+            }
+        });
+        (format!("udp://{addr}"), task)
+    }
+
+    let (primary_ns, t1) = start_fixed_udp_dns("192.0.2.10".parse().unwrap()).await;
+    let (direct_ns, t2) = start_fixed_udp_dns("192.0.2.20".parse().unwrap()).await;
+    let (fallback_ns, t3) = start_fixed_udp_dns("192.0.2.30".parse().unwrap()).await;
+
+    let yaml = format!(
+        concat!(
+            "proxies:\n",
+            "- name: p1\n",
+            "  type: vless\n",
+            "  server: 192.0.2.99\n",
+            "  port: 443\n",
+            "  uuid: 11223344-5566-7788-99aa-bbccddeeff00\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  enhanced-mode: redir-host\n",
+            "  respect-rules: true\n",
+            "  nameserver: ['{primary_ns}']\n",
+            "  direct-nameserver: ['{direct_ns}']\n",
+            "  fallback: ['{fallback_ns}']\n",
+            "  fallback-filter:\n",
+            "    geoip: false\n",
+            "rules:\n",
+            "- DOMAIN-SUFFIX,direct.test,DIRECT\n",
+            "- DOMAIN-SUFFIX,proxy.test,p1\n",
+            "- IP-CIDR,10.0.0.0/8,DIRECT\n",
+            "- MATCH,p1\n",
+        ),
+        primary_ns = primary_ns,
+        direct_ns = direct_ns,
+        fallback_ns = fallback_ns,
+    );
+    let core = Core::new(
+        Config::parse(yaml.as_bytes()).unwrap(),
+        Arc::new(clyntis_platform::DefaultHooks),
+    )
+    .unwrap();
+
+    // DIRECT rule -> direct-nameserver (192.0.2.20)
+    let direct_addrs = core.resolver.lookup("api.direct.test", 443).await.unwrap();
+    assert_eq!(direct_addrs[0].ip().to_string(), "192.0.2.20");
+
+    // PROXY rule -> fallback (192.0.2.30)
+    let proxy_addrs = core.resolver.lookup("api.proxy.test", 443).await.unwrap();
+    assert_eq!(proxy_addrs[0].ip().to_string(), "192.0.2.30");
+
+    // Unmatched domain hits IP-CIDR (needs resolution) -> undecided -> primary nameserver (192.0.2.10)
+    let undecided_addrs = core
+        .resolver
+        .lookup("other.unknown.test", 443)
+        .await
+        .unwrap();
+    assert_eq!(undecided_addrs[0].ip().to_string(), "192.0.2.10");
+
+    // Switching mode to Direct dynamically classifies all domains as DIRECT -> direct-nameserver.
+    core.set_mode(Mode::Direct);
+    core.resolver.clear_cache();
+    let mode_direct_addrs = core.resolver.lookup("api.proxy.test", 443).await.unwrap();
+    assert_eq!(mode_direct_addrs[0].ip().to_string(), "192.0.2.20");
+
+    t1.abort();
+    t2.abort();
+    t3.abort();
+}
+
+#[tokio::test]
+async fn core_tailscale_udp_dispatch_uses_tailscale_node_instead_of_unsupported() {
+    let base_yaml = concat!(
+        "proxies:\n",
+        "- name: ts\n",
+        "  type: tailscale\n",
+        "rules:\n",
+        "- MATCH,ts\n",
+    );
+    let mut cfg_disabled = Config::parse(base_yaml.as_bytes()).unwrap();
+    cfg_disabled.tailscale_enable = false;
+    let core_disabled = Core::new(cfg_disabled, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+    let err = core_disabled
+        .datagram(&Target::new("100.64.0.2", 53).unwrap())
+        .await
+        .err()
+        .expect("tailscale UDP with tailscale disabled must error");
+    assert!(
+        err.to_string().contains("Tailscale is turned off"),
+        "expected tailscale-disabled error, got: {err:#}"
+    );
+
+    let mut cfg_enabled = Config::parse(base_yaml.as_bytes()).unwrap();
+    cfg_enabled.tailscale_enable = true;
+    let core_enabled = Core::new(cfg_enabled, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+    let err = core_enabled
+        .datagram(&Target::new("100.64.0.2", 53).unwrap())
+        .await
+        .err()
+        .expect("tailscale UDP before start() must error");
+    assert!(
+        err.to_string().contains("Tailscale proxy is not running"),
+        "expected tailscale-not-running error (not unsupported), got: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn xudp_pool_opens_second_multiplexer_when_first_reaches_capacity() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let srv = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = accepted_tx.send(());
+        let mut buf = [0u8; 256];
+        let _ = stream.read(&mut buf).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let yaml = format!(
+        concat!(
+            "proxies:\n",
+            "- name: vless-xudp\n",
+            "  type: vless\n",
+            "  server: 127.0.0.1\n",
+            "  port: {port}\n",
+            "  uuid: 11223344-5566-7788-99aa-bbccddeeff00\n",
+            "  xudp: true\n",
+            "rules:\n",
+            "- MATCH,vless-xudp\n",
+        ),
+        port = port
+    );
+    let core = Core::new(
+        Config::parse(yaml.as_bytes()).unwrap(),
+        Arc::new(clyntis_platform::DefaultHooks),
+    )
+    .unwrap();
+
+    // Seed xudp_pool with a capacity-1 multiplexer that is already full.
+    let (local, _peer) = tokio::io::duplex(4096);
+    let full_mux = clyntis_protocol::xudp::Multiplexer::with_max_sessions(Box::new(local), 1);
+    let _held = full_mux
+        .session(Target::new("1.1.1.1", 53).unwrap(), None)
+        .unwrap();
+    assert!(full_mux.is_at_capacity());
+    {
+        let mut pool = core.xudp_pool.lock().await;
+        pool.entry("vless-xudp".into())
+            .or_default()
+            .insert(&full_mux);
+    }
+
+    // Opening a new datagram session must bypass the full mux and dial a fresh XUDP stream.
+    let session = core
+        .datagram(&Target::new("8.8.8.8", 53).unwrap())
+        .await
+        .expect("overflowing full XUDP mux must open a second multiplexer");
+    tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+        .await
+        .expect("timed out waiting for second XUDP mux TCP connection")
+        .unwrap();
+    drop(session);
+    srv.abort();
 }

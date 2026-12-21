@@ -2427,3 +2427,101 @@ async fn respect_rules_routes_direct_and_proxy_queries_via_classifier() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn query_doh_attempts_doh2_alpn_h2_first_and_falls_back_to_http1() {
+    use tokio::io::AsyncReadExt;
+
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = tcp_listener.local_addr().unwrap().port();
+    let doh_url = format!("https://127.0.0.1:{tcp_port}/dns-query");
+
+    // Capture the first TLS ClientHello dialed by query_doh2 and verify ALPN "h2".
+    let (alpn_tx, alpn_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let probe_task = tokio::spawn(async move {
+        let (mut sock, _) = tcp_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let n = sock.read(&mut buf).await.unwrap();
+        buf.truncate(n);
+        let _ = alpn_tx.send(buf);
+        // Close immediately so DoH2 fails and query_doh falls back to HTTP/1.1.
+    });
+
+    // Seed an HTTP/1.1 DoH fallback connection in doh_pool.
+    let (doh_client, doh_server) = tokio::io::duplex(8192);
+    let srv_task = tokio::spawn(async move {
+        let service =
+            hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| async {
+                use http_body_util::BodyExt;
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let mut msg = Message::from_vec(&body).unwrap();
+                assert_eq!(msg.id(), 0, "RFC 8484 §4.1: DoH wire ID must be 0");
+                let qname = msg.queries()[0].name().clone();
+                msg.set_message_type(MessageType::Response)
+                    .add_answer(Record::from_rdata(
+                        qname,
+                        60,
+                        RData::A(A("192.0.2.77".parse().unwrap())),
+                    ));
+                let resp = hyper::Response::builder()
+                    .status(200)
+                    .header(http::header::CONTENT_TYPE, "application/dns-message")
+                    .body(http_body_util::Full::new(bytes::Bytes::from(
+                        msg.to_vec().unwrap(),
+                    )))
+                    .unwrap();
+                Ok::<_, hyper::Error>(resp)
+            });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(doh_server), service)
+            .await;
+    });
+    let (sender, conn) = hyper::client::conn::http1::Builder::new()
+        .handshake(hyper_util::rt::TokioIo::new(doh_client))
+        .await
+        .unwrap();
+
+    let resolver = Resolver::new(
+        Dns {
+            enhanced_mode: "redir-host".into(),
+            nameserver: vec![doh_url.clone()],
+            ipv6: false,
+            ..Dns::default()
+        },
+        Arc::new(clyntis_platform::DefaultHooks),
+    );
+    resolver.doh_pool.push(
+        &doh_url,
+        DohConn {
+            sender,
+            _driver: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn)),
+        },
+    );
+
+    let mut req = Message::new();
+    req.set_id(0x4321)
+        .set_recursion_desired(true)
+        .add_query(Query::query(
+            Name::from_ascii("doh2-fallback.example.").unwrap(),
+            RecordType::A,
+        ));
+    let resp = resolver.query_doh(&doh_url, &req).await.unwrap();
+    assert_eq!(resp.id(), 0x4321);
+    assert_eq!(
+        resp.answers()[0].data(),
+        &RData::A(A("192.0.2.77".parse().unwrap()))
+    );
+
+    let client_hello = tokio::time::timeout(Duration::from_secs(2), alpn_rx)
+        .await
+        .expect("query_doh must attempt DoH2 first")
+        .unwrap();
+    assert_eq!(client_hello[0], 0x16, "expected TLS ClientHello");
+    assert!(
+        client_hello.windows(3).any(|w| w == b"\x02h2"),
+        "expected DoH2 ClientHello to advertise ALPN h2"
+    );
+
+    probe_task.await.unwrap();
+    srv_task.abort();
+}

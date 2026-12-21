@@ -665,6 +665,7 @@ async fn read_http1_response<S: AsyncRead + Unpin>(
 /// Mimics Xray-core's decoy browser fetch when a REALITY handshake receives a
 /// genuine TLS certificate from the target or a MITM, avoiding immediate
 /// connection teardown fingerprinting.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn spider_fallback<S>(
     tls: tokio_boring::SslStream<S>,
     server_name: String,

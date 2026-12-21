@@ -2118,13 +2118,6 @@ impl Resolver {
             _driver: driver,
         })
     }
-    async fn connect_doh(&self, server: &str) -> Result<(http::Uri, DohConn)> {
-        let uri: http::Uri = server.parse()?;
-        let target = Target::from_uri(&uri, 443)?;
-        let addr = self.bootstrap(&target.host, target.port).await?;
-        let conn = self.connect_doh_addr(&target.host, addr).await?;
-        Ok((uri, conn))
-    }
     async fn send_doh_on(
         conn: &mut DohConn,
         uri: &http::Uri,
@@ -2258,6 +2251,38 @@ impl Resolver {
         }
         Ok(msg)
     }
+    async fn query_doh2_at(
+        &self,
+        addr: SocketAddr,
+        server_name: &str,
+        uri: &http::Uri,
+        doh_request: &Message,
+        wire: &[u8],
+        timeout: Duration,
+    ) -> Result<Message> {
+        let authority = uri.authority().context("DoH authority missing")?.as_str();
+        let path = uri
+            .path_and_query()
+            .map(|v| v.as_str())
+            .unwrap_or("/dns-query");
+        let raw = clyntis_protocol::tls::query_doh2(
+            &[addr],
+            server_name,
+            authority,
+            path,
+            wire,
+            timeout,
+            false,
+            None,
+            None,
+            &*self.hooks,
+            self.clock.clone(),
+        )
+        .await?;
+        let response = Message::from_vec(&raw)?;
+        validate_response(doh_request, &response)?;
+        Ok(response)
+    }
     async fn query_doh_at(
         &self,
         server: &str,
@@ -2270,6 +2295,30 @@ impl Resolver {
         let mut doh_request = request.clone();
         doh_request.set_id(0);
         let wire = doh_request.to_vec()?;
+        match self
+            .query_doh2_at(
+                addr,
+                server_name,
+                uri,
+                &doh_request,
+                &wire,
+                QUIC_DNS_TIMEOUT,
+            )
+            .await
+        {
+            Ok(mut response) => {
+                response.set_id(request.id());
+                return Ok(response);
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %server,
+                    %addr,
+                    error = %error,
+                    "DoH2 failed; falling back to HTTP/1.1 DoH"
+                );
+            }
+        }
         let mut response = Self::query_doh_with(
             &self.doh_pool,
             server,
@@ -2285,25 +2334,10 @@ impl Resolver {
     }
     async fn query_doh(&self, server: &str, request: &Message) -> Result<Message> {
         let uri: http::Uri = server.parse()?;
-        // RFC 8484 §4.1: zero the DNS Message ID in DoH queries.
-        let mut doh_request = request.clone();
-        doh_request.set_id(0);
-        let wire = doh_request.to_vec()?;
-        // Note: `clyntis-core` depends on `hyper` with `http1` only (no `h2`),
-        // so DoH uses HTTP/1.1 keep-alive connections with per-server cold
-        // handshake singleflight to coalesce concurrent A/AAAA bursts.
-        let mut response = Self::query_doh_with(
-            &self.doh_pool,
-            server,
-            &uri,
-            &wire,
-            &doh_request,
-            POOLED_QUERY_TIMEOUT,
-            || async { self.connect_doh(server).await.map(|(_, conn)| conn) },
-        )
-        .await?;
-        response.set_id(request.id());
-        Ok(response)
+        let target = Target::from_uri(&uri, 443)?;
+        let addr = self.bootstrap(&target.host, target.port).await?;
+        self.query_doh_at(server, &uri, &target.host, addr, request)
+            .await
     }
     async fn query_doq_at(
         &self,

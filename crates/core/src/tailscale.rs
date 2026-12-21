@@ -236,7 +236,6 @@ fn options(core: &Core, proxy: &Proxy) -> clyntis_tailscale::Options {
 
 /// Opens a UDP datagram session over the given Tailscale node, returning a
 /// `clyntis_protocol::Datagram` ready to be wired into `Core::datagram_inner`.
-#[allow(dead_code)]
 pub(crate) async fn datagram(
     node: &clyntis_tailscale::Node,
     target: &Target,

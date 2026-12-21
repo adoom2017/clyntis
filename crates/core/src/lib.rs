@@ -48,7 +48,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
     sync::{
-        Arc, Mutex, RwLock, Weak,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -113,7 +113,7 @@ pub struct Core {
     /// generation, so an unchanged profile is not exported and written again.
     saved_profile: Mutex<Option<(HashMap<String, String>, u64)>>,
     clock: Arc<clyntis_protocol::tls::Clock>,
-    xudp_pool: tokio::sync::Mutex<HashMap<String, Weak<clyntis_protocol::xudp::Multiplexer>>>,
+    xudp_pool: tokio::sync::Mutex<HashMap<String, clyntis_protocol::xudp::MuxPool>>,
     /// One authenticated QUIC connection per Hysteria2 proxy, shared by all
     /// its TCP and UDP traffic; each slot serializes reconnects.
     hysteria2: Mutex<HashMap<String, Hysteria2Slot>>,
@@ -639,7 +639,7 @@ impl Core {
         );
         let scripts = script::Engine::new(&config.directory, config.internal_host_packet_io);
         let traffic = Mutex::new(traffic::Ledger::new(config.internal_host_packet_io));
-        Ok(Arc::new(Self {
+        let core = Arc::new(Self {
             requests,
             mitm,
             scripts,
@@ -678,7 +678,51 @@ impl Core {
             started_at: Instant::now(),
             last_dial_ms: AtomicU64::new(0),
             url_test_wake: tokio::sync::Notify::new(),
-        }))
+        });
+        if core.config.dns.respect_rules {
+            let weak = Arc::downgrade(&core);
+            core.resolver.set_route_direct_fn(Arc::new(move |host| {
+                weak.upgrade()
+                    .and_then(|core| core.classify_domain_direct(host))
+            }));
+        }
+        Ok(core)
+    }
+    fn classify_domain_direct(&self, host: &str) -> Option<bool> {
+        let (mode, rules) = {
+            let p = self.policy.read().unwrap();
+            (p.mode.clone(), Arc::clone(&p.rules))
+        };
+        let node_is_direct = |target: &str| -> Option<bool> {
+            match self.leaf(target).ok()?.as_str() {
+                "DIRECT" => Some(true),
+                "REJECT" => None,
+                _ => Some(false),
+            }
+        };
+        match mode {
+            Mode::Direct => Some(true),
+            Mode::Global => node_is_direct("GLOBAL"),
+            Mode::Rule => {
+                let trimmed = host.trim_end_matches('.');
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let lower_host = LowerHost::new(trimmed);
+                let host_ctx = HostMatchCtx::new(lower_host.as_str());
+                for rule in rules.iter() {
+                    match rule
+                        .matcher
+                        .evaluate_with_ctx(&host_ctx, None, 0, "", !rule.no_resolve)
+                    {
+                        Some(true) => return node_is_direct(&rule.target),
+                        None => return None,
+                        Some(false) => {}
+                    }
+                }
+                None
+            }
+        }
     }
     pub async fn start(self: &Arc<Self>) -> Result<Running> {
         self.start_with_packets(None).await
@@ -2383,19 +2427,23 @@ impl Core {
                         "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
                     );
                 if xudp {
-                    let multiplexer = {
+                    let session = {
                         let mut pool = self.xudp_pool.lock().await;
-                        pool.retain(|_, weak| weak.upgrade().is_some_and(|mux| mux.is_alive()));
-                        if let Some(mux) = pool.get(name).and_then(Weak::upgrade) {
-                            mux
+                        let entry = pool.entry(name.to_owned()).or_default();
+                        if let Some(session) = entry
+                            .get_available()
+                            .and_then(|mux| mux.session(target.clone(), global_id).ok())
+                        {
+                            session
                         } else {
                             let stream = self.vless_stream(proxy, target, 3, 0).await?;
                             let mux = clyntis_protocol::xudp::Multiplexer::new(stream);
-                            pool.insert(name.to_owned(), Arc::downgrade(&mux));
-                            mux
+                            let session = mux.session(target.clone(), global_id)?;
+                            pool.entry(name.to_owned()).or_default().insert(&mux);
+                            session
                         }
                     };
-                    Ok(Arc::new(multiplexer.session(target.clone(), global_id)?))
+                    Ok(Arc::new(session))
                 } else {
                     let stream = self.vless_stream(proxy, target, 2, 0).await?;
                     Ok(Arc::new(clyntis_protocol::vless::UdpSession::new(
@@ -2404,7 +2452,16 @@ impl Core {
                     )))
                 }
             }
-            ProxyKind::Tailscale => bail!("UDP through Tailscale is not supported yet"),
+            ProxyKind::Tailscale => {
+                let node = self.tailscale.lock().unwrap().get(name).cloned().context(
+                    if self.config.tailscale_enable {
+                        "Tailscale proxy is not running"
+                    } else {
+                        "Tailscale is turned off in the settings"
+                    },
+                )?;
+                tailscale::datagram(&node, target).await
+            }
             ProxyKind::Hysteria2 => {
                 let (client, guard) = self.hysteria2_client(proxy, target).await?;
                 Ok(Arc::new(TrackedDatagram {
@@ -2808,14 +2865,12 @@ impl Core {
         // streams on them would stall until the dead link timed out (30 s
         // for Hysteria2, TCP keepalive for gRPC/XUDP).
         clyntis_protocol::grpc::reset_pool();
-        let xudp_muxes: Vec<_> = {
+        let xudp_pools: Vec<_> = {
             let mut pool = self.xudp_pool.lock().await;
-            pool.drain()
-                .filter_map(|(_, weak)| weak.upgrade())
-                .collect()
+            pool.drain().map(|(_, mux_pool)| mux_pool).collect()
         };
-        for mux in xudp_muxes {
-            mux.close();
+        for mut mux_pool in xudp_pools {
+            mux_pool.close_all();
         }
         let slots: Vec<Hysteria2Slot> = self.hysteria2.lock().unwrap().values().cloned().collect();
         for slot in slots {
@@ -2978,7 +3033,7 @@ mod pool_lifecycle_tests {
         let session = mux.session(target.clone(), None).unwrap();
         {
             let mut pool = core.xudp_pool.lock().await;
-            pool.insert("vless-node".into(), Arc::downgrade(&mux));
+            pool.entry("vless-node".into()).or_default().insert(&mux);
         }
         assert!(mux.is_alive());
 
@@ -3004,7 +3059,7 @@ mod pool_lifecycle_tests {
         let mux = clyntis_protocol::xudp::Multiplexer::new(Box::new(local));
         {
             let mut pool = core.xudp_pool.lock().await;
-            pool.insert("vless-node".into(), Arc::downgrade(&mux));
+            pool.entry("vless-node".into()).or_default().insert(&mux);
         }
 
         core.wake_idle_pools().await;
