@@ -1036,3 +1036,905 @@ async fn hung_pooled_dot_and_doh_connections_timeout_and_retry_fresh() {
         srv.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn bootstrap_dispatches_by_scheme_and_continues_on_errors() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Bind a UDP socket whose port is given to `tls://` in default-nameserver.
+        // A broken bootstrap that sends raw UDP to `tls://` would hit this socket.
+        let udp_trap = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_trap_port = udp_trap.local_addr().unwrap().port();
+        let udp_hits = Arc::new(AtomicUsize::new(0));
+        let udp_hits_task = Arc::clone(&udp_hits);
+        let _trap_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while udp_trap.recv_from(&mut buf).await.is_ok() {
+                udp_hits_task.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+
+        // Bind a working DNS-over-TCP server as the final bootstrap server.
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        let saw_edns = Arc::new(AtomicBool::new(false));
+        let saw_edns_task = Arc::clone(&saw_edns);
+        let _tcp_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let (mut stream, _) = tcp_listener.accept().await.unwrap();
+            let len = stream.read_u16().await.unwrap() as usize;
+            let mut req_buf = vec![0u8; len];
+            stream.read_exact(&mut req_buf).await.unwrap();
+            let req = Message::from_vec(&req_buf).unwrap();
+            if let Some(edns) = req.extensions()
+                && edns.max_payload() == EDNS0_UDP_PAYLOAD
+            {
+                saw_edns_task.store(true, Ordering::SeqCst);
+            }
+            let mut reply = req.clone();
+            let qname = reply.queries()[0].name().clone();
+            reply
+                .set_message_type(MessageType::Response)
+                .set_recursion_available(true);
+            reply.add_answer(Record::from_rdata(
+                qname,
+                60,
+                RData::A(A("192.0.2.77".parse().unwrap())),
+            ));
+            let wire = reply.to_vec().unwrap();
+            stream.write_u16(wire.len() as u16).await.unwrap();
+            stream.write_all(&wire).await.unwrap();
+        }));
+
+        // Find a closed TCP port for failing `https://` bootstrap entry.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let resolver = Resolver::new(
+            Dns {
+                default_nameserver: vec![
+                    // Non-IP hostname: must skip cleanly, not abort.
+                    "https://non-literal.example/dns-query".into(),
+                    // Malformed quic URL: must skip cleanly, not abort.
+                    "quic://".into(),
+                    // Unreachable HTTPS bootstrap server: must fail & continue.
+                    format!("https://127.0.0.1:{closed_port}/dns-query"),
+                    // TLS server on UDP-only port: must NOT send plaintext UDP!
+                    format!("tls://127.0.0.1:{udp_trap_port}"),
+                    // Working TCP bootstrap server.
+                    format!("tcp://{tcp_addr}"),
+                ],
+                ipv6: false,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+
+        let resolved = resolver.bootstrap("doh.upstream.test", 443).await.unwrap();
+        assert_eq!(resolved, "192.0.2.77:443".parse::<SocketAddr>().unwrap());
+        assert!(
+            saw_edns.load(Ordering::SeqCst),
+            "bootstrap query must carry EDNS0 OPT ({EDNS0_UDP_PAYLOAD}B)"
+        );
+        assert_eq!(
+            udp_hits.load(Ordering::SeqCst),
+            0,
+            "bootstrap must never send plaintext UDP to tls:// servers"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn exchange_policy_slow_policy_not_beaten_by_fast_public_nxdomain() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Slow LAN/VPN policy server: 700ms latency (slower than old 500ms head start).
+        let policy_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let policy_addr = policy_udp.local_addr().unwrap().to_string();
+        let _policy_srv = serve(
+            policy_udp,
+            ResponseCode::NoError,
+            Duration::from_millis(700),
+            Some("10.10.0.42"),
+            true,
+        );
+
+        // Fast public nameserver returning NXDOMAIN immediately, counting every leaked query.
+        let public_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let public_addr = public_udp.local_addr().unwrap().to_string();
+        let public_hits = Arc::new(AtomicUsize::new(0));
+        let public_hits_srv = Arc::clone(&public_hits);
+        let _public_srv = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (n, peer) = public_udp.recv_from(&mut buf).await.unwrap();
+                public_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reply = Message::from_vec(&buf[..n]).unwrap();
+                reply
+                    .set_message_type(MessageType::Response)
+                    .set_response_code(ResponseCode::NXDomain);
+                let _ = public_udp.send_to(&reply.to_vec().unwrap(), peer).await;
+            }
+        }));
+
+        let mut config = Dns {
+            ipv6: false,
+            nameserver: vec![public_addr],
+            ..Dns::default()
+        };
+        config.nameserver_policy.insert(
+            "*.corp.test".into(),
+            clyntis_config::Strings::One(policy_addr.clone()),
+        );
+        let resolver = Resolver::new(config, Arc::new(clyntis_platform::DefaultHooks));
+        resolver
+            .configure(
+                &Default::default(),
+                None,
+                &crate::resources::Resources::default(),
+            )
+            .unwrap();
+
+        // 1. First query (unknown reachability): waits for slow policy server,
+        //    never leaks to public DNS, never gets beaten by public NXDOMAIN.
+        let addrs = resolver.lookup("intranet.corp.test", 443).await.unwrap();
+        assert_eq!(addrs, vec!["10.10.0.42:443".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(
+            public_hits.load(Ordering::SeqCst),
+            0,
+            "internal domain must not leak to public nameserver while policy server responds"
+        );
+        assert_eq!(
+            resolver
+                .reachable
+                .lock()
+                .unwrap()
+                .get(&vec![policy_addr.clone()])
+                .copied(),
+            Some(true)
+        );
+
+        // 2. Even if previously marked unreachable (`Some(false)`), a fast public
+        //    NXDOMAIN must NOT beat an active slow policy server or poison the cache.
+        resolver
+            .reachable
+            .lock()
+            .unwrap()
+            .insert(vec![policy_addr.clone()], false);
+        let addrs2 = resolver.lookup("vpn.corp.test", 443).await.unwrap();
+        assert_eq!(
+            addrs2,
+            vec!["10.10.0.42:443".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolver
+                .reachable
+                .lock()
+                .unwrap()
+                .get(&vec![policy_addr])
+                .copied(),
+            Some(true)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn edns0_opt_echoing_and_ecs_attachment_and_override() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 1. Synthesized responses in answer() echo EDNS0 OPT (1232B) iff request carried OPT.
+        let synth_resolver = Resolver::new(
+            Dns {
+                enhanced_mode: "fake-ip".into(),
+                ipv6: false,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        let mut hosts = std::collections::BTreeMap::new();
+        hosts.insert(
+            "pinned.local".into(),
+            clyntis_config::Strings::One("192.0.2.5".into()),
+        );
+        synth_resolver
+            .configure(&hosts, None, &crate::resources::Resources::default())
+            .unwrap();
+
+        for (name, kind) in [
+            ("fake.example.", RecordType::A),
+            ("fake.example.", RecordType::AAAA),
+            ("fake.example.", RecordType::HTTPS),
+            ("pinned.local.", RecordType::A),
+        ] {
+            let mut req_no_edns = Message::new();
+            req_no_edns
+                .set_id(10)
+                .set_recursion_desired(true)
+                .add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+            let resp_no_edns = Message::from_vec(
+                &synth_resolver
+                    .answer(&req_no_edns.to_vec().unwrap())
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                resp_no_edns.extensions().is_none(),
+                "must not add OPT when client sent none ({name} {kind})"
+            );
+
+            let mut req_edns = req_no_edns.clone();
+            let mut client_edns = Edns::new();
+            client_edns.set_max_payload(4096);
+            req_edns.set_edns(client_edns);
+            let resp_edns = Message::from_vec(
+                &synth_resolver
+                    .answer(&req_edns.to_vec().unwrap())
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let opt = resp_edns
+                .extensions()
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected echoed OPT for {name} {kind}"));
+            assert_eq!(opt.max_payload(), EDNS0_UDP_PAYLOAD);
+            assert_eq!(opt.version(), 0);
+        }
+
+        // 2. Capture upstream queries to inspect EDNS0 + ECS option code 8.
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::<(Option<u16>, Option<ClientSubnet>)>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let payload = req.extensions().as_ref().map(Edns::max_payload);
+                let ecs = req
+                    .extensions()
+                    .as_ref()
+                    .and_then(|e| e.option(EdnsCode::Subnet))
+                    .and_then(|opt| match opt {
+                        EdnsOption::Subnet(s) => Some(*s),
+                        _ => None,
+                    });
+                seen_srv.lock().unwrap().push((payload, ecs));
+                let mut reply = Message::new();
+                let q = req.queries()[0].clone();
+                reply
+                    .set_id(req.id())
+                    .set_message_type(MessageType::Response)
+                    .set_recursion_available(true)
+                    .add_query(q.clone())
+                    .add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::A(A("192.0.2.88".parse().unwrap())),
+                    ));
+                if req.extensions().is_some() {
+                    reply.set_edns(make_edns0());
+                }
+                udp.send_to(&reply.to_vec().unwrap(), peer).await.unwrap();
+            }
+        }));
+
+        // 2a. ecs configured (with non-zero host bits .77 that must be masked to .0),
+        //     ecs_override = false.
+        let ecs_resolver = Resolver::new(
+            Dns {
+                nameserver: vec![addr.clone()],
+                enhanced_mode: "redir-host".into(),
+                ipv6: false,
+                ecs: Some("198.51.100.77/24".into()),
+                ecs_override: false,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+
+        // Client with NO EDNS0/ECS: outbound gets 198.51.100.0/24 (scope 0),
+        // client receives clean non-EDNS0 reply.
+        let q1 = request("ecs-none.test.", 101);
+        let r1 =
+            Message::from_vec(&ecs_resolver.answer(&q1.to_vec().unwrap()).await.unwrap()).unwrap();
+        assert!(r1.extensions().is_none());
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap(),
+            (
+                Some(EDNS0_UDP_PAYLOAD),
+                Some(ClientSubnet::new("198.51.100.0".parse().unwrap(), 24, 0))
+            )
+        );
+
+        // Client WITH existing ECS 203.0.113.0/24 and ecs_override = false: preserved!
+        let mut q2 = request("ecs-keep.test.", 102);
+        let mut edns2 = make_edns0();
+        let client_ecs = ClientSubnet::new("203.0.113.0".parse().unwrap(), 24, 0);
+        edns2.options_mut().insert(EdnsOption::Subnet(client_ecs));
+        q2.set_edns(edns2);
+        let r2 =
+            Message::from_vec(&ecs_resolver.answer(&q2.to_vec().unwrap()).await.unwrap()).unwrap();
+        assert!(r2.extensions().is_some());
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap().1,
+            Some(client_ecs),
+            "ecs_override=false must preserve client ECS"
+        );
+
+        // 2b. ecs_override = true with IPv6 ECS replaces existing client ECS.
+        let override_resolver = Resolver::new(
+            Dns {
+                nameserver: vec![addr],
+                enhanced_mode: "redir-host".into(),
+                ipv6: false,
+                ecs: Some("2001:db8:abcd:9999::1/48".into()),
+                ecs_override: true,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        let mut q3 = request("ecs-override.test.", 103);
+        let mut edns3 = make_edns0();
+        edns3.options_mut().insert(EdnsOption::Subnet(client_ecs));
+        q3.set_edns(edns3);
+        override_resolver
+            .answer(&q3.to_vec().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap().1,
+            Some(ClientSubnet::new("2001:db8:abcd::".parse().unwrap(), 48, 0)),
+            "ecs_override=true must replace client ECS and zero host bits"
+        );
+
+        // 3. cache_key distinguishes different ECS subnets and DNSSEC DO bit.
+        let mut k_a = request("key.test.", 1);
+        let mut e_a = make_edns0();
+        e_a.options_mut()
+            .insert(EdnsOption::Subnet(ClientSubnet::new(
+                "1.2.3.0".parse().unwrap(),
+                24,
+                0,
+            )));
+        k_a.set_edns(e_a);
+        let mut k_b = request("key.test.", 2);
+        let mut e_b = make_edns0();
+        e_b.options_mut()
+            .insert(EdnsOption::Subnet(ClientSubnet::new(
+                "5.6.7.0".parse().unwrap(),
+                24,
+                0,
+            )));
+        k_b.set_edns(e_b);
+        assert_ne!(cache_key(&k_a).unwrap(), cache_key(&k_b).unwrap());
+
+        let mut k_do = request("key.test.", 3);
+        let mut e_do = make_edns0();
+        e_do.set_dnssec_ok(true);
+        k_do.set_edns(e_do);
+        assert_ne!(
+            cache_key(&request("key.test.", 4)).unwrap(),
+            cache_key(&k_do).unwrap()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fake_ip_filter_mode_blacklist_and_whitelist() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap().to_string();
+        let _server = serve(
+            udp,
+            ResponseCode::NoError,
+            Duration::ZERO,
+            Some("192.0.2.99"),
+            true,
+        );
+
+        async fn answer_a(resolver: &Resolver, name: &str) -> std::net::Ipv4Addr {
+            let q = request(name, 7).to_vec().unwrap();
+            let msg = Message::from_vec(&resolver.answer(&q).await.unwrap()).unwrap();
+            match msg.answers()[0].data() {
+                RData::A(ip) => ip.0,
+                other => panic!("unexpected rdata: {other:?}"),
+            }
+        }
+
+        // Blacklist mode (default): matching domains bypass Fake-IP.
+        let blacklist = Resolver::new(
+            Dns {
+                enhanced_mode: "fake-ip".into(),
+                nameserver: vec![addr.clone()],
+                fake_ip_filter: vec!["*.direct.test".into()],
+                fake_ip_filter_mode: clyntis_config::FakeIpFilterMode::Blacklist,
+                ipv6: false,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        assert_eq!(
+            answer_a(&blacklist, "a.direct.test.").await,
+            "192.0.2.99".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert!(
+            blacklist
+                .config
+                .fake_ip_range
+                .contains(&answer_a(&blacklist, "other.example.").await)
+        );
+
+        // Whitelist mode: ONLY matching domains get Fake-IP; others resolve real IPs.
+        let whitelist = Resolver::new(
+            Dns {
+                enhanced_mode: "fake-ip".into(),
+                nameserver: vec![addr],
+                fake_ip_filter: vec!["*.fake.test".into()],
+                fake_ip_filter_mode: clyntis_config::FakeIpFilterMode::Whitelist,
+                ipv6: false,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        assert!(
+            whitelist
+                .config
+                .fake_ip_range
+                .contains(&answer_a(&whitelist, "a.fake.test.").await)
+        );
+        assert_eq!(
+            answer_a(&whitelist, "other.example.").await,
+            "192.0.2.99".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fallback_and_fallback_filter_domain_ipcidr_and_geoip() {
+    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn encode_ld(field: u32, payload: &[u8], out: &mut Vec<u8>) {
+        encode_varint(((field as u64) << 3) | 2, out);
+        encode_varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+    // Build a minimal V2Ray geoip.dat containing CN = 1.2.3.0/24.
+    let mut cidr_msg = Vec::new();
+    encode_ld(1, &[1, 2, 3, 0], &mut cidr_msg);
+    encode_varint(2 << 3, &mut cidr_msg);
+    encode_varint(24, &mut cidr_msg);
+    let mut entry_msg = Vec::new();
+    encode_ld(1, b"CN", &mut entry_msg);
+    encode_ld(2, &cidr_msg, &mut entry_msg);
+    let mut geoip_dat = Vec::new();
+    encode_ld(1, &entry_msg, &mut geoip_dat);
+
+    let dir = std::env::temp_dir().join(format!("clyntis-dns-fb-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("geoip.dat"), &geoip_dat).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let primary_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_udp.local_addr().unwrap().to_string();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let primary_hits_srv = Arc::clone(&primary_hits);
+        let _primary_srv = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (n, peer) = primary_udp.recv_from(&mut buf).await.unwrap();
+                primary_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reply = Message::from_vec(&buf[..n]).unwrap();
+                let qname = reply.queries()[0].name().clone();
+                let host = qname.to_ascii().trim_end_matches('.').to_ascii_lowercase();
+                let ip = match host.as_str() {
+                    "polluted.test" => "240.0.0.1",
+                    "cn.test" => "1.2.3.4",
+                    "foreign.test" => "8.8.8.8",
+                    _ => "192.0.2.1",
+                };
+                reply
+                    .set_message_type(MessageType::Response)
+                    .set_recursion_available(true)
+                    .add_answer(Record::from_rdata(
+                        qname,
+                        60,
+                        RData::A(A(ip.parse().unwrap())),
+                    ));
+                primary_udp
+                    .send_to(&reply.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        }));
+
+        let fallback_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_udp.local_addr().unwrap().to_string();
+        let _fallback_srv = serve(
+            fallback_udp,
+            ResponseCode::NoError,
+            Duration::ZERO,
+            Some("198.51.100.10"),
+            true,
+        );
+
+        let cfg = clyntis_config::Config {
+            directory: dir.clone(),
+            geodata_mode: true,
+            ..Default::default()
+        };
+        let resources = Arc::new(crate::resources::Resources::default())
+            .with_cached_geo(&cfg, &["GEOIP,CN,DIRECT".into()]);
+
+        let resolver = Resolver::new(
+            Dns {
+                enhanced_mode: "redir-host".into(),
+                nameserver: vec![primary_addr],
+                fallback: vec![fallback_addr],
+                fallback_filter: clyntis_config::FallbackFilter {
+                    geoip: true,
+                    geoip_code: "CN".into(),
+                    geosite: vec![],
+                    ipcidr: vec!["240.0.0.0/4".into()],
+                    domain: vec!["+.google.test".into()],
+                },
+                ipv6: false,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        resolver
+            .configure(&Default::default(), None, &resources)
+            .unwrap();
+
+        // 1. Domain match goes straight to fallback without hitting primary.
+        assert_eq!(
+            resolver.lookup("www.google.test", 443).await.unwrap(),
+            vec!["198.51.100.10:443".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Primary IP matching `ipcidr` (240.0.0.1) triggers fallback.
+        assert_eq!(
+            resolver.lookup("polluted.test", 443).await.unwrap(),
+            vec!["198.51.100.10:443".parse::<SocketAddr>().unwrap()]
+        );
+
+        // 3. Primary IP in GeoIP `CN` (1.2.3.4) stays with primary.
+        assert_eq!(
+            resolver.lookup("cn.test", 443).await.unwrap(),
+            vec!["1.2.3.4:443".parse::<SocketAddr>().unwrap()]
+        );
+
+        // 4. Primary IP outside GeoIP `CN` (8.8.8.8) triggers fallback.
+        assert_eq!(
+            resolver.lookup("foreign.test", 443).await.unwrap(),
+            vec!["198.51.100.10:443".parse::<SocketAddr>().unwrap()]
+        );
+    })
+    .await
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn direct_nameserver_and_system_hosts_support() {
+    // 1. System hosts file parser handles comments, aliases, IPv4+IPv6, and bad lines.
+    let parsed = parse_hosts_file(
+        "# comment line\n\
+         127.0.0.1 localhost local.dev. # inline comment\n\
+         ::1 LOCALHOST\n\
+         not-an-ip ignored.test\n\
+         192.168.1.50 nas.lan\n",
+    );
+    assert_eq!(
+        parsed.get("localhost").map(clyntis_config::Strings::values),
+        Some(vec!["127.0.0.1".into(), "::1".into()])
+    );
+    assert_eq!(
+        parsed.get("local.dev").map(clyntis_config::Strings::values),
+        Some(vec!["127.0.0.1".into()])
+    );
+    assert_eq!(
+        parsed.get("nas.lan").map(clyntis_config::Strings::values),
+        Some(vec!["192.168.1.50".into()])
+    );
+    assert!(!parsed.contains_key("ignored.test"));
+
+    // 2. direct-nameserver is used for lookup_direct/lookup while answer() uses nameserver.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let primary_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_udp.local_addr().unwrap().to_string();
+        let _primary_srv = serve(
+            primary_udp,
+            ResponseCode::NoError,
+            Duration::ZERO,
+            Some("192.0.2.11"),
+            true,
+        );
+
+        let direct_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_udp.local_addr().unwrap().to_string();
+        let _direct_srv = serve(
+            direct_udp,
+            ResponseCode::NoError,
+            Duration::ZERO,
+            Some("198.51.100.22"),
+            true,
+        );
+
+        let resolver = Resolver::new(
+            Dns {
+                enhanced_mode: "redir-host".into(),
+                nameserver: vec![primary_addr.clone()],
+                direct_nameserver: vec![direct_addr],
+                use_system_hosts: true,
+                ipv6: false,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        assert_eq!(
+            resolver.lookup_direct("split.test", 443).await.unwrap(),
+            vec!["198.51.100.22:443".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolver.lookup("split.test", 443).await.unwrap(),
+            vec!["198.51.100.22:443".parse::<SocketAddr>().unwrap()]
+        );
+        let ans = Message::from_vec(
+            &resolver
+                .answer(&request("split.test.", 55).to_vec().unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ans.answers()[0].data(),
+            &RData::A(A("192.0.2.11".parse().unwrap()))
+        );
+
+        // When direct-nameserver is empty, lookup_direct falls back to nameserver.
+        let fallback_direct = Resolver::new(
+            Dns {
+                nameserver: vec![primary_addr],
+                ipv6: false,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        assert_eq!(
+            fallback_direct
+                .lookup_direct("fallback-direct.test", 80)
+                .await
+                .unwrap(),
+            vec!["192.0.2.11:80".parse::<SocketAddr>().unwrap()]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn quic_and_h3_url_parsing_dispatch_and_doh_polishes() {
+    // 1. URL parsing for quic:// (default port 853) and h3:// (default port 443, /dns-query).
+    let doq_default = parse_doq_server("quic://1.1.1.1").unwrap();
+    assert_eq!(doq_default.host, "1.1.1.1");
+    assert_eq!(doq_default.port, 853);
+
+    let doq_custom = parse_doq_server("quic://dns.adguard-dns.com:8853").unwrap();
+    assert_eq!(doq_custom.host, "dns.adguard-dns.com");
+    assert_eq!(doq_custom.port, 8853);
+
+    let doq_v6 = parse_doq_server("quic://[2606:4700:4700::1111]").unwrap();
+    assert_eq!(doq_v6.host, "2606:4700:4700::1111");
+    assert_eq!(doq_v6.port, 853);
+
+    assert!(parse_doq_server("udp://1.1.1.1").is_err());
+    assert!(parse_doq_server("quic://").is_err());
+
+    let (h3_t1, h3_a1, h3_p1) = parse_doh3_server("h3://1.1.1.1").unwrap();
+    assert_eq!(h3_t1.host, "1.1.1.1");
+    assert_eq!(h3_t1.port, 443);
+    assert_eq!(h3_a1, "1.1.1.1");
+    assert_eq!(h3_p1, "/dns-query");
+
+    let (h3_t2, h3_a2, h3_p2) = parse_doh3_server("h3://dns.google:8443/custom?x=1").unwrap();
+    assert_eq!(h3_t2.host, "dns.google");
+    assert_eq!(h3_t2.port, 8443);
+    assert_eq!(h3_a2, "dns.google:8443");
+    assert_eq!(h3_p2, "/custom?x=1");
+
+    assert!(parse_doh3_server("quic://1.1.1.1").is_err());
+
+    // 2. Dispatch of quic:// and h3:// sends QUIC v1 Initial datagrams over UDP.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let resolver = Resolver::new(Dns::default(), Arc::new(clyntis_platform::DefaultHooks));
+        for scheme in ["quic://", "h3://"] {
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            let url = if scheme == "h3://" {
+                format!("{scheme}{addr}/dns-query")
+            } else {
+                format!("{scheme}{addr}")
+            };
+            let q = request("quic-dispatch.test.", 0x4321);
+            let recv_fut = async {
+                let mut buf = [0u8; 2048];
+                let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+                buf[..n].to_vec()
+            };
+            let query_fut = resolver.query_upstream(&url, &q);
+            let packet = tokio::select! {
+                pkt = recv_fut => pkt,
+                res = query_fut => panic!("{scheme} unexpectedly finished before sending packet: {res:?}"),
+            };
+            assert!(packet.len() >= 1200, "{scheme} QUIC Initial must be padded");
+            assert_ne!(packet[0] & 0x80, 0, "{scheme} must send QUIC long header");
+            assert_eq!(
+                &packet[1..5],
+                &1u32.to_be_bytes(),
+                "{scheme} must use QUIC v1"
+            );
+        }
+
+        // 3. query_doh zeroes DNS query ID on the wire (RFC 8484 §4.1) and restores
+        //    the caller's ID; prefer_h3 gracefully falls back to HTTP/1.1 DoH.
+        let closed_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_udp.local_addr().unwrap().port();
+        drop(closed_udp);
+        let doh_url = format!("https://127.0.0.1:{closed_port}/dns-query");
+
+        let (doh_client, doh_server) = tokio::io::duplex(8192);
+        let seen_wire_id = Arc::new(AtomicUsize::new(usize::MAX));
+        let seen_wire_id_srv = Arc::clone(&seen_wire_id);
+        let srv_task = tokio::spawn(async move {
+            let service = hyper::service::service_fn(
+                move |req: hyper::Request<hyper::body::Incoming>| {
+                    let seen_wire_id_srv = Arc::clone(&seen_wire_id_srv);
+                    async move {
+                        use http_body_util::BodyExt;
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let mut msg = Message::from_vec(&body).unwrap();
+                        seen_wire_id_srv.store(msg.id() as usize, Ordering::SeqCst);
+                        let qname = msg.queries()[0].name().clone();
+                        msg.set_message_type(MessageType::Response)
+                            .add_answer(Record::from_rdata(
+                                qname,
+                                60,
+                                RData::A(A("192.0.2.44".parse().unwrap())),
+                            ));
+                        let resp = hyper::Response::builder()
+                            .status(200)
+                            .header(http::header::CONTENT_TYPE, "application/dns-message")
+                            .body(http_body_util::Full::new(bytes::Bytes::from(
+                                msg.to_vec().unwrap(),
+                            )))
+                            .unwrap();
+                        Ok::<_, hyper::Error>(resp)
+                    }
+                },
+            );
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(doh_server), service)
+                .await;
+        });
+        let (sender, conn) = hyper::client::conn::http1::Builder::new()
+            .handshake(hyper_util::rt::TokioIo::new(doh_client))
+            .await
+            .unwrap();
+        let doh_resolver = Resolver::new(
+            Dns {
+                prefer_h3: true,
+                ..Dns::default()
+            },
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        doh_resolver.doh_pool.push(
+            &doh_url,
+            DohConn {
+                sender,
+                _driver: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn)),
+            },
+        );
+        let orig_q = request("doh-zero-id.test.", 0xbeef);
+        let resp = doh_resolver.query_upstream(&doh_url, &orig_q).await.unwrap();
+        assert_eq!(
+            seen_wire_id.load(Ordering::SeqCst),
+            0,
+            "DoH wire query ID must be zeroed (RFC 8484 §4.1)"
+        );
+        assert_eq!(resp.id(), 0xbeef);
+        assert_eq!(
+            resp.answers()[0].data(),
+            &RData::A(A("192.0.2.44".parse().unwrap()))
+        );
+        drop(doh_resolver);
+        srv_task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn clear_cache_preserves_max_bytes_and_raw_udp_ignores_mismatched_packets() {
+    // 1. clear_cache() preserves configured max_bytes ceiling.
+    let resolver = Resolver::new(Dns::default(), Arc::new(clyntis_platform::DefaultHooks));
+    resolver.set_max_bytes(4096);
+    resolver.seed_test_cache_entry();
+    assert_eq!(resolver.cache_entry_count(), 1);
+    resolver.clear_cache();
+    assert_eq!(resolver.cache_entry_count(), 0);
+    assert_eq!(resolver.cache.lock().unwrap().max_bytes, 4096);
+
+    // 2. raw_udp ignores spoofed/mismatched UDP replies and accepts the genuine one.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
+            let req = Message::from_vec(&buf[..n]).unwrap();
+
+            // Send spoofed packet 1: wrong transaction ID.
+            let mut bad_id = req.clone();
+            bad_id
+                .set_id(req.id().wrapping_add(1))
+                .set_message_type(MessageType::Response);
+            udp.send_to(&bad_id.to_vec().unwrap(), peer).await.unwrap();
+
+            // Send spoofed packet 2: right ID, wrong question.
+            let mut bad_q = Message::new();
+            bad_q
+                .set_id(req.id())
+                .set_message_type(MessageType::Response)
+                .add_query(Query::query(
+                    Name::from_ascii("evil.spoof.").unwrap(),
+                    RecordType::A,
+                ));
+            udp.send_to(&bad_q.to_vec().unwrap(), peer).await.unwrap();
+
+            // Send genuine matching reply.
+            let mut good = req.clone();
+            let qname = good.queries()[0].name().clone();
+            good.set_message_type(MessageType::Response)
+                .add_answer(Record::from_rdata(
+                    qname,
+                    60,
+                    RData::A(A("192.0.2.123".parse().unwrap())),
+                ));
+            udp.send_to(&good.to_vec().unwrap(), peer).await.unwrap();
+        }));
+
+        let q = request("spoof-guard.test.", 0x1234);
+        let resp = resolver.raw_udp(addr, &q).await.unwrap();
+        assert_eq!(resp.id(), 0x1234);
+        assert_eq!(
+            resp.answers()[0].data(),
+            &RData::A(A("192.0.2.123".parse().unwrap()))
+        );
+    })
+    .await
+    .unwrap();
+}

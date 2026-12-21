@@ -3,10 +3,13 @@ use clyntis_config::Dns;
 use clyntis_platform::Hooks;
 use clyntis_protocol::Target;
 use hickory_proto::{
-    op::{Message, MessageType, OpCode, Query, ResponseCode},
+    op::{Edns, Message, MessageType, OpCode, Query, ResponseCode},
     rr::{
         DNSClass, Name, RData, Record, RecordType,
-        rdata::{A, AAAA},
+        rdata::{
+            A, AAAA,
+            opt::{ClientSubnet, EdnsCode, EdnsOption},
+        },
     },
 };
 use std::{
@@ -51,13 +54,52 @@ const POOL_IDLE_TTL: Duration = Duration::from_secs(45);
 /// Short timeout applied when reusing a pooled DoH/DoT connection so a
 /// half-open socket is discarded quickly and retried within the 5s race budget.
 const POOLED_QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
-/// How long nameserver-policy servers not yet heard from on this network
-/// answer alone before the plain nameservers are asked too.
-const POLICY_HEAD_START: Duration = Duration::from_millis(500);
+/// Recommended EDNS0 UDP payload size (DNS Flag Day 2020 / RFC 6891).
+const EDNS0_UDP_PAYLOAD: u16 = 1232;
+/// Bounded timeout for nameserver-policy servers before falling back to the
+/// plain nameservers on an unverified network, preventing fast public NXDOMAIN
+/// races from beating slower LAN/VPN resolvers or leaking internal names.
+const POLICY_INITIAL_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Speculative timeout for DoH3 when `prefer-h3` is enabled on `https://`
+/// upstreams, leaving headroom in the 5s race budget for HTTP/1.1 DoH fallback.
+const PREFER_H3_TIMEOUT: Duration = Duration::from_secs(2);
+/// Timeout for explicit `quic://` (DoQ) and `h3://` (DoH3) queries.
+const QUIC_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a lookup that already has IPv4 addresses waits for the AAAA
 /// query sent alongside (RFC 8305's resolution delay). An AAAA query that
 /// is never answered must not hold back a usable IPv4 result.
 const AAAA_GRACE: Duration = Duration::from_millis(50);
+
+fn make_edns0() -> Edns {
+    let mut edns = Edns::new();
+    edns.set_version(0).set_max_payload(EDNS0_UDP_PAYLOAD);
+    edns
+}
+
+fn echo_edns(request: &Message, response: &mut Message) {
+    if request.extensions().is_some() {
+        if response.extensions().is_none() {
+            response.set_edns(make_edns0());
+        }
+    } else {
+        *response.extensions_mut() = None;
+    }
+}
+
+fn parse_ecs(raw: Option<&str>) -> Option<ClientSubnet> {
+    let net: ipnet::IpNet = raw?.trim().parse().ok()?;
+    // RFC 7871 §6: host bits beyond source prefix length MUST be zeroed and
+    // scope prefix length MUST be 0 in queries.
+    Some(ClientSubnet::new(net.network(), net.prefix_len(), 0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LookupScope {
+    Default,
+    Proxy,
+    Direct,
+}
+
 /// NOERROR and NXDOMAIN settle a name; other codes say only that this
 /// server could not or would not answer.
 fn answered(response: &Message) -> bool {
@@ -67,8 +109,9 @@ fn answered(response: &Message) -> bool {
     )
 }
 fn cache_key(request: &Message) -> Result<Vec<u8>> {
-    // Keep EDNS, DNSSEC, recursion flags and query class in the cache key
-    // without cloning the Message or serializing a full DNS wire packet.
+    // Keep semantic EDNS (version, DNSSEC DO bit, ECS subnet), header flags,
+    // and query name/type/class in the cache key without cloning the Message
+    // or serializing a full DNS wire packet.
     let mut key = Vec::with_capacity(64);
     let flags = u8::from(request.op_code())
         | (u8::from(request.message_type() == MessageType::Response) << 4)
@@ -76,11 +119,32 @@ fn cache_key(request: &Message) -> Result<Vec<u8>> {
         | (u8::from(request.checking_disabled()) << 6)
         | (u8::from(request.authentic_data()) << 7);
     key.push(flags);
-    if let Some(edns) = request.extensions() {
+    let (edns_version, dnssec_ok, ecs) = match request.extensions() {
+        Some(edns) => (
+            edns.version(),
+            edns.flags().dnssec_ok,
+            match edns.option(EdnsCode::Subnet) {
+                Some(EdnsOption::Subnet(subnet)) => Some(*subnet),
+                _ => None,
+            },
+        ),
+        None => (0, false, None),
+    };
+    key.push(edns_version);
+    key.push(u8::from(dnssec_ok));
+    if let Some(subnet) = ecs {
         key.push(1);
-        key.push(edns.version());
-        key.extend_from_slice(&edns.max_payload().to_be_bytes());
-        key.push(u8::from(edns.flags().dnssec_ok));
+        match subnet.addr() {
+            IpAddr::V4(ip) => {
+                key.push(4);
+                key.extend_from_slice(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                key.push(6);
+                key.extend_from_slice(&ip.octets());
+            }
+        }
+        key.push(subnet.source_prefix());
     } else {
         key.push(0);
     }
@@ -93,6 +157,13 @@ fn cache_key(request: &Message) -> Result<Vec<u8>> {
         key.push(0);
         key.extend_from_slice(&u16::from(query.query_type()).to_be_bytes());
         key.extend_from_slice(&u16::from(query.query_class()).to_be_bytes());
+    }
+    Ok(key)
+}
+fn scoped_cache_key(request: &Message, scope: LookupScope) -> Result<Vec<u8>> {
+    let mut key = cache_key(request)?;
+    if scope == LookupScope::Direct {
+        key.push(b'D');
     }
     Ok(key)
 }
@@ -284,11 +355,11 @@ impl Cache {
 
 type InflightResult = std::result::Result<Message, String>;
 type InflightSlot = tokio::sync::watch::Receiver<Option<InflightResult>>;
-type InflightMap = Arc<Mutex<HashMap<(bool, Vec<u8>), InflightSlot>>>;
+type InflightMap = Arc<Mutex<HashMap<(LookupScope, Vec<u8>), InflightSlot>>>;
 
 struct InflightGuard {
     map: InflightMap,
-    key: Option<(bool, Vec<u8>)>,
+    key: Option<(LookupScope, Vec<u8>)>,
     tx: Option<tokio::sync::watch::Sender<Option<InflightResult>>>,
 }
 impl InflightGuard {
@@ -711,6 +782,7 @@ pub struct Resolver {
     pub config: Dns,
     hooks: Hooks,
     clock: Arc<clyntis_protocol::tls::Clock>,
+    ecs: Option<ClientSubnet>,
     cache: Arc<Mutex<Cache>>,
     proxy_cache: Arc<Mutex<Cache>>,
     proxy_cache_bytes: AtomicUsize,
@@ -736,6 +808,90 @@ struct DnsPolicy {
     wildcard_hosts: Vec<(clyntis_config::rule::Matcher, clyntis_config::Strings)>,
     nameservers: Vec<(clyntis_config::rule::Matcher, Vec<String>)>,
     filters: Vec<clyntis_config::rule::Matcher>,
+    fallback_domains: Vec<clyntis_config::rule::Matcher>,
+    fallback_geosites: Vec<clyntis_config::rule::Matcher>,
+    fallback_ipcidrs: Vec<ipnet::IpNet>,
+    fallback_geoip: Option<clyntis_config::rule::Matcher>,
+}
+fn system_hosts_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+        std::path::PathBuf::from(root)
+            .join("System32")
+            .join("drivers")
+            .join("etc")
+            .join("hosts")
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from("/etc/hosts")
+    }
+}
+fn parse_hosts_file(content: &str) -> std::collections::BTreeMap<String, clyntis_config::Strings> {
+    let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for line in content.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_ascii_whitespace();
+        let Some(ip_str) = parts.next() else {
+            continue;
+        };
+        let Ok(ip) = ip_str.parse::<IpAddr>() else {
+            continue;
+        };
+        let ip_canonical = ip.to_string();
+        for name in parts {
+            let host = name.trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty() {
+                continue;
+            }
+            let list = grouped.entry(host).or_default();
+            if !list.contains(&ip_canonical) {
+                list.push(ip_canonical.clone());
+            }
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(host, mut ips)| {
+            let value = if ips.len() == 1 {
+                clyntis_config::Strings::One(ips.pop().unwrap())
+            } else {
+                clyntis_config::Strings::Many(ips)
+            };
+            (host, value)
+        })
+        .collect()
+}
+fn load_system_hosts() -> std::collections::BTreeMap<String, clyntis_config::Strings> {
+    let path = system_hosts_path();
+    match std::fs::read_to_string(&path) {
+        Ok(content) => parse_hosts_file(&content),
+        Err(error) => {
+            tracing::debug!(path = %path.display(), %error, "unable to load system hosts file");
+            std::collections::BTreeMap::new()
+        }
+    }
+}
+fn compile_fallback_static(
+    filter: &clyntis_config::FallbackFilter,
+) -> (Vec<clyntis_config::rule::Matcher>, Vec<ipnet::IpNet>) {
+    let domains = filter
+        .domain
+        .iter()
+        .filter_map(|p| clyntis_config::rule::domain_pattern(p).ok())
+        .collect();
+    let ipcidrs = filter
+        .ipcidr
+        .iter()
+        .filter_map(|cidr| cidr.trim().parse::<ipnet::IpNet>().ok())
+        .collect();
+    (domains, ipcidrs)
 }
 fn compile_hosts(
     hosts: &std::collections::BTreeMap<String, clyntis_config::Strings>,
@@ -778,18 +934,30 @@ impl Resolver {
         hooks: Hooks,
         clock: Arc<clyntis_protocol::tls::Clock>,
     ) -> Self {
+        let ecs = parse_ecs(config.ecs.as_deref());
         let filters = config
             .fake_ip_filter
             .iter()
             .filter(|p| !p.starts_with("geosite:") && !p.starts_with("rule-set:"))
             .filter_map(|p| clyntis_config::rule::domain_pattern(p).ok())
             .collect();
+        let (hosts, wildcard_hosts) = if config.use_system_hosts {
+            compile_hosts(&load_system_hosts())
+        } else {
+            Default::default()
+        };
+        let (fallback_domains, fallback_ipcidrs) = compile_fallback_static(&config.fallback_filter);
         Self {
             config,
             hooks,
             clock,
+            ecs,
             policy: Arc::new(RwLock::new(DnsPolicy {
+                hosts,
+                wildcard_hosts,
                 filters,
+                fallback_domains,
+                fallback_ipcidrs,
                 ..DnsPolicy::default()
             })),
             reachable: Arc::new(Mutex::new(HashMap::new())),
@@ -811,6 +979,7 @@ impl Resolver {
             config: self.config.clone(),
             hooks: self.hooks.clone(),
             clock: self.clock.clone(),
+            ecs: self.ecs,
             cache: Arc::clone(&self.cache),
             proxy_cache: Arc::clone(&self.proxy_cache),
             proxy_cache_bytes: AtomicUsize::new(self.proxy_cache_bytes.load(Ordering::Relaxed)),
@@ -897,7 +1066,12 @@ impl Resolver {
             .chain(ordered(&self.config.nameserver_policy))
             .map(|(key, value)| Ok((matcher(key, resources)?, value.values())))
             .collect::<Result<Vec<_>>>()?;
-        let mut merged_hosts = hosts.clone();
+        let mut merged_hosts = if self.config.use_system_hosts {
+            load_system_hosts()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        merged_hosts.extend(hosts.clone());
         if let Some(network) = network {
             merged_hosts.extend(network.hosts.clone());
         }
@@ -908,11 +1082,47 @@ impl Resolver {
             .iter()
             .map(|p| matcher(p, resources))
             .collect::<Result<Vec<_>>>()?;
+        let (fallback_domains, fallback_ipcidrs) =
+            compile_fallback_static(&self.config.fallback_filter);
+        let fallback_geosites = self
+            .config
+            .fallback_filter
+            .geosite
+            .iter()
+            .filter_map(|tag| {
+                let cond =
+                    clyntis_config::rule::Matcher::parse_condition(&format!("GEOSITE,{tag}"))
+                        .ok()?;
+                let bound = resources.bind(&cond).ok()?;
+                if matches!(&bound, clyntis_config::rule::Matcher::Or(c) if c.is_empty()) {
+                    None
+                } else {
+                    Some(bound)
+                }
+            })
+            .collect();
+        let fallback_geoip = if self.config.fallback_filter.geoip
+            && !self.config.fallback_filter.geoip_code.is_empty()
+        {
+            clyntis_config::rule::Matcher::parse_condition(&format!(
+                "GEOIP,{}",
+                self.config.fallback_filter.geoip_code
+            ))
+            .ok()
+            .and_then(|cond| resources.bind(&cond).ok())
+            .filter(|bound| !matches!(bound, clyntis_config::rule::Matcher::Or(c) if c.is_empty()))
+        } else {
+            None
+        };
         *self.policy.write().unwrap() = DnsPolicy {
             hosts,
             wildcard_hosts,
             nameservers,
             filters,
+            fallback_domains,
+            fallback_geosites,
+            fallback_ipcidrs,
+            fallback_geoip,
         };
         self.configured.store(true, Ordering::Relaxed);
         if clear_cache {
@@ -930,7 +1140,16 @@ impl Resolver {
         self.adblock.read().unwrap().clone()
     }
     pub fn set_hosts(&self, hosts: &std::collections::BTreeMap<String, clyntis_config::Strings>) {
-        let (exact, wildcard_hosts) = compile_hosts(hosts);
+        let merged;
+        let source = if self.config.use_system_hosts {
+            let mut m = load_system_hosts();
+            m.extend(hosts.clone());
+            merged = m;
+            &merged
+        } else {
+            hosts
+        };
+        let (exact, wildcard_hosts) = compile_hosts(source);
         let mut policy = self.policy.write().unwrap();
         policy.hosts = exact;
         policy.wildcard_hosts = wildcard_hosts;
@@ -951,8 +1170,20 @@ impl Resolver {
             .map(|(_, v)| v.values())
     }
     pub async fn lookup_proxy(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-        let proxy = !self.config.proxy_server_nameserver.is_empty();
-        self.lookup_inner(host, port, proxy).await
+        let scope = if self.config.proxy_server_nameserver.is_empty() {
+            LookupScope::Default
+        } else {
+            LookupScope::Proxy
+        };
+        self.lookup_inner(host, port, scope).await
+    }
+    pub async fn lookup_direct(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        let scope = if self.config.direct_nameserver.is_empty() {
+            LookupScope::Default
+        } else {
+            LookupScope::Direct
+        };
+        self.lookup_inner(host, port, scope).await
     }
     fn is_fake_ip(&self, ip: IpAddr) -> bool {
         self.config.enhanced_mode == "fake-ip"
@@ -1092,7 +1323,11 @@ impl Resolver {
         self.proxy_cache.lock().unwrap().evict_to_bytes(max_bytes);
     }
     pub fn clear_cache(&self) {
-        *self.cache.lock().unwrap() = Cache::default();
+        {
+            let mut cache = self.cache.lock().unwrap();
+            let max_bytes = cache.max_bytes;
+            *cache = Cache::new(max_bytes);
+        }
         *self.proxy_cache.lock().unwrap() =
             Cache::new(self.proxy_cache_bytes.load(Ordering::Relaxed));
         self.reachable.lock().unwrap().clear();
@@ -1119,9 +1354,19 @@ impl Resolver {
         self.cache.lock().unwrap().entries.len()
     }
     pub async fn lookup(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-        self.lookup_inner(host, port, false).await
+        let scope = if self.config.direct_nameserver.is_empty() {
+            LookupScope::Default
+        } else {
+            LookupScope::Direct
+        };
+        self.lookup_inner(host, port, scope).await
     }
-    async fn lookup_inner(&self, host: &str, port: u16, proxy: bool) -> Result<Vec<SocketAddr>> {
+    async fn lookup_inner(
+        &self,
+        host: &str,
+        port: u16,
+        scope: LookupScope,
+    ) -> Result<Vec<SocketAddr>> {
         let mut host = host.trim_end_matches('.').to_ascii_lowercase();
         // hosts entries come first: a device's LAN address configured for one
         // network wins over its tailnet name (same short name in MagicDNS).
@@ -1144,7 +1389,7 @@ impl Resolver {
             );
             host = values[0].trim_end_matches('.').to_ascii_lowercase();
         }
-        if !proxy {
+        if scope != LookupScope::Proxy {
             let tailnet = self.tailnet.read().unwrap().clone();
             if let Some(ip) = tailnet.and_then(|names| names(&host)) {
                 return Ok(vec![SocketAddr::new(ip, port)]);
@@ -1154,10 +1399,10 @@ impl Resolver {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
-        let a = self.records_in(host, RecordType::A, proxy);
+        let a = self.records_in(host, RecordType::A, scope);
         let aaaa = async {
             if self.config.ipv6 {
-                self.records_in(host, RecordType::AAAA, proxy).await
+                self.records_in(host, RecordType::AAAA, scope).await
             } else {
                 Ok(vec![])
             }
@@ -1210,14 +1455,33 @@ impl Resolver {
         }
         Ok(addresses)
     }
-    async fn records_in(&self, host: &str, kind: RecordType, proxy: bool) -> Result<Vec<Record>> {
+    fn apply_ecs_to(&self, msg: &mut Message) {
+        let Some(ecs) = self.ecs else {
+            return;
+        };
+        let edns = msg.extensions_mut().get_or_insert_with(make_edns0);
+        let has_ecs = edns.option(EdnsCode::Subnet).is_some();
+        if !has_ecs || self.config.ecs_override {
+            if has_ecs {
+                edns.options_mut().remove(EdnsCode::Subnet);
+            }
+            edns.options_mut().insert(EdnsOption::Subnet(ecs));
+        }
+    }
+    async fn records_in(
+        &self,
+        host: &str,
+        kind: RecordType,
+        scope: LookupScope,
+    ) -> Result<Vec<Record>> {
         let query = Query::query(absolute_name(host)?, kind);
         let mut request = Message::new();
         request
             .set_id(uuid::Uuid::new_v4().as_u128() as u16)
             .set_recursion_desired(true)
+            .set_edns(make_edns0())
             .add_query(query);
-        let response = self.cached_exchange_in(&request, proxy).await?;
+        let response = self.cached_exchange_in(&request, scope).await?;
         tracing::debug!(
             %host,
             record_type = ?kind,
@@ -1253,8 +1517,8 @@ impl Resolver {
         }
         Ok(())
     }
-    fn spawn_refresh(&self, request: &Message, key: Vec<u8>, proxy: bool) {
-        let inflight_key = (proxy, key.clone());
+    fn spawn_refresh(&self, request: &Message, key: Vec<u8>, scope: LookupScope) {
+        let inflight_key = (scope, key.clone());
         let guard = {
             let mut inflight = self.inflight.lock().unwrap();
             if inflight.contains_key(&inflight_key) {
@@ -1271,12 +1535,12 @@ impl Resolver {
         let bg = self.bg_clone();
         let req = request.clone();
         tokio::spawn(async move {
-            let cache = if proxy { &bg.proxy_cache } else { &bg.cache };
-            let result = if proxy {
-                bg.race(&bg.config.proxy_server_nameserver, &req).await
+            let cache = if scope == LookupScope::Proxy {
+                &bg.proxy_cache
             } else {
-                bg.exchange(&req).await
+                &bg.cache
             };
+            let result = bg.exchange_for_scope(&req, scope).await;
             match result {
                 Ok(response) => {
                     if let Err(error) = Self::cache_store(cache, key, &response) {
@@ -1292,25 +1556,33 @@ impl Resolver {
         });
     }
     async fn cached_exchange(&self, request: &Message) -> Result<Message> {
-        self.cached_exchange_in(request, false).await
+        self.cached_exchange_in(request, LookupScope::Default).await
     }
-    async fn cached_exchange_in(&self, request: &Message, proxy: bool) -> Result<Message> {
-        let cache = if proxy {
+    async fn cached_exchange_in(&self, request: &Message, scope: LookupScope) -> Result<Message> {
+        let mut owned;
+        let request = if self.ecs.is_some() {
+            owned = request.clone();
+            self.apply_ecs_to(&mut owned);
+            &owned
+        } else {
+            request
+        };
+        let cache = if scope == LookupScope::Proxy {
             &self.proxy_cache
         } else {
             &self.cache
         };
-        let key = cache_key(request)?;
+        let key = scoped_cache_key(request, scope)?;
         loop {
             match cache.lock().unwrap().get(&key, request.id()) {
                 CacheLookup::Fresh(response) => return Ok(response),
                 CacheLookup::Stale(response) => {
-                    self.spawn_refresh(request, key, proxy);
+                    self.spawn_refresh(request, key, scope);
                     return Ok(response);
                 }
                 CacheLookup::Miss => {}
             }
-            let inflight_key = (proxy, key.clone());
+            let inflight_key = (scope, key.clone());
             let role = {
                 let mut inflight = self.inflight.lock().unwrap();
                 if let Some(rx) = inflight.get(&inflight_key) {
@@ -1323,7 +1595,7 @@ impl Resolver {
                         CacheLookup::Fresh(response) => return Ok(response),
                         CacheLookup::Stale(response) => {
                             drop(inflight);
-                            self.spawn_refresh(request, key, proxy);
+                            self.spawn_refresh(request, key, scope);
                             return Ok(response);
                         }
                         CacheLookup::Miss => {}
@@ -1339,12 +1611,7 @@ impl Resolver {
             };
             match role {
                 Ok(guard) => {
-                    let result = if proxy {
-                        self.race(&self.config.proxy_server_nameserver, request)
-                            .await
-                    } else {
-                        self.exchange(request).await
-                    };
+                    let result = self.exchange_for_scope(request, scope).await;
                     match result {
                         Ok(response) => {
                             if let Err(error) = Self::cache_store(cache, key, &response) {
@@ -1387,8 +1654,18 @@ impl Resolver {
             }
         }
     }
-    async fn exchange(&self, request: &Message) -> Result<Message> {
-        let host = request
+    async fn exchange_for_scope(&self, request: &Message, scope: LookupScope) -> Result<Message> {
+        match scope {
+            LookupScope::Proxy => {
+                self.race(&self.config.proxy_server_nameserver, request)
+                    .await
+            }
+            LookupScope::Direct => self.exchange_direct(request).await,
+            LookupScope::Default => self.exchange(request).await,
+        }
+    }
+    fn query_host(request: &Message) -> String {
+        request
             .queries()
             .first()
             .map(|q| {
@@ -1397,26 +1674,96 @@ impl Resolver {
                     .trim_end_matches('.')
                     .to_ascii_lowercase()
             })
-            .unwrap_or_default();
-        let policy = self
-            .policy
+            .unwrap_or_default()
+    }
+    fn policy_servers_for(&self, host: &str) -> Option<Vec<String>> {
+        self.policy
             .read()
             .unwrap()
             .nameservers
             .iter()
-            .find(|(m, _)| m.evaluate(&host, None, 0, "", false) == Some(true))
-            .map(|(_, v)| v.clone());
-        let Some(servers) = policy else {
+            .find(|(m, _)| m.evaluate(host, None, 0, "", false) == Some(true))
+            .map(|(_, v)| v.clone())
+    }
+    fn matches_fallback_domain(&self, host: &str) -> bool {
+        let policy = self.policy.read().unwrap();
+        policy
+            .fallback_domains
+            .iter()
+            .chain(policy.fallback_geosites.iter())
+            .any(|m| m.evaluate(host, None, 0, "", false) == Some(true))
+    }
+    fn response_triggers_fallback(&self, response: &Message) -> bool {
+        let policy = self.policy.read().unwrap();
+        let check_geoip = self.config.fallback_filter.geoip && policy.fallback_geoip.is_some();
+        if policy.fallback_ipcidrs.is_empty() && !check_geoip {
+            return false;
+        }
+        for record in response.answers() {
+            let ip = match record.data() {
+                RData::A(ip) => IpAddr::V4(ip.0),
+                RData::AAAA(ip) => IpAddr::V6(ip.0),
+                _ => continue,
+            };
+            if policy.fallback_ipcidrs.iter().any(|net| net.contains(&ip)) {
+                return true;
+            }
+            if check_geoip
+                && let Some(geoip) = &policy.fallback_geoip
+                && geoip.evaluate("", Some(ip), 0, "", false) != Some(true)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    async fn exchange_direct(&self, request: &Message) -> Result<Message> {
+        let host = Self::query_host(request);
+        if let Some(servers) = self.policy_servers_for(&host) {
+            return self.exchange_policy(&host, &servers, request).await;
+        }
+        self.race(&self.config.direct_nameserver, request).await
+    }
+    async fn exchange(&self, request: &Message) -> Result<Message> {
+        let host = Self::query_host(request);
+        if let Some(servers) = self.policy_servers_for(&host) {
+            return self.exchange_policy(&host, &servers, request).await;
+        }
+        if self.config.fallback.is_empty() {
             return self.race(&self.config.nameserver, request).await;
+        }
+        if self.matches_fallback_domain(&host) {
+            return self.race(&self.config.fallback, request).await;
+        }
+        let primary = match self.race(&self.config.nameserver, request).await {
+            Ok(response) => response,
+            Err(error) => {
+                return self
+                    .race(&self.config.fallback, request)
+                    .await
+                    .map_err(|fb| fb.context(error));
+            }
         };
-        self.exchange_policy(&host, &servers, request).await
+        if self.response_triggers_fallback(&primary) {
+            match self.race(&self.config.fallback, request).await {
+                Ok(fallback) => return Ok(fallback),
+                Err(error) => {
+                    tracing::debug!(
+                        %host,
+                        error = %error,
+                        "fallback DNS upstream failed; using primary response"
+                    );
+                }
+            }
+        }
+        Ok(primary)
     }
     /// A policy server is often only reachable on one network (a home LAN
     /// resolver): away from it its names must still resolve, through the
     /// plain nameservers, without waiting out its timeout on every lookup.
-    /// Servers that answered on this network are waited for; unknown ones get
-    /// a head start; unreachable ones race the nameservers, so they take over
-    /// again as soon as they answer first. A reply, even NXDOMAIN, is final.
+    /// Wait for reachable or unverified policy servers alone (up to a bounded
+    /// timeout) before falling back so internal names are not leaked and slow
+    /// LAN/VPN resolvers are never beaten by a fast public NXDOMAIN.
     async fn exchange_policy(
         &self,
         host: &str,
@@ -1433,57 +1780,88 @@ impl Resolver {
                 tracing::info!(
                     host,
                     servers = ?servers,
-                    "[DNS] policy nameservers unreachable on this network; nameserver answers too"
+                    "[DNS] policy nameservers unreachable on this network; falling back to nameserver"
                 );
             }
         };
-        let head_start = match self.reachable.lock().unwrap().get(servers) {
-            Some(true) => None,
-            None => Some(POLICY_HEAD_START),
-            Some(false) => Some(Duration::ZERO),
-        };
-        let policy = self.race(servers, request);
-        tokio::pin!(policy);
-        let early = match head_start {
-            None => Some(policy.as_mut().await),
-            Some(wait) => tokio::time::timeout(wait, policy.as_mut()).await.ok(),
-        };
-        let fallback = self.race(&self.config.nameserver, request);
-        match early {
-            Some(Ok(response)) => {
-                mark(true);
-                return Ok(response);
-            }
-            Some(Err(error)) => {
-                mark(false);
-                return fallback.await.map_err(|fallback| fallback.context(error));
-            }
-            None => {}
-        }
-        tokio::pin!(fallback);
-        tokio::select! {
-            biased;
-            result = &mut policy => match result {
-                Ok(response) => {
+        let state = self.reachable.lock().unwrap().get(servers).copied();
+        match state {
+            Some(true) => match self.race(servers, request).await {
+                Ok(response) => Ok(response),
+                Err(error) => {
+                    mark(false);
+                    self.race(&self.config.nameserver, request)
+                        .await
+                        .map_err(|fallback| fallback.context(error))
+                }
+            },
+            None => match tokio::time::timeout(POLICY_INITIAL_TIMEOUT, self.race(servers, request))
+                .await
+            {
+                Ok(Ok(response)) => {
                     mark(true);
                     Ok(response)
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     mark(false);
-                    fallback.await.map_err(|fallback| fallback.context(error))
+                    self.race(&self.config.nameserver, request)
+                        .await
+                        .map_err(|fallback| fallback.context(error))
+                }
+                Err(_) => {
+                    let error = anyhow::anyhow!(
+                        "policy nameservers timed out after {POLICY_INITIAL_TIMEOUT:?}"
+                    );
+                    mark(false);
+                    self.race(&self.config.nameserver, request)
+                        .await
+                        .map_err(|fallback| fallback.context(error))
                 }
             },
-            result = &mut fallback => match result {
-                Ok(response) => {
-                    mark(false);
-                    Ok(response)
+            Some(false) => {
+                let policy =
+                    tokio::time::timeout(POLICY_INITIAL_TIMEOUT, self.race(servers, request));
+                let fallback = self.race(&self.config.nameserver, request);
+                tokio::pin!(policy, fallback);
+                tokio::select! {
+                    biased;
+                    result = &mut policy => match result {
+                        Ok(Ok(response)) => {
+                            mark(true);
+                            Ok(response)
+                        }
+                        Ok(Err(error)) => {
+                            fallback.await.map_err(|fallback| fallback.context(error))
+                        }
+                        Err(_) => {
+                            let error = anyhow::anyhow!(
+                                "policy nameservers timed out after {POLICY_INITIAL_TIMEOUT:?}"
+                            );
+                            fallback.await.map_err(|fallback| fallback.context(error))
+                        }
+                    },
+                    result = &mut fallback => match result {
+                        Ok(response) if response.response_code() != ResponseCode::NXDomain => {
+                            Ok(response)
+                        }
+                        Ok(nxdomain) => match policy.await {
+                            Ok(Ok(response)) => {
+                                mark(true);
+                                Ok(response)
+                            }
+                            _ => Ok(nxdomain),
+                        },
+                        Err(fallback_err) => match policy.await {
+                            Ok(Ok(response)) => {
+                                mark(true);
+                                Ok(response)
+                            }
+                            Ok(Err(error)) => Err(error.context(fallback_err)),
+                            Err(_) => Err(fallback_err),
+                        },
+                    },
                 }
-                Err(fallback) => {
-                    let result = policy.await;
-                    mark(result.is_ok());
-                    result.map_err(|error| error.context(fallback))
-                }
-            },
+            }
         }
     }
     /// Asks every upstream at once and takes the first answer: trying them
@@ -1544,6 +1922,77 @@ impl Resolver {
         }
         None
     }
+    async fn query_bootstrap_server(&self, server: &str, msg: &Message) -> Result<Message> {
+        fn literal_addr(target: &Target) -> Result<SocketAddr> {
+            let ip: IpAddr = target.host.parse().with_context(|| {
+                format!("bootstrap server {} must use a literal IP", target.host)
+            })?;
+            Ok(SocketAddr::new(ip, target.port))
+        }
+        if server.starts_with("h3://") {
+            let (target, authority, path) = parse_doh3_server(server)?;
+            let addr = literal_addr(&target)?;
+            return self
+                .query_doh3_at(addr, &target.host, &authority, &path, msg, QUIC_DNS_TIMEOUT)
+                .await;
+        }
+        if server.starts_with("quic://") {
+            let target = parse_doq_server(server)?;
+            let addr = literal_addr(&target)?;
+            return self
+                .query_doq_at(addr, &target.host, msg, QUIC_DNS_TIMEOUT)
+                .await;
+        }
+        if server.starts_with("https://") {
+            let (target, authority, path) = parse_doh3_server(server)?;
+            let addr = literal_addr(&target)?;
+            if self.config.prefer_h3 {
+                match self
+                    .query_doh3_at(
+                        addr,
+                        &target.host,
+                        &authority,
+                        &path,
+                        msg,
+                        PREFER_H3_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(response) => return Ok(response),
+                    Err(error) => {
+                        tracing::debug!(
+                            %server,
+                            error = %error,
+                            "bootstrap DoH3 failed with prefer-h3; falling back to HTTP/1.1 DoH"
+                        );
+                    }
+                }
+            }
+            let uri: http::Uri = server.parse()?;
+            return self
+                .query_doh_at(server, &uri, &target.host, addr, msg)
+                .await;
+        }
+        if let Some(raw) = server.strip_prefix("tls://") {
+            let target = parse_server(raw, 853)?;
+            let addr = literal_addr(&target)?;
+            return self.query_dot_at(server, &target.host, addr, msg).await;
+        }
+        if let Some(raw) = server.strip_prefix("tcp://") {
+            let target = parse_server(raw, 53)?;
+            let addr = literal_addr(&target)?;
+            return self.raw_tcp(addr, msg).await;
+        }
+        let raw = server.trim_start_matches("udp://");
+        let target = parse_server(raw, 53)?;
+        let addr = literal_addr(&target)?;
+        let response = self.raw_udp(addr, msg).await?;
+        if response.truncated() {
+            self.raw_tcp(addr, msg).await
+        } else {
+            Ok(response)
+        }
+    }
     async fn bootstrap(&self, host: &str, port: u16) -> Result<SocketAddr> {
         if let Ok(ip) = host.parse() {
             return Ok(SocketAddr::new(ip, port));
@@ -1556,7 +2005,9 @@ impl Resolver {
             let mut msg = Message::new();
             msg.set_id(uuid::Uuid::new_v4().as_u128() as u16)
                 .set_recursion_desired(true)
+                .set_edns(make_edns0())
                 .add_query(Query::query(absolute_name(&host)?, kind));
+            self.apply_ecs_to(&mut msg);
             let key = cache_key(&msg)?;
             match self.cache.lock().unwrap().get(&key, msg.id()) {
                 CacheLookup::Fresh(cached) | CacheLookup::Stale(cached) => {
@@ -1569,25 +2020,32 @@ impl Resolver {
             }
             let mut negative = None;
             for server in &self.config.default_nameserver {
-                let (raw, default_port) = if let Some(raw) = server.strip_prefix("tls://") {
-                    (raw, 853)
-                } else if let Some(raw) = server.strip_prefix("tcp://") {
-                    (raw, 53)
-                } else {
-                    (server.trim_start_matches("udp://"), 53)
-                };
-                let addr = parse_server(raw, default_port)?;
-                let Ok(ip) = addr.host.parse::<IpAddr>() else {
-                    continue;
-                };
-                if let Ok(response) = self.raw_udp(SocketAddr::new(ip, addr.port), &msg).await {
-                    if let Some(found) = self.first_bootstrap_addr(&response, port) {
-                        let _ = Self::cache_store(&self.cache, key, &response);
-                        return Ok(found);
+                let result = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.query_bootstrap_server(server, &msg),
+                )
+                .await;
+                let response = match result {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(error)) => {
+                        tracing::debug!(
+                            %server,
+                            error = %error,
+                            "DNS bootstrap server failed; trying next"
+                        );
+                        continue;
                     }
-                    if answered(&response) && negative.is_none() {
-                        negative = Some(response);
+                    Err(_) => {
+                        tracing::debug!(%server, "DNS bootstrap server timed out; trying next");
+                        continue;
                     }
+                };
+                if let Some(found) = self.first_bootstrap_addr(&response, port) {
+                    let _ = Self::cache_store(&self.cache, key, &response);
+                    return Ok(found);
+                }
+                if answered(&response) && negative.is_none() {
+                    negative = Some(response);
                 }
             }
             if let Some(response) = negative {
@@ -1596,16 +2054,13 @@ impl Resolver {
         }
         anyhow::bail!("DNS bootstrap failed")
     }
-    async fn connect_doh(&self, server: &str) -> Result<(http::Uri, DohConn)> {
-        let uri: http::Uri = server.parse()?;
-        let target = Target::from_uri(&uri, 443)?;
-        let addr = self.bootstrap(&target.host, target.port).await?;
+    async fn connect_doh_addr(&self, server_name: &str, addr: SocketAddr) -> Result<DohConn> {
         let socket = clyntis_platform::tcp_connect(addr, &*self.hooks).await?;
         let tls = clyntis_protocol::tls::SecureConnector::new(self.clock.clone())
             .connect(
                 Box::new(socket),
                 &clyntis_protocol::tls::TlsConnectConfig {
-                    server_name: target.host,
+                    server_name: server_name.to_owned(),
                     alpn: vec!["http/1.1".into()],
                     verify_cert: true,
                     fingerprint: clyntis_protocol::tls::TlsFingerprint::Native,
@@ -1618,13 +2073,17 @@ impl Resolver {
             .handshake(hyper_util::rt::TokioIo::new(tls))
             .await?;
         let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
-        Ok((
-            uri,
-            DohConn {
-                sender,
-                _driver: driver,
-            },
-        ))
+        Ok(DohConn {
+            sender,
+            _driver: driver,
+        })
+    }
+    async fn connect_doh(&self, server: &str) -> Result<(http::Uri, DohConn)> {
+        let uri: http::Uri = server.parse()?;
+        let target = Target::from_uri(&uri, 443)?;
+        let addr = self.bootstrap(&target.host, target.port).await?;
+        let conn = self.connect_doh_addr(&target.host, addr).await?;
+        Ok((uri, conn))
     }
     async fn send_doh_on(
         conn: &mut DohConn,
@@ -1759,39 +2218,170 @@ impl Resolver {
         }
         Ok(msg)
     }
+    async fn query_doh_at(
+        &self,
+        server: &str,
+        uri: &http::Uri,
+        server_name: &str,
+        addr: SocketAddr,
+        request: &Message,
+    ) -> Result<Message> {
+        // RFC 8484 §4.1: zero the DNS Message ID in DoH queries.
+        let mut doh_request = request.clone();
+        doh_request.set_id(0);
+        let wire = doh_request.to_vec()?;
+        let mut response = Self::query_doh_with(
+            &self.doh_pool,
+            server,
+            uri,
+            &wire,
+            &doh_request,
+            POOLED_QUERY_TIMEOUT,
+            || self.connect_doh_addr(server_name, addr),
+        )
+        .await?;
+        response.set_id(request.id());
+        Ok(response)
+    }
     async fn query_doh(&self, server: &str, request: &Message) -> Result<Message> {
         let uri: http::Uri = server.parse()?;
-        let wire = request.to_vec()?;
+        // RFC 8484 §4.1: zero the DNS Message ID in DoH queries.
+        let mut doh_request = request.clone();
+        doh_request.set_id(0);
+        let wire = doh_request.to_vec()?;
         // Note: `clyntis-core` depends on `hyper` with `http1` only (no `h2`),
         // so DoH uses HTTP/1.1 keep-alive connections with per-server cold
         // handshake singleflight to coalesce concurrent A/AAAA bursts.
-        Self::query_doh_with(
+        let mut response = Self::query_doh_with(
             &self.doh_pool,
             server,
             &uri,
             &wire,
-            request,
+            &doh_request,
             POOLED_QUERY_TIMEOUT,
             || async { self.connect_doh(server).await.map(|(_, conn)| conn) },
         )
-        .await
+        .await?;
+        response.set_id(request.id());
+        Ok(response)
     }
-    async fn connect_dot(&self, raw: &str) -> Result<clyntis_protocol::BoxStream> {
-        let target = parse_server(raw, 853)?;
+    async fn query_doq_at(
+        &self,
+        addr: SocketAddr,
+        server_name: &str,
+        request: &Message,
+        timeout: Duration,
+    ) -> Result<Message> {
+        // RFC 9250 §4.2.1: DNS Message ID MUST be 0 over QUIC.
+        let mut doq_request = request.clone();
+        doq_request.set_id(0);
+        let wire = doq_request.to_vec()?;
+        let raw = clyntis_protocol::quic::query_doq(
+            &[addr],
+            server_name,
+            &wire,
+            timeout,
+            false,
+            None,
+            None,
+        )
+        .await?;
+        let mut response = Message::from_vec(&raw)?;
+        validate_response(&doq_request, &response)?;
+        response.set_id(request.id());
+        Ok(response)
+    }
+    async fn query_doq(
+        &self,
+        server: &str,
+        request: &Message,
+        timeout: Duration,
+    ) -> Result<Message> {
+        let target = parse_doq_server(server)?;
         let addr = self.bootstrap(&target.host, target.port).await?;
+        self.query_doq_at(addr, &target.host, request, timeout)
+            .await
+    }
+    async fn query_doh3_at(
+        &self,
+        addr: SocketAddr,
+        server_name: &str,
+        authority: &str,
+        path: &str,
+        request: &Message,
+        timeout: Duration,
+    ) -> Result<Message> {
+        // RFC 8484 §4.1: zero the DNS Message ID in DoH3 queries.
+        let mut doh_request = request.clone();
+        doh_request.set_id(0);
+        let wire = doh_request.to_vec()?;
+        let raw = clyntis_protocol::quic::query_doh3(
+            &[addr],
+            server_name,
+            authority,
+            path,
+            &wire,
+            timeout,
+            false,
+            None,
+            None,
+        )
+        .await?;
+        let mut response = Message::from_vec(&raw)?;
+        validate_response(&doh_request, &response)?;
+        response.set_id(request.id());
+        Ok(response)
+    }
+    async fn query_doh3(
+        &self,
+        server: &str,
+        request: &Message,
+        timeout: Duration,
+    ) -> Result<Message> {
+        let (target, authority, path) = parse_doh3_server(server)?;
+        let addr = self.bootstrap(&target.host, target.port).await?;
+        self.query_doh3_at(addr, &target.host, &authority, &path, request, timeout)
+            .await
+    }
+    async fn connect_dot_addr(
+        &self,
+        server_name: &str,
+        addr: SocketAddr,
+    ) -> Result<clyntis_protocol::BoxStream> {
         let socket = clyntis_platform::tcp_connect(addr, &*self.hooks).await?;
         clyntis_protocol::tls::SecureConnector::new(self.clock.clone())
             .connect(
                 Box::new(socket),
                 &clyntis_protocol::tls::TlsConnectConfig {
-                    server_name: target.host,
-                    alpn: Vec::new(),
+                    server_name: server_name.to_owned(),
+                    alpn: vec!["dot".into()],
                     verify_cert: true,
                     fingerprint: clyntis_protocol::tls::TlsFingerprint::Native,
                     reality: None,
                 },
             )
             .await
+    }
+    async fn connect_dot(&self, raw: &str) -> Result<clyntis_protocol::BoxStream> {
+        let target = parse_server(raw, 853)?;
+        let addr = self.bootstrap(&target.host, target.port).await?;
+        self.connect_dot_addr(&target.host, addr).await
+    }
+    async fn query_dot_at(
+        &self,
+        server: &str,
+        server_name: &str,
+        addr: SocketAddr,
+        request: &Message,
+    ) -> Result<Message> {
+        Self::query_dot_with(
+            &self.dot_pool,
+            server,
+            request,
+            POOLED_QUERY_TIMEOUT,
+            || self.connect_dot_addr(server_name, addr),
+        )
+        .await
     }
     async fn query_dot_with<F, Fut>(
         pool: &ConnPool<clyntis_protocol::BoxStream>,
@@ -1840,7 +2430,25 @@ impl Resolver {
         .await
     }
     async fn query_upstream(&self, server: &str, request: &Message) -> Result<Message> {
+        if server.starts_with("h3://") {
+            return self.query_doh3(server, request, QUIC_DNS_TIMEOUT).await;
+        }
+        if server.starts_with("quic://") {
+            return self.query_doq(server, request, QUIC_DNS_TIMEOUT).await;
+        }
         if server.starts_with("https://") {
+            if self.config.prefer_h3 {
+                match self.query_doh3(server, request, PREFER_H3_TIMEOUT).await {
+                    Ok(response) => return Ok(response),
+                    Err(error) => {
+                        tracing::debug!(
+                            %server,
+                            error = %error,
+                            "DoH3 failed with prefer-h3; falling back to HTTP/1.1 DoH"
+                        );
+                    }
+                }
+            }
             return self.query_doh(server, request).await;
         }
         if let Some(raw) = server.strip_prefix("tls://") {
@@ -1882,7 +2490,13 @@ impl Resolver {
             loop {
                 match tokio::time::timeout_at(resend, socket.readable()).await {
                     Ok(Ok(())) => match try_recv_dns_message(&socket, request) {
-                        Ok(result) => return result,
+                        Ok(Ok(response)) => return Ok(response),
+                        Ok(Err(mismatch)) => {
+                            // RFC 5452 §9.2: ignore spoofed/mismatched UDP
+                            // packets and keep waiting for the genuine reply.
+                            tracing::debug!(%addr, error = %mismatch, "ignoring mismatched UDP DNS packet");
+                            continue;
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                         Err(e) => return Err(e.into()),
                     },
@@ -1919,12 +2533,17 @@ impl Resolver {
         Ok(response)
     }
     fn is_fake_ip_excluded(&self, host: &str) -> bool {
-        self.policy
+        let matched = self
+            .policy
             .read()
             .unwrap()
             .filters
             .iter()
-            .any(|m| m.evaluate(host, None, 0, "", false) == Some(true))
+            .any(|m| m.evaluate(host, None, 0, "", false) == Some(true));
+        match self.config.fake_ip_filter_mode {
+            clyntis_config::FakeIpFilterMode::Blacklist => matched,
+            clyntis_config::FakeIpFilterMode::Whitelist => !matched,
+        }
     }
     pub async fn answer(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         let request = Message::from_vec(bytes)?;
@@ -1968,6 +2587,7 @@ impl Resolver {
             } {
                 response.add_answer(Record::from_rdata(query.name().clone(), 300, data));
             }
+            echo_edns(&request, &mut response);
             return Ok(response.to_vec()?);
         }
         let mut response = Message::new();
@@ -1981,18 +2601,20 @@ impl Resolver {
             && query.query_type() == RecordType::AAAA
             && !self.config.ipv6
         {
+            echo_edns(&request, &mut response);
             return Ok(response.to_vec()?);
         }
         if self.host_values(&host).is_some()
             && query.query_class() == DNSClass::IN
             && matches!(query.query_type(), RecordType::HTTPS | RecordType::SVCB)
         {
+            echo_edns(&request, &mut response);
             return Ok(response.to_vec()?);
         }
         if self.host_values(&host).is_some()
             && matches!(query.query_type(), RecordType::A | RecordType::AAAA)
         {
-            match self.lookup(&host, 0).await {
+            match self.lookup_inner(&host, 0, LookupScope::Default).await {
                 Ok(addresses) => {
                     for addr in addresses {
                         let data = match addr.ip() {
@@ -2013,6 +2635,7 @@ impl Resolver {
                     response.set_response_code(ResponseCode::ServFail);
                 }
             }
+            echo_edns(&request, &mut response);
             return Ok(response.to_vec()?);
         }
         if self.config.enhanced_mode == "fake-ip"
@@ -2023,17 +2646,20 @@ impl Resolver {
             // receive upstream ipv4hint/ipv6hint (which may be poisoned and
             // bypass Fake-IP) or CNAME chains that break domain-based routing.
             if matches!(query.query_type(), RecordType::HTTPS | RecordType::SVCB) {
+                echo_edns(&request, &mut response);
                 return Ok(response.to_vec()?);
             }
             if matches!(query.query_type(), RecordType::A | RecordType::AAAA) {
                 if absolute_name(&host).is_err() {
                     response.set_response_code(ResponseCode::FormErr);
+                    echo_edns(&request, &mut response);
                     return Ok(response.to_vec()?);
                 }
                 let ip = match self.fake_address(&host, query.query_type() == RecordType::AAAA) {
                     Ok(ip) => ip,
                     Err(_) => {
                         response.set_response_code(ResponseCode::ServFail);
+                        echo_edns(&request, &mut response);
                         return Ok(response.to_vec()?);
                     }
                 };
@@ -2042,6 +2668,7 @@ impl Resolver {
                     IpAddr::V6(ip) => RData::AAAA(AAAA(ip)),
                 };
                 response.add_answer(Record::from_rdata(query.name().clone(), 60, data));
+                echo_edns(&request, &mut response);
                 return Ok(response.to_vec()?);
             }
         }
@@ -2053,6 +2680,7 @@ impl Resolver {
                 response.set_response_code(ResponseCode::ServFail);
             }
         }
+        echo_edns(&request, &mut response);
         Ok(response.to_vec()?)
     }
     pub(crate) fn fake_address(&self, host: &str, v6: bool) -> Result<IpAddr> {
@@ -2085,6 +2713,11 @@ fn try_recv_dns_message(
     })())
 }
 fn parse_server(server: &str, default: u16) -> Result<Target> {
+    if let Some(inner) = server.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<IpAddr>()
+    {
+        return Target::new(ip.to_string(), default);
+    }
     if let Ok(ip) = server.parse::<IpAddr>() {
         Target::new(ip.to_string(), default)
     } else if let Ok(target) = Target::parse(server) {
@@ -2092,6 +2725,34 @@ fn parse_server(server: &str, default: u16) -> Result<Target> {
     } else {
         Target::new(server, default)
     }
+}
+fn parse_doq_server(server: &str) -> Result<Target> {
+    let raw = server
+        .strip_prefix("quic://")
+        .context("expected quic:// DNS upstream")?
+        .trim_end_matches('/');
+    ensure!(!raw.is_empty(), "empty quic:// DNS upstream");
+    parse_server(raw, 853)
+}
+fn parse_doh3_server(server: &str) -> Result<(Target, String, String)> {
+    ensure!(
+        server.starts_with("h3://") || server.starts_with("https://"),
+        "expected h3:// or https:// DNS upstream"
+    );
+    let uri: http::Uri = server.parse()?;
+    let target = Target::from_uri(&uri, 443)?;
+    let authority = uri
+        .authority()
+        .context("DoH3 authority missing")?
+        .as_str()
+        .to_owned();
+    let path = uri
+        .path_and_query()
+        .map(|v| v.as_str())
+        .filter(|v| !v.is_empty() && *v != "/")
+        .unwrap_or("/dns-query")
+        .to_owned();
+    Ok((target, authority, path))
 }
 fn absolute_name(host: &str) -> Result<Name> {
     let mut name = Name::from_ascii(host)?;
