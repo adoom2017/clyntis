@@ -1567,3 +1567,570 @@ async fn traffic_details_tracks_active_and_closed_connections() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn vless_dialer_proxy_chains_through_relay_and_guards_cycles() {
+    use tokio::net::TcpListener;
+
+    // Dummy direct listener on exit_port: must NEVER receive a connection when
+    // `exit` is configured with `dialer-proxy: relay`.
+    let exit_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let exit_port = exit_listener.local_addr().unwrap().port();
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&direct_hits);
+    let exit_guard = tokio::spawn(async move {
+        while exit_listener.accept().await.is_ok() {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Relay VLESS server: expects outer VLESS header for `127.0.0.1:exit_port`,
+    // then inner VLESS header for `inner.example.test:80` inside the same stream.
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_port = relay_listener.local_addr().unwrap().port();
+    let relay_uuid = uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+    let exit_uuid = uuid::Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+    let expected_outer = clyntis_protocol::vless::request(
+        relay_uuid,
+        &Target::new("127.0.0.1", exit_port).unwrap(),
+        1,
+        "",
+    )
+    .unwrap();
+    let expected_inner = clyntis_protocol::vless::request(
+        exit_uuid,
+        &Target::new("inner.example.test", 80).unwrap(),
+        1,
+        "",
+    )
+    .unwrap();
+    let relay_task = tokio::spawn(async move {
+        let (mut stream, _) = relay_listener.accept().await.unwrap();
+        let mut outer_buf = vec![0u8; expected_outer.len()];
+        stream.read_exact(&mut outer_buf).await.unwrap();
+        assert_eq!(outer_buf, expected_outer);
+        // Outer VLESS response header [version=0, addons_len=0]
+        stream.write_all(&[0, 0]).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut inner_buf = vec![0u8; expected_inner.len()];
+        stream.read_exact(&mut inner_buf).await.unwrap();
+        assert_eq!(inner_buf, expected_inner);
+        // Inner VLESS response header + payload
+        stream.write_all(&[0, 0]).await.unwrap();
+        stream.write_all(b"via-relay").await.unwrap();
+        stream.flush().await.unwrap();
+    });
+
+    let yaml = format!(
+        concat!(
+            "proxies:\n",
+            "- name: relay\n",
+            "  type: vless\n",
+            "  server: 127.0.0.1\n",
+            "  port: {relay_port}\n",
+            "  uuid: 11111111-2222-3333-4444-555555555555\n",
+            "  tls: false\n",
+            "- name: exit\n",
+            "  type: vless\n",
+            "  server: 127.0.0.1\n",
+            "  port: {exit_port}\n",
+            "  uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n",
+            "  tls: false\n",
+            "  dialer-proxy: relay-group\n",
+            "- name: cycle-a\n",
+            "  type: vless\n",
+            "  server: 127.0.0.1\n",
+            "  port: {exit_port}\n",
+            "  uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n",
+            "  tls: false\n",
+            "  dialer-proxy: cycle-b\n",
+            "- name: cycle-b\n",
+            "  type: vless\n",
+            "  server: 127.0.0.1\n",
+            "  port: {exit_port}\n",
+            "  uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n",
+            "  tls: false\n",
+            "  dialer-proxy: cycle-a\n",
+            "proxy-groups:\n",
+            "- name: relay-group\n",
+            "  type: select\n",
+            "  proxies: [relay]\n",
+            "rules: ['MATCH,exit']\n",
+        ),
+        relay_port = relay_port,
+        exit_port = exit_port
+    );
+    let core = Core::new(
+        Config::parse(yaml.as_bytes()).unwrap(),
+        Arc::new(clyntis_platform::DefaultHooks),
+    )
+    .unwrap();
+
+    let (mut stream, node) = core
+        .dial(&Target::new("inner.example.test", 80).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(node, "exit");
+    let mut payload = [0u8; 9];
+    stream.read_exact(&mut payload).await.unwrap();
+    assert_eq!(&payload, b"via-relay");
+    relay_task.await.unwrap();
+    assert_eq!(
+        direct_hits.load(Ordering::SeqCst),
+        0,
+        "VLESS dialer-proxy must not dial the exit server directly"
+    );
+
+    // Cyclic dialer-proxy chain must fail cleanly via depth guard instead of infinite recursion.
+    let err = core
+        .dial(
+            &Target::new("inner.example.test", 80).unwrap(),
+            Some("cycle-a"),
+        )
+        .await
+        .err()
+        .expect("cyclic dialer-proxy must fail");
+    assert!(
+        format!("{err:#}").contains("too deep or cyclic"),
+        "unexpected cycle error: {err:#}"
+    );
+    exit_guard.abort();
+}
+
+#[tokio::test]
+async fn hysteria2_dialer_proxy_returns_explicit_error_instead_of_direct_udp() {
+    let yaml = concat!(
+        "proxies:\n",
+        "- name: relay\n",
+        "  type: vless\n",
+        "  server: 127.0.0.1\n",
+        "  port: 443\n",
+        "  uuid: 11111111-2222-3333-4444-555555555555\n",
+        "- name: hy2-chained\n",
+        "  type: hysteria2\n",
+        "  server: 127.0.0.1\n",
+        "  port: 443\n",
+        "  password: secret\n",
+        "  dialer-proxy: relay\n",
+        "rules: ['MATCH,hy2-chained']\n",
+    );
+    let core = Core::new(
+        Config::parse(yaml.as_bytes()).unwrap(),
+        Arc::new(clyntis_platform::DefaultHooks),
+    )
+    .unwrap();
+
+    let tcp_err = core
+        .dial(&Target::new("example.com", 443).unwrap(), None)
+        .await
+        .err()
+        .expect("Hysteria2 TCP with dialer-proxy must fail explicitly");
+    assert!(
+        format!("{tcp_err:#}")
+            .contains("proxy `hy2-chained`: dialer-proxy chaining is not supported for hysteria2 UDP transport"),
+        "unexpected TCP error: {tcp_err:#}"
+    );
+
+    let udp_err = core
+        .datagram(&Target::new("example.com", 443).unwrap())
+        .await
+        .err()
+        .expect("Hysteria2 UDP with dialer-proxy must fail explicitly");
+    assert!(
+        format!("{udp_err:#}")
+            .contains("proxy `hy2-chained`: dialer-proxy chaining is not supported for hysteria2 UDP transport"),
+        "unexpected UDP error: {udp_err:#}"
+    );
+}
+
+#[tokio::test]
+async fn core_vless_grpc_connect_lazy_dials_tcp_only_once_across_two_streams() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_clone = Arc::clone(&tcp_accepts);
+    let target = Target::new("pooled.example.test", 80).unwrap();
+
+    // Minimal HTTP/2 cleartext responder that serves multiple streams on a
+    // single TCP connection and counts accepted TCP connections.
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        accepts_clone.fetch_add(1, Ordering::SeqCst);
+        let mut preface = [0u8; 24];
+        socket.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        // Send server SETTINGS (empty).
+        socket
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut streams = 0u8;
+        let mut frame_hdr = [0u8; 9];
+        while socket.read_exact(&mut frame_hdr).await.is_ok() {
+            let len = ((frame_hdr[0] as usize) << 16)
+                | ((frame_hdr[1] as usize) << 8)
+                | (frame_hdr[2] as usize);
+            let ftype = frame_hdr[3];
+            let flags = frame_hdr[4];
+            let sid = &frame_hdr[5..9];
+            let mut payload = vec![0u8; len];
+            if len > 0 && socket.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            match ftype {
+                4 if flags & 1 == 0 => {
+                    // SETTINGS ACK
+                    let _ = socket.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await;
+                }
+                1 => {
+                    // HEADERS for a new gRPC stream: reply with :status 200 (HPACK 0x88)
+                    // and a gRPC Gun frame containing VLESS response [0, 0] + "r1"/"r2".
+                    streams += 1;
+                    let mut resp_hdr = [0, 0, 1, 1, 4, 0, 0, 0, 0, 0x88];
+                    resp_hdr[5..9].copy_from_slice(sid);
+                    socket.write_all(&resp_hdr).await.unwrap();
+                    let body = [0u8, 0, 0, 0, 6, 0x0a, 4, 0, 0, b'r', b'0' + streams];
+                    let mut data_hdr = [0, 0, body.len() as u8, 0, 1, 0, 0, 0, 0];
+                    data_hdr[5..9].copy_from_slice(sid);
+                    socket.write_all(&data_hdr).await.unwrap();
+                    socket.write_all(&body).await.unwrap();
+                    socket.flush().await.unwrap();
+                }
+                6 if flags & 1 == 0 && len == 8 => {
+                    // PING ACK
+                    let mut ack = [0, 0, 8, 6, 1, 0, 0, 0, 0];
+                    ack[5..9].copy_from_slice(sid);
+                    let _ = socket.write_all(&ack).await;
+                    let _ = socket.write_all(&payload).await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let proxy_name = format!("grpc-lazy-{}", uuid::Uuid::new_v4());
+    let yaml = format!(
+        concat!(
+            "proxies:\n",
+            "- name: {proxy_name}\n",
+            "  type: vless\n",
+            "  server: 127.0.0.1\n",
+            "  port: {port}\n",
+            "  uuid: 11223344-5566-7788-99aa-bbccddeeff00\n",
+            "  tls: false\n",
+            "  network: grpc\n",
+            "  grpc-opts:\n",
+            "    grpc-service-name: gun\n",
+            "    multi-mode: true\n",
+            "    authority: front.example\n",
+            "rules: ['MATCH,{proxy_name}']\n",
+        ),
+        proxy_name = proxy_name,
+        port = port
+    );
+    let core = Core::new(
+        Config::parse(yaml.as_bytes()).unwrap(),
+        Arc::new(clyntis_platform::DefaultHooks),
+    )
+    .unwrap();
+
+    let (mut s1, _) = core.dial(&target, None).await.unwrap();
+    let mut b1 = [0u8; 2];
+    s1.read_exact(&mut b1).await.unwrap();
+    assert_eq!(&b1, b"r1");
+
+    let (mut s2, _) = core.dial(&target, None).await.unwrap();
+    let mut b2 = [0u8; 2];
+    s2.read_exact(&mut b2).await.unwrap();
+    assert_eq!(&b2, b"r2");
+
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst),
+        1,
+        "Core::vless_stream must reuse pooled gRPC HTTP/2 connection without a second TCP dial"
+    );
+    drop(s1);
+    drop(s2);
+    server_task.abort();
+}
+
+fn build_quic_initial_for_test(dcid: &[u8], pn: u32, frames: &[u8]) -> Vec<u8> {
+    use hmac::Mac;
+    const QUIC_V1: u32 = 0x0000_0001;
+    const V1_SALT: [u8; 20] = [
+        0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c,
+        0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+    ];
+    let hkdf_extract = |salt: &[u8], ikm: &[u8]| -> [u8; 32] {
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(salt).unwrap();
+        mac.update(ikm);
+        mac.finalize().into_bytes().into()
+    };
+    let hkdf_expand_label = |secret: &[u8; 32], label: &[u8], out_len: usize| -> Vec<u8> {
+        let mut info = Vec::new();
+        info.extend_from_slice(&(out_len as u16).to_be_bytes());
+        info.push((6 + label.len()) as u8);
+        info.extend_from_slice(b"tls13 ");
+        info.extend_from_slice(label);
+        info.push(0);
+        info.push(1);
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
+        mac.update(&info);
+        mac.finalize().into_bytes()[..out_len].to_vec()
+    };
+    let initial_secret = hkdf_extract(&V1_SALT, dcid);
+    let client_secret: [u8; 32] = hkdf_expand_label(&initial_secret, b"client in", 32)
+        .try_into()
+        .unwrap();
+    let key = hkdf_expand_label(&client_secret, b"quic key", 16);
+    let iv = hkdf_expand_label(&client_secret, b"quic iv", 12);
+    let hp = hkdf_expand_label(&client_secret, b"quic hp", 16);
+
+    let pn_len = 2usize;
+    let payload_len = pn_len + frames.len() + 16;
+    let mut header = Vec::new();
+    header.push(0xc0 | ((pn_len as u8) - 1));
+    header.extend_from_slice(&QUIC_V1.to_be_bytes());
+    header.push(dcid.len() as u8);
+    header.extend_from_slice(dcid);
+    header.push(0); // scid len
+    header.push(0); // token len
+    header.push(0x40 | ((payload_len >> 8) as u8));
+    header.push((payload_len & 0xff) as u8);
+    let pn_offset = header.len();
+    let pn_bytes = pn.to_be_bytes();
+    header.extend_from_slice(&pn_bytes[4 - pn_len..]);
+
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&iv);
+    let pn_be = (pn as u64).to_be_bytes();
+    for i in 0..8 {
+        nonce[4 + i] ^= pn_be[i];
+    }
+
+    let mut tag = [0u8; 16];
+    let ct = boring::symm::encrypt_aead(
+        boring::symm::Cipher::aes_128_gcm(),
+        &key,
+        Some(&nonce),
+        &header,
+        frames,
+        &mut tag,
+    )
+    .unwrap();
+
+    let mut packet = header;
+    packet.extend_from_slice(&ct);
+    packet.extend_from_slice(&tag);
+
+    let mut crypter = boring::symm::Crypter::new(
+        boring::symm::Cipher::aes_128_ecb(),
+        boring::symm::Mode::Encrypt,
+        &hp,
+        None,
+    )
+    .unwrap();
+    crypter.pad(false);
+    let mut mask = [0u8; 32];
+    let mut count = crypter
+        .update(&packet[pn_offset + 4..pn_offset + 20], &mut mask)
+        .unwrap();
+    count += crypter.finalize(&mut mask[count..]).unwrap();
+    assert!(count >= 16);
+    packet[0] ^= mask[0] & 0x0f;
+    for i in 0..pn_len {
+        packet[pn_offset + i] ^= mask[1 + i];
+    }
+    packet
+}
+
+fn single_quic_initial_packet(host: &str) -> Vec<u8> {
+    let record = sniff::tests::client_hello_with_alpn(host, &[b"h3"]);
+    let handshake = &record[5..];
+    let mut frames = vec![0x06, 0x00];
+    let hlen = handshake.len();
+    frames.push(0x40 | ((hlen >> 8) as u8));
+    frames.push((hlen & 0xff) as u8);
+    frames.extend_from_slice(handshake);
+    while frames.len() < 64 {
+        frames.push(0x00);
+    }
+    build_quic_initial_for_test(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08", 1, &frames)
+}
+
+#[tokio::test]
+async fn quic_sni_dispatch_respects_enable_ports_skip_force_override_and_reassembly() {
+    let blocked_pkt = single_quic_initial_packet("blocked.example.test");
+    let override_pkt = single_quic_initial_packet("override.example.test");
+    let skip_pkt = single_quic_initial_packet("skip.example.test");
+
+    // 1. sniffer.enable == false: NO QUIC sniffing occurs even on UDP/443.
+    let disabled_core = Core::new(
+        Config::parse(
+            concat!(
+                "sniffer:\n",
+                "  enable: false\n",
+                "  sniff:\n",
+                "    QUIC: {ports: [443], override-destination: true}\n",
+                "rules:\n",
+                "- DOMAIN,blocked.example.test,REJECT\n",
+                "- MATCH,DIRECT\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap(),
+        Arc::new(clyntis_platform::DefaultHooks),
+    )
+    .unwrap();
+    let route = disabled_core
+        .route_udp(
+            &Target::new("198.51.100.7", 443).unwrap(),
+            None,
+            Some(&blocked_pkt),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route.decision.node, "DIRECT");
+    assert_eq!(route.route_target.host, "198.51.100.7");
+    assert_eq!(route.destination.host, "198.51.100.7");
+
+    // 2. sniffer.enable == true with custom QUIC ports, skip-domain, force-domain, override-destination: true.
+    let enabled_core = Core::new(
+        Config::parse(
+            concat!(
+                "sniffer:\n",
+                "  enable: true\n",
+                "  skip-domain: ['skip.example.test']\n",
+                "  force-domain: ['forced.example.test']\n",
+                "  sniff:\n",
+                "    QUIC: {ports: [443, 8443], override-destination: true}\n",
+                "rules:\n",
+                "- DOMAIN,blocked.example.test,REJECT\n",
+                "- MATCH,DIRECT\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap(),
+        Arc::new(clyntis_platform::DefaultHooks),
+    )
+    .unwrap();
+
+    // Standard port 443: sniffs SNI and overrides destination.
+    let route_443 = enabled_core
+        .route_udp(
+            &Target::new("198.51.100.7", 443).unwrap(),
+            None,
+            Some(&override_pkt),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_443.route_target.host, "override.example.test");
+    assert_eq!(route_443.destination.host, "override.example.test");
+
+    // Custom configured port 8443: sniffs SNI and overrides destination.
+    let route_8443 = enabled_core
+        .route_udp(
+            &Target::new("198.51.100.7", 8443).unwrap(),
+            None,
+            Some(&override_pkt),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_8443.route_target.host, "override.example.test");
+    assert_eq!(route_8443.destination.host, "override.example.test");
+
+    // Unconfigured port 9443: NOT sniffed.
+    let route_9443 = enabled_core
+        .route_udp(
+            &Target::new("198.51.100.7", 9443).unwrap(),
+            None,
+            Some(&override_pkt),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_9443.route_target.host, "198.51.100.7");
+    assert_eq!(route_9443.destination.host, "198.51.100.7");
+
+    // skip-domain: sniffed SNI matching skip-domain must be ignored.
+    let route_skip = enabled_core
+        .route_udp(
+            &Target::new("198.51.100.7", 443).unwrap(),
+            None,
+            Some(&skip_pkt),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_skip.route_target.host, "198.51.100.7");
+    assert_eq!(route_skip.destination.host, "198.51.100.7");
+
+    // force-domain: domain target in force-domain is still sniffed and overridden.
+    let route_forced = enabled_core
+        .route_udp(
+            &Target::new("forced.example.test", 443).unwrap(),
+            None,
+            Some(&override_pkt),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_forced.route_target.host, "override.example.test");
+    assert_eq!(route_forced.destination.host, "override.example.test");
+
+    // Multi-packet split QUIC Initial via route_udp_with_packets uses QuicInitialReassembler.
+    let record = sniff::tests::client_hello_with_alpn("split.example.test", &[b"h3"]);
+    let hs = &record[5..];
+    let split = hs.len() / 2;
+    let mut f1 = vec![0x06, 0x00, split as u8];
+    f1.extend_from_slice(&hs[..split]);
+    while f1.len() < 32 {
+        f1.push(0x00);
+    }
+    let mut f2 = vec![0x06, split as u8, (hs.len() - split) as u8];
+    f2.extend_from_slice(&hs[split..]);
+    while f2.len() < 32 {
+        f2.push(0x00);
+    }
+    let dcid = b"\xaa\xbb\xcc\xdd\x11\x22\x33\x44";
+    let p1 = build_quic_initial_for_test(dcid, 1, &f1);
+    let p2 = build_quic_initial_for_test(dcid, 2, &f2);
+    let route_split = enabled_core
+        .route_udp_with_packets(
+            &Target::new("198.51.100.7", 443).unwrap(),
+            None,
+            &[&p1, &p2],
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_split.route_target.host, "split.example.test");
+    assert_eq!(route_split.destination.host, "split.example.test");
+
+    // 3. override-destination: false routes by sniffed SNI while keeping original IP destination.
+    let keep_ip_core = Core::new(
+        Config::parse(
+            concat!(
+                "sniffer:\n",
+                "  enable: true\n",
+                "  sniff:\n",
+                "    QUIC: {ports: [443], override-destination: false}\n",
+                "rules:\n",
+                "- MATCH,DIRECT\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap(),
+        Arc::new(clyntis_platform::DefaultHooks),
+    )
+    .unwrap();
+    let route_keep = keep_ip_core
+        .route_udp(
+            &Target::new("198.51.100.7", 443).unwrap(),
+            None,
+            Some(&override_pkt),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_keep.route_target.host, "override.example.test");
+    assert_eq!(route_keep.destination.host, "198.51.100.7");
+}

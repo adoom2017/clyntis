@@ -25,6 +25,27 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     )
     .await
 }
+
+pub async fn connect_lazy<F, Fut>(
+    proxy: &clyntis_config::Proxy,
+    target: &Target,
+    command: u8,
+    dial: F,
+) -> Result<BoxStream>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<BoxStream>>,
+{
+    connect_lazy_with_options(
+        proxy,
+        target,
+        command,
+        "chrome",
+        std::sync::Arc::new(crate::tls::Clock::default()),
+        dial,
+    )
+    .await
+}
 fn is_vision_flow(flow: &str) -> bool {
     matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443")
 }
@@ -49,7 +70,32 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     default_profile: &str,
     clock: std::sync::Arc<crate::tls::Clock>,
 ) -> Result<BoxStream> {
+    let socket: BoxStream = Box::new(socket);
+    connect_lazy_with_options(
+        proxy,
+        target,
+        command,
+        default_profile,
+        clock,
+        move || async move { Ok(socket) },
+    )
+    .await
+}
+
+pub async fn connect_lazy_with_options<F, Fut>(
+    proxy: &clyntis_config::Proxy,
+    target: &Target,
+    command: u8,
+    default_profile: &str,
+    clock: std::sync::Arc<crate::tls::Clock>,
+    dial: F,
+) -> Result<BoxStream>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<BoxStream>>,
+{
     use anyhow::Context as _;
+    use sha2::{Digest as _, Sha256};
     ensure!(
         proxy.kind == clyntis_config::ProxyKind::Vless,
         "expected VLESS proxy"
@@ -69,7 +115,6 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
-    let socket: BoxStream = Box::new(socket);
     let secure = proxy.tls || proxy.reality_opts.is_some();
     let name = proxy
         .servername
@@ -95,6 +140,7 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
         fingerprint,
         reality: proxy.reality_opts.clone(),
     };
+    let tls_extras = crate::tls::TlsExtras::from_proxy(proxy)?;
     tracing::debug!(
         transport = proxy.network,
         flow = proxy.flow,
@@ -111,9 +157,10 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
                 "Vision requires TCP transport"
             );
             let client = crate::vless_encryption::client_for_proxy(&proxy.server, proxy.port, enc)?;
+            let socket = dial().await?;
             let transport: BoxStream = if secure {
                 let tls_stream = crate::tls::SecureConnector::new(clock)
-                    .connect_xtls(socket, &tls)
+                    .connect_xtls_with_extras(socket, &tls, &tls_extras)
                     .await?;
                 ensure!(tls_stream.tls13(), "Vision requires outer TLS 1.3");
                 Box::new(tls_stream)
@@ -133,8 +180,9 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
             is_tcp_network(&proxy.network) && secure,
             "Vision requires TCP with TLS 1.3"
         );
+        let socket = dial().await?;
         let stream = crate::tls::SecureConnector::new(clock)
-            .connect_xtls(socket, &tls)
+            .connect_xtls_with_extras(socket, &tls, &tls_extras)
             .await?;
         ensure!(stream.tls13(), "Vision requires outer TLS 1.3");
         return Ok(Box::new(crate::vision::VisionStream::new_with_header(
@@ -145,30 +193,71 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     if proxy.network == "grpc" {
         let endpoint = Target::new(&proxy.server, proxy.port)?.to_string();
         let http_authority = proxy
-            .servername
+            .grpc_opts
+            .authority
             .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(proxy.servername.as_deref())
             .or(proxy.sni.as_deref())
             .map(str::to_owned)
             .unwrap_or_else(|| endpoint.clone());
+        let ca_hash = tls_extras
+            .custom_ca_pem
+            .as_deref()
+            .map(|b| <[u8; 32]>::from(Sha256::digest(b)));
+        let ech_hash = tls_extras
+            .ech_config_list
+            .as_deref()
+            .map(|b| <[u8; 32]>::from(Sha256::digest(b)));
         let transport_identity = format!(
-            "{}|{}|{}|{:?}|{}|{:?}",
+            "{}|{}|{:?}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{:?}",
             proxy.name,
+            secure,
+            proxy.dialer_proxy,
             tls.server_name,
             tls.verify_cert,
             tls.fingerprint,
             tls.alpn.join(","),
-            tls.reality
+            tls.reality,
+            tls_extras.pin_sha256,
+            ca_hash,
+            ech_hash
         );
-        let tls_transport = secure.then(|| (tls.clone(), connector.clock()));
-        let mut stream = crate::grpc::connect(
-            socket,
-            &endpoint,
-            &http_authority,
-            &proxy.grpc_opts,
-            tls_transport,
-            &transport_identity,
-        )
-        .await?;
+        let grpc_stream = if secure && !tls_extras.is_empty() {
+            let tls_cfg = tls.clone();
+            let extras = tls_extras.clone();
+            let tls_connector = connector.clone();
+            crate::grpc::connect_lazy(
+                &endpoint,
+                &http_authority,
+                &proxy.grpc_opts,
+                None,
+                &transport_identity,
+                move || async move {
+                    let raw = dial().await?;
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        tls_connector.connect_with_extras(raw, &tls_cfg, &extras),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("gRPC TLS handshake timed out"))?
+                },
+            )
+            .await?
+        } else {
+            let tls_transport = secure.then(|| (tls.clone(), connector.clock()));
+            crate::grpc::connect_lazy(
+                &endpoint,
+                &http_authority,
+                &proxy.grpc_opts,
+                tls_transport,
+                &transport_identity,
+                dial,
+            )
+            .await?
+        };
+        let mut stream: BoxStream = Box::new(grpc_stream);
         if let Some(enc) = encryption {
             let client = crate::vless_encryption::client_for_proxy(&proxy.server, proxy.port, enc)?;
             stream = Box::new(client.handshake(stream).await?);
@@ -177,8 +266,16 @@ pub async fn connect_with_options<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
         stream.flush().await?;
         return Ok(Box::new(ResponseStream::new(stream)));
     }
+    ensure!(
+        matches!(proxy.network.as_str(), "tcp" | "raw" | "ws"),
+        "unsupported VLESS network: {}",
+        proxy.network
+    );
+    let socket = dial().await?;
     let mut stream = if secure {
-        connector.connect(socket, &tls).await?
+        connector
+            .connect_with_extras(socket, &tls, &tls_extras)
+            .await?
     } else {
         socket
     };
@@ -944,6 +1041,264 @@ mod tests {
         );
         session.send(&target, b"dns-query").await?;
         assert_eq!(flushes.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grpc_lazy_reuses_pool_with_single_dial_and_honors_multi_mode_and_authority()
+    -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let unique = format!("vless-grpc-lazy-{}", rand::random::<u64>());
+        let yaml = format!(
+            concat!(
+                "proxies:\n",
+                "- name: {unique}\n",
+                "  type: vless\n",
+                "  server: 192.0.2.55\n",
+                "  port: 443\n",
+                "  uuid: 11223344-5566-7788-99aa-bbccddeeff00\n",
+                "  network: grpc\n",
+                "  servername: sni.example\n",
+                "  grpc-opts:\n",
+                "    grpc-service-name: custom\n",
+                "    multi-mode: true\n",
+                "    authority: custom-auth.example\n",
+            ),
+            unique = unique
+        );
+        let mut proxy = clyntis_config::Config::parse(yaml.as_bytes())?
+            .proxies
+            .remove(0);
+        proxy.tls = false;
+        let target = Target::new("example.com", 80)?;
+        let expected = request(proxy.uuid.unwrap(), &target, 1, "")?;
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await?;
+            let mut accepted = 0usize;
+            while let Some(incoming) = connection.accept().await {
+                let (req, mut respond) = incoming?;
+                accepted += 1;
+                ensure!(
+                    req.uri()
+                        .authority()
+                        .is_some_and(|v| v == "custom-auth.example"),
+                    "unexpected authority: {:?}",
+                    req.uri().authority()
+                );
+                ensure!(
+                    req.uri().path() == "/custom/TunMulti",
+                    "unexpected path: {}",
+                    req.uri().path()
+                );
+                let expected = expected.clone();
+                let tag = if accepted == 1 { b"s1" } else { b"s2" };
+                tokio::spawn(async move {
+                    let mut body = req.into_body();
+                    let response = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send = respond.send_response(response, false).unwrap();
+                    let mut encoded = Vec::new();
+                    while encoded.len() < 7 + expected.len() {
+                        let Some(Ok(mut chunk)) = body.data().await else {
+                            break;
+                        };
+                        let size = chunk.remaining();
+                        encoded.extend_from_slice(chunk.chunk());
+                        chunk.advance(size);
+                        let _ = body.flow_control().release_capacity(size);
+                    }
+                    assert_eq!(&encoded[7..7 + expected.len()], expected.as_slice());
+                    // Reply using MultiHunk framing: two repeated 0x0a fields ([0,0] + tag).
+                    let proto = [0x0a, 2, 0, 0, 0x0a, 2, tag[0], tag[1]];
+                    let mut frame = vec![0u8];
+                    frame.extend_from_slice(&(proto.len() as u32).to_be_bytes());
+                    frame.extend_from_slice(&proto);
+                    send.send_data(Bytes::from(frame), true).unwrap();
+                });
+                if accepted == 2 {
+                    break;
+                }
+            }
+            while connection.accept().await.is_some() {}
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let d1 = Arc::clone(&dials);
+        let mut s1 = connect_lazy(&proxy, &target, 1, move || async move {
+            d1.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(client) as BoxStream)
+        })
+        .await?;
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        let d2 = Arc::clone(&dials);
+        let mut s2 = connect_lazy(&proxy, &target, 1, move || async move {
+            d2.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("dial closure must not be called on gRPC pool hit")
+        })
+        .await?;
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+        let mut r1 = [0u8; 2];
+        let mut r2 = [0u8; 2];
+        s1.read_exact(&mut r1).await?;
+        s2.read_exact(&mut r2).await?;
+        assert_eq!(&r1, b"s1");
+        assert_eq!(&r2, b"s2");
+        drop(s1);
+        drop(s2);
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tls_extras_custom_ca_and_pin_sha256_enforced_for_vless() -> Result<()> {
+        use boring::{
+            pkey::PKey,
+            ssl::{SslAcceptor, SslMethod, SslVersion},
+            x509::X509,
+        };
+        use sha2::{Digest as _, Sha256};
+
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Test Root CA");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate()?;
+        let ca_cert = ca_params.self_signed(&ca_key)?;
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["vless-pinned.example".into()])?;
+        leaf_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "vless-pinned.example");
+        let leaf_key = rcgen::KeyPair::generate()?;
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer)?;
+        let leaf_der = leaf_cert.der().as_ref();
+        let leaf_pin: [u8; 32] = Sha256::digest(leaf_der).into();
+        let pin_hex: String = leaf_pin.iter().map(|b| format!("{b:02x}")).collect();
+        let mut wrong_pin = leaf_pin;
+        wrong_pin[0] ^= 0xff;
+        let wrong_hex: String = wrong_pin.iter().map(|b| format!("{b:02x}")).collect();
+        let ca_pem =
+            pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, ca_cert.der())?;
+
+        let x509 = X509::from_der(leaf_der)?;
+        let pkey = PKey::private_key_from_pkcs8(&leaf_key.serialize_der())?;
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+        acceptor.set_certificate(&x509)?;
+        acceptor.set_private_key(&pkey)?;
+        acceptor.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+        let acceptor = acceptor.build();
+
+        let target = Target::new("example.com", 80)?;
+
+        // 1. Custom CA + matching SHA-256 pin succeeds end-to-end.
+        let mut proxy = clyntis_config::Config::parse(
+            b"proxies:\n- name: vless-ca-pin\n  type: vless\n  server: 192.0.2.9\n  port: 443\n  uuid: 11223344-5566-7788-99aa-bbccddeeff00\n  tls: true\n  servername: vless-pinned.example\n",
+        )?
+        .proxies
+        .remove(0);
+        proxy.ca_str = Some(ca_pem.clone());
+        proxy.fingerprint = Some(pin_hex.clone());
+        let expected = request(proxy.uuid.unwrap(), &target, 1, "")?;
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let acc = acceptor.clone();
+        let srv = tokio::spawn(async move {
+            let mut tls = tokio_boring::accept(&acc, server).await?;
+            let mut hdr = vec![0u8; expected.len()];
+            tls.read_exact(&mut hdr).await?;
+            ensure!(hdr == expected);
+            tls.write_all(&[0, 0, b'o', b'k']).await?;
+            tls.flush().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut stream = connect(client, &proxy, &target, 1).await?;
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"ok");
+        srv.await??;
+
+        // 2. Wrong SHA-256 pin fails even when skip_cert_verify is true.
+        proxy.skip_cert_verify = true;
+        proxy.ca_str = None;
+        proxy.fingerprint = Some(wrong_hex);
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let acc = acceptor.clone();
+        let srv = tokio::spawn(async move { tokio_boring::accept(&acc, server).await });
+        assert!(
+            connect(client, &proxy, &target, 1).await.is_err(),
+            "VLESS must reject wrong SHA-256 pin even with skip_cert_verify: true"
+        );
+        let _ = srv.await;
+
+        // 3. gRPC + TLS with custom CA & matching pin also honors TlsExtras.
+        let mut grpc_proxy = clyntis_config::Config::parse(
+            format!(
+                "proxies:\n- name: vless-grpc-pin-{}\n  type: vless\n  server: 192.0.2.10\n  port: 443\n  uuid: 11223344-5566-7788-99aa-bbccddeeff00\n  tls: true\n  network: grpc\n  servername: vless-pinned.example\n",
+                rand::random::<u64>()
+            )
+            .as_bytes(),
+        )?
+        .proxies
+        .remove(0);
+        grpc_proxy.ca_str = Some(ca_pem);
+        grpc_proxy.fingerprint = Some(pin_hex);
+        let expected_grpc = request(grpc_proxy.uuid.unwrap(), &target, 1, "")?;
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let acc = acceptor;
+        let srv = tokio::spawn(async move {
+            let tls = tokio_boring::accept(&acc, server).await?;
+            let mut h2_conn = h2::server::handshake(tls).await?;
+            let (req, mut respond) = h2_conn.accept().await.context("missing h2 req")??;
+            let handler = tokio::spawn(async move {
+                let mut body = req.into_body();
+                let resp = http::Response::builder().status(200).body(())?;
+                let mut send = respond.send_response(resp, false)?;
+                let mut encoded = Vec::new();
+                while encoded.len() < 7 + expected_grpc.len() {
+                    let mut chunk = body.data().await.context("gRPC body ended")??;
+                    let n = chunk.remaining();
+                    encoded.extend_from_slice(chunk.chunk());
+                    chunk.advance(n);
+                    body.flow_control().release_capacity(n)?;
+                }
+                ensure!(&encoded[7..7 + expected_grpc.len()] == expected_grpc.as_slice());
+                let proto = [0x0a, 4, 0, 0, b'o', b'k'];
+                let mut frame = vec![0u8];
+                frame.extend_from_slice(&(proto.len() as u32).to_be_bytes());
+                frame.extend_from_slice(&proto);
+                send.send_data(Bytes::from(frame), true)?;
+                Ok::<_, anyhow::Error>(())
+            });
+            while h2_conn.accept().await.is_some() {}
+            handler.await??;
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut grpc_stream = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connect_lazy(&grpc_proxy, &target, 1, move || async move {
+                Ok(Box::new(client) as BoxStream)
+            }),
+        )
+        .await
+        .context("gRPC TLS connect_lazy timed out")??;
+        let mut reply = [0u8; 2];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            grpc_stream.read_exact(&mut reply),
+        )
+        .await
+        .context("gRPC TLS read timed out")??;
+        assert_eq!(&reply, b"ok");
+        srv.abort();
         Ok(())
     }
 }

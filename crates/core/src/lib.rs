@@ -65,6 +65,13 @@ const HYSTERIA2_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const URL_TEST_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Maximum entries in the policy-epoch-guarded route decision LRU cache.
 const ROUTE_CACHE_CAPACITY: usize = 128;
+/// Maximum hops allowed in a `dialer-proxy` chain before failing as cyclic/too deep.
+const MAX_DIALER_PROXY_DEPTH: usize = 8;
+
+fn sniffer_domain_match(pattern: &str, host: &str) -> bool {
+    clyntis_config::rule::domain_pattern(pattern)
+        .is_ok_and(|m| m.evaluate(&host.to_ascii_lowercase(), None, 0, "", false) == Some(true))
+}
 
 struct CachedHysteria2 {
     client: Arc<clyntis_protocol::hysteria2::Client>,
@@ -1635,12 +1642,132 @@ impl Core {
         }
         Err(last)
     }
+    fn dial_proxy_stream<'a>(
+        &'a self,
+        via_name: &'a str,
+        target: Target,
+        depth: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BoxStream>> + Send + 'a>> {
+        Box::pin(async move {
+            ensure!(
+                depth < MAX_DIALER_PROXY_DEPTH,
+                "dialer-proxy chain too deep or cyclic (max {MAX_DIALER_PROXY_DEPTH} hops) at `{via_name}`"
+            );
+            let leaf = self.leaf(via_name)?;
+            if leaf == "DIRECT" {
+                return Ok(Box::new(self.raw_tcp(&target).await?) as BoxStream);
+            }
+            if leaf == "REJECT" {
+                bail!("dialer-proxy `{via_name}` resolved to REJECT");
+            }
+            let proxy = self
+                .config
+                .proxies
+                .iter()
+                .find(|p| p.name == leaf)
+                .with_context(|| format!("dialer-proxy `{via_name}` -> `{leaf}` not found"))?;
+            match proxy.kind {
+                ProxyKind::Vless => self.vless_stream(proxy, &target, 1, depth + 1).await,
+                ProxyKind::Tailscale => {
+                    let node = self
+                        .tailscale
+                        .lock()
+                        .unwrap()
+                        .get(leaf.as_str())
+                        .cloned()
+                        .context(if self.config.tailscale_enable {
+                            "Tailscale proxy is not running"
+                        } else {
+                            "Tailscale is turned off in the settings"
+                        })?;
+                    node.dial(&target.host, target.port).await
+                }
+                ProxyKind::Hysteria2 => self.hysteria2_stream(proxy, &target).await,
+                ProxyKind::Trojan => {
+                    bail!("configured outbound protocol is unavailable in this build")
+                }
+            }
+        })
+    }
     async fn vless_stream(
         &self,
         proxy: &clyntis_config::Proxy,
         target: &Target,
         command: u8,
+        depth: usize,
     ) -> Result<BoxStream> {
+        let via = proxy
+            .dialer_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if proxy.network == "grpc" {
+            return clyntis_protocol::vless::connect_lazy_with_options(
+                proxy,
+                target,
+                command,
+                &self.config.global_client_fingerprint,
+                self.clock.clone(),
+                move || async move {
+                    if let Some(via_name) = via {
+                        let server_target = Target::new(&proxy.server, proxy.port)?;
+                        tracing::info!(
+                            "[OUTBOUND] dialing {}({}:{}) via {} for {}",
+                            proxy.name,
+                            proxy.server,
+                            proxy.port,
+                            via_name,
+                            target
+                        );
+                        return self.dial_proxy_stream(via_name, server_target, depth).await;
+                    }
+                    let mut addresses = self
+                        .resolver
+                        .lookup_proxy(&proxy.server, proxy.port)
+                        .await?;
+                    addresses.truncate(32);
+                    let socket = self
+                        .connect_addresses(addresses, proxy.tfo, &proxy.ip_version)
+                        .await?;
+                    if let (Ok(local), Ok(remote)) = (socket.local_addr(), socket.peer_addr()) {
+                        tracing::info!(
+                            "[OUTBOUND] {} --> {} connecting {}({}:{}) for {}",
+                            local,
+                            remote,
+                            proxy.name,
+                            proxy.server,
+                            proxy.port,
+                            target
+                        );
+                    }
+                    Ok(Box::new(socket) as BoxStream)
+                },
+            )
+            .await;
+        }
+        if let Some(via_name) = via {
+            let server_target = Target::new(&proxy.server, proxy.port)?;
+            tracing::info!(
+                "[OUTBOUND] dialing {}({}:{}) via {} for {}",
+                proxy.name,
+                proxy.server,
+                proxy.port,
+                via_name,
+                target
+            );
+            let socket = self
+                .dial_proxy_stream(via_name, server_target, depth)
+                .await?;
+            return clyntis_protocol::vless::connect_with_options(
+                socket,
+                proxy,
+                target,
+                command,
+                &self.config.global_client_fingerprint,
+                self.clock.clone(),
+            )
+            .await;
+        }
         let mut addresses = self
             .resolver
             .lookup_proxy(&proxy.server, proxy.port)
@@ -1706,6 +1833,16 @@ impl Core {
         proxy: &clyntis_config::Proxy,
         target: &Target,
     ) -> Result<(Arc<clyntis_protocol::hysteria2::Client>, ActiveGuard)> {
+        if proxy
+            .dialer_proxy
+            .as_deref()
+            .is_some_and(|via| !via.trim().is_empty())
+        {
+            bail!(
+                "proxy `{}`: dialer-proxy chaining is not supported for hysteria2 UDP transport",
+                proxy.name
+            );
+        }
         let epoch = *self.network_epoch.borrow();
         let slot = self
             .hysteria2
@@ -1927,7 +2064,7 @@ impl Core {
                 .find(|p| p.name == name.as_str())
                 .context("proxy not found")?;
             match p.kind {
-                ProxyKind::Vless => self.vless_stream(p, &target, 1).await,
+                ProxyKind::Vless => self.vless_stream(p, &target, 1, 0).await,
                 ProxyKind::Tailscale => {
                     let node = self
                         .tailscale
@@ -1967,6 +2104,24 @@ impl Core {
         global_id.copy_from_slice(&digest[..8]);
         global_id
     }
+    /// Evaluates routing, Fake-IP restoration, QUIC SNI sniffing across one or
+    /// more opening datagrams, adblock, and MITM QUIC blocking for a UDP flow.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn route_udp_with_packets(
+        &self,
+        target: &Target,
+        source: Option<&str>,
+        initial_packets: &[&[u8]],
+    ) -> Result<UdpRoute> {
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => bail!("core stopped"),
+            result = tokio::time::timeout(
+                Duration::from_secs(20),
+                self.route_udp_inner(target, source, initial_packets),
+            ) => result?,
+        }
+    }
     /// Evaluates routing, Fake-IP restoration, QUIC SNI sniffing, adblock, and
     /// MITM QUIC blocking for a UDP flow. Logs and records rejected flows and
     /// returns `Err(Rejected(decision).into())` when refused.
@@ -1976,14 +2131,9 @@ impl Core {
         source: Option<&str>,
         initial_payload: Option<&[u8]>,
     ) -> Result<UdpRoute> {
-        tokio::select! {
-            biased;
-            _ = self.stop.cancelled() => bail!("core stopped"),
-            result = tokio::time::timeout(
-                Duration::from_secs(20),
-                self.route_udp_inner(target, source, initial_payload),
-            ) => result?,
-        }
+        let initial_packets = initial_payload.as_slice();
+        self.route_udp_with_packets(target, source, initial_packets)
+            .await
     }
     /// Opens a tracked UDP session for an already-evaluated [`UdpRoute`],
     /// avoiding duplicate rule/adblock evaluation when a caller handles
@@ -2037,20 +2187,59 @@ impl Core {
         &self,
         target: &Target,
         source: Option<&str>,
-        initial_payload: Option<&[u8]>,
+        initial_packets: &[&[u8]],
     ) -> Result<UdpRoute> {
         self.note_dial();
         let target = self.restore_target(target);
         self.refuse_stale_fake(&target)?;
         let mut route_target = target.clone();
         let mut dialed_ip = None;
-        if target.port == 443
-            && let Some(ip) = target.ip()
-            && let Some(payload) = initial_payload
-            && let Some(sni) = sniff::sniff_quic_initial(payload)
+        let mut override_destination = false;
+        let sniffer = &self.config.sniffer;
+        if sniffer.enable
+            && !initial_packets.is_empty()
+            && !sniffer
+                .skip_domain
+                .iter()
+                .any(|p| sniffer_domain_match(p, &target.host))
+            && (target.ip().is_some()
+                || sniffer
+                    .force_domain
+                    .iter()
+                    .any(|p| sniffer_domain_match(p, &target.host)))
+            && let Some(quic_rule) = sniffer
+                .sniff
+                .iter()
+                .find(|(kind, _)| kind.eq_ignore_ascii_case("QUIC"))
+                .map(|(_, settings)| settings)
+            // An entry without ports sniffs QUIC's standard port, as in mihomo.
+            && (if quic_rule.ports.is_empty() {
+                target.port == 443
+            } else {
+                quic_rule.ports.iter().any(|r| r.contains(target.port))
+            })
         {
-            dialed_ip = Some(ip);
-            route_target.host = sni;
+            let mut reassembler = sniff::QuicInitialReassembler::new();
+            let mut sniffed = None;
+            for payload in initial_packets {
+                if let Some(sni) = reassembler.push(payload) {
+                    sniffed = Some(sni);
+                    break;
+                }
+                if reassembler.is_done() {
+                    break;
+                }
+            }
+            if let Some(sni) = sniffed
+                && !sniffer
+                    .skip_domain
+                    .iter()
+                    .any(|p| sniffer_domain_match(p, &sni))
+            {
+                dialed_ip = target.ip();
+                route_target.host = sni;
+                override_destination = quic_rule.override_destination;
+            }
         }
         let source = source.map(|source| {
             source
@@ -2083,14 +2272,7 @@ impl Core {
             // Typed so the TUN can answer the app with an ICMP error.
             return Err(Rejected(decision).into());
         }
-        let destination = if dialed_ip.is_some()
-            && self
-                .config
-                .sniffer
-                .sniff
-                .get("QUIC")
-                .is_some_and(|s| s.override_destination)
-        {
+        let destination = if override_destination {
             route_target.clone()
         } else {
             target
@@ -2136,7 +2318,8 @@ impl Core {
             biased;
             _ = self.stop.cancelled() => bail!("core stopped"),
             result = tokio::time::timeout(Duration::from_secs(20), async {
-                let route = self.route_udp_inner(target, source, initial_payload).await?;
+                let packets = initial_payload.as_slice();
+                let route = self.route_udp_inner(target, source, packets).await?;
                 self.datagram_open_inner(route, global_id, source).await
             }) => result?,
         }
@@ -2206,7 +2389,7 @@ impl Core {
                         if let Some(mux) = pool.get(name).and_then(Weak::upgrade) {
                             mux
                         } else {
-                            let stream = self.vless_stream(proxy, target, 3).await?;
+                            let stream = self.vless_stream(proxy, target, 3, 0).await?;
                             let mux = clyntis_protocol::xudp::Multiplexer::new(stream);
                             pool.insert(name.to_owned(), Arc::downgrade(&mux));
                             mux
@@ -2214,7 +2397,7 @@ impl Core {
                     };
                     Ok(Arc::new(multiplexer.session(target.clone(), global_id)?))
                 } else {
-                    let stream = self.vless_stream(proxy, target, 2).await?;
+                    let stream = self.vless_stream(proxy, target, 2, 0).await?;
                     Ok(Arc::new(clyntis_protocol::vless::UdpSession::new(
                         stream,
                         target.clone(),
