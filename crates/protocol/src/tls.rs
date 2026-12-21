@@ -1916,6 +1916,170 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Reusable HTTP/2 DoH (RFC 8484) client connection backed by a single
+/// multiplexed `h2::client::SendRequest` and its background connection driver.
+#[derive(Clone)]
+pub struct Doh2Conn {
+    sender: h2::client::SendRequest<bytes::Bytes>,
+    _driver: Arc<AbortOnDrop>,
+    alive: Arc<AtomicBool>,
+}
+
+impl Doh2Conn {
+    fn from_h2<S>(
+        sender: h2::client::SendRequest<bytes::Bytes>,
+        connection: h2::client::Connection<S, bytes::Bytes>,
+    ) -> Self
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_task = Arc::clone(&alive);
+        let driver = AbortOnDrop(tokio::spawn(async move {
+            let _ = connection.await;
+            alive_task.store(false, Ordering::Release);
+        }));
+        Self {
+            sender,
+            _driver: Arc::new(driver),
+            alive,
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Sends one RFC 8484 POST query over this pooled HTTP/2 connection.
+    pub async fn query(&mut self, authority: &str, path: &str, query: &[u8]) -> Result<Vec<u8>> {
+        ensure!(self.is_alive(), "DoH2 connection closed");
+        ensure!(
+            !query.is_empty() && query.len() <= MAX_DNS_MESSAGE,
+            "invalid DNS query length"
+        );
+        let normalized_path = if path.is_empty() {
+            "/dns-query".to_owned()
+        } else if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        let mut sender = self
+            .sender
+            .clone()
+            .ready()
+            .await
+            .context("DoH2 HTTP/2 sender readiness")?;
+        let request = http::Request::post(format!("https://{authority}{normalized_path}"))
+            .header(http::header::CONTENT_TYPE, "application/dns-message")
+            .header(http::header::ACCEPT, "application/dns-message")
+            .header(http::header::CONTENT_LENGTH, query.len().to_string())
+            .body(())?;
+        let (response_fut, mut send_stream) = sender
+            .send_request(request, false)
+            .context("DoH2 send request")?;
+        let mut offset = 0usize;
+        while offset < query.len() {
+            let remaining = query.len() - offset;
+            send_stream.reserve_capacity(remaining);
+            let cap = loop {
+                if send_stream.capacity() > 0 {
+                    break send_stream.capacity().min(remaining);
+                }
+                match std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await {
+                    Some(Ok(_)) => {}
+                    Some(Err(err)) => {
+                        return Err(anyhow::Error::new(err).context("DoH2 send capacity"));
+                    }
+                    None => anyhow::bail!("DoH2 send stream closed unexpectedly"),
+                }
+            };
+            let end = offset + cap;
+            let eos = end == query.len();
+            send_stream
+                .send_data(bytes::Bytes::copy_from_slice(&query[offset..end]), eos)
+                .context("DoH2 send body")?;
+            offset = end;
+        }
+        let response = response_fut.await.context("DoH2 response")?;
+        ensure!(
+            response.status() == http::StatusCode::OK,
+            "DoH2 server returned HTTP {}",
+            response.status()
+        );
+        ensure!(
+            response
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/dns-message")),
+            "DoH2 content type mismatch"
+        );
+        let mut body = response.into_body();
+        let mut resp = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.context("DoH2 read body")?;
+            ensure!(
+                resp.len() + chunk.len() <= MAX_DNS_MESSAGE,
+                "DoH2 response exceeds DNS size limit"
+            );
+            resp.extend_from_slice(&chunk);
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        ensure!(
+            resp.len() >= 12,
+            "DoH2 response too short ({} bytes)",
+            resp.len()
+        );
+        Ok(resp)
+    }
+}
+
+/// Negotiated DoH transport after a single TLS handshake advertising
+/// `["h2", "http/1.1"]`.
+pub enum DohTransport {
+    Http2(Doh2Conn),
+    Http1(BoxStream),
+}
+
+/// Establishes TLS over `stream` advertising ALPN `["h2", "http/1.1"]` in one
+/// handshake, returning a reusable [`Doh2Conn`] when `"h2"` is negotiated or
+/// the raw TLS [`BoxStream`] for HTTP/1.1 keep-alive otherwise.
+pub async fn connect_doh_transport(
+    stream: BoxStream,
+    server_name: &str,
+    verify_cert: bool,
+    fingerprint: TlsFingerprint,
+    clock: Arc<Clock>,
+    extras: &TlsExtras,
+) -> Result<DohTransport> {
+    let tls_config = TlsConnectConfig {
+        server_name: server_name.to_owned(),
+        alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
+        verify_cert,
+        fingerprint,
+        reality: None,
+    };
+    let (ssl, _) = configure_ssl_with_extras(&tls_config, &clock, true, extras, None)?;
+    let tls = tokio_boring::SslStreamBuilder::new(ssl, DebugStream(stream))
+        .connect()
+        .await
+        .map_err(|err| anyhow::Error::new(classify_upstream_handshake_error(&err)))?;
+    if tls.ssl().selected_alpn_protocol() == Some(b"h2") {
+        let (sender, connection) = h2::client::handshake(tls)
+            .await
+            .context("DoH2 HTTP/2 handshake")?;
+        Ok(DohTransport::Http2(Doh2Conn::from_h2(sender, connection)))
+    } else {
+        Ok(DohTransport::Http1(Box::new(tls)))
+    }
+}
+
 /// Sends a single DNS-over-HTTP/2 (DoH2, RFC 8484) POST query over TLS with
 /// ALPN `"h2"`.
 #[allow(clippy::too_many_arguments)]
@@ -1937,13 +2101,6 @@ pub async fn query_doh2(
         !query.is_empty() && query.len() <= MAX_DNS_MESSAGE,
         "invalid DNS query length"
     );
-    let normalized_path = if path.is_empty() {
-        "/dns-query".to_owned()
-    } else if path.starts_with('/') {
-        path.to_owned()
-    } else {
-        format!("/{path}")
-    };
     let tls_config = TlsConnectConfig {
         server_name: server_name.to_owned(),
         alpn: vec!["h2".to_owned()],
@@ -1999,67 +2156,8 @@ pub async fn query_doh2(
         let (sender, connection) = h2::client::handshake(tls)
             .await
             .context("DoH2 HTTP/2 handshake")?;
-        let _driver = AbortOnDrop(tokio::spawn(async move {
-            let _ = connection.await;
-        }));
-        let mut sender = sender
-            .ready()
-            .await
-            .context("DoH2 HTTP/2 sender readiness")?;
-        let request = http::Request::post(format!("https://{authority}{normalized_path}"))
-            .header(http::header::CONTENT_TYPE, "application/dns-message")
-            .header(http::header::ACCEPT, "application/dns-message")
-            .header(http::header::CONTENT_LENGTH, query.len().to_string())
-            .body(())?;
-        let (response_fut, mut send_stream) = sender
-            .send_request(request, false)
-            .context("DoH2 send request")?;
-        let mut offset = 0usize;
-        while offset < query.len() {
-            let remaining = query.len() - offset;
-            send_stream.reserve_capacity(remaining);
-            let cap = loop {
-                if send_stream.capacity() > 0 {
-                    break send_stream.capacity().min(remaining);
-                }
-                match std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await {
-                    Some(Ok(_)) => {}
-                    Some(Err(err)) => {
-                        return Err(anyhow::Error::new(err).context("DoH2 send capacity"));
-                    }
-                    None => anyhow::bail!("DoH2 send stream closed unexpectedly"),
-                }
-            };
-            let end = offset + cap;
-            let eos = end == query.len();
-            send_stream
-                .send_data(bytes::Bytes::copy_from_slice(&query[offset..end]), eos)
-                .context("DoH2 send body")?;
-            offset = end;
-        }
-        let response = response_fut.await.context("DoH2 response")?;
-        ensure!(
-            response.status() == http::StatusCode::OK,
-            "DoH2 server returned HTTP {}",
-            response.status()
-        );
-        let mut body = response.into_body();
-        let mut resp = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.context("DoH2 read body")?;
-            ensure!(
-                resp.len() + chunk.len() <= MAX_DNS_MESSAGE,
-                "DoH2 response exceeds DNS size limit"
-            );
-            resp.extend_from_slice(&chunk);
-            let _ = body.flow_control().release_capacity(chunk.len());
-        }
-        ensure!(
-            resp.len() >= 12,
-            "DoH2 response too short ({} bytes)",
-            resp.len()
-        );
-        Ok(resp)
+        let mut conn = Doh2Conn::from_h2(sender, connection);
+        conn.query(authority, path, query).await
     })
     .await
     .map_err(|_| anyhow::anyhow!("DoH2 query timed out"))?

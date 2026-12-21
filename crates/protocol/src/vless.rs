@@ -305,8 +305,10 @@ where
         let client = crate::vless_encryption::client_for_proxy(&proxy.server, proxy.port, enc)?;
         stream = Box::new(client.handshake(stream).await?);
     }
-    stream.write_all(&header[consumed..]).await?;
-    stream.flush().await?;
+    if consumed < header.len() {
+        stream.write_all(&header[consumed..]).await?;
+        stream.flush().await?;
+    }
     Ok(Box::new(ResponseStream::new(stream)))
 }
 
@@ -1404,6 +1406,87 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         });
         let mut stream = connect(client, &proxy, &target, 1).await?;
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"ok");
+        server_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn websocket_deferred_0rtt_packs_vless_header_and_first_app_payload() -> Result<()> {
+        use base64::{
+            Engine as _,
+            engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        };
+        use sha1::{Digest as _, Sha1};
+
+        let proxy = clyntis_config::Config::parse(
+            b"proxies:\n- name: ws-0rtt\n  type: vless\n  server: 192.0.2.21\n  port: 80\n  uuid: 11223344-5566-7788-99aa-bbccddeeff00\n  tls: false\n  network: ws\n  ws-opts:\n    path: /ws\n    max-early-data: 2048\n    early-data-header-name: Sec-WebSocket-Protocol\n",
+        )?
+        .proxies
+        .remove(0);
+        let target = Target::new("example.com", 443)?;
+        let expected_vless_header = request(proxy.uuid.unwrap(), &target, 1, "")?;
+        let first_app_payload = b"GET /hello HTTP/1.1\r\nHost: example.com\r\n\r\n";
+
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut stream = connect(client, &proxy, &target, 1).await?;
+
+        // Before any application write, the WS Upgrade MUST remain deferred (0 bytes sent).
+        let mut probe = [0u8; 16];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(40),
+                server.read(&mut probe),
+            )
+            .await
+            .is_err(),
+            "vless::connect must not prematurely flush deferred 0-RTT WebSocket Upgrade"
+        );
+
+        let expected_combined = [expected_vless_header.as_slice(), first_app_payload].concat();
+        let server_task = tokio::spawn(async move {
+            let mut headers = Vec::new();
+            while !headers.windows(4).any(|b| b == b"\r\n\r\n") {
+                headers.push(server.read_u8().await?);
+            }
+            let headers = String::from_utf8(headers)?;
+            let proto_val = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Protocol: "))
+                .context("missing Sec-WebSocket-Protocol early-data header")?;
+            let decoded = URL_SAFE_NO_PAD
+                .decode(proto_val.trim())
+                .context("invalid base64url early data")?;
+            ensure!(
+                decoded == expected_combined,
+                "expected VLESS header + first app payload ({} bytes) in 0-RTT header, got {} bytes",
+                expected_combined.len(),
+                decoded.len()
+            );
+            let key = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .context("missing WebSocket key")?;
+            let accept = STANDARD.encode(Sha1::digest(
+                format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+            ));
+            server
+                .write_all(
+                    format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            // Send VLESS response header [0, 0] + "ok".
+            server.write_all(&[0x82, 4, 0, 0, b'o', b'k']).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        stream.write_all(first_app_payload).await?;
+        stream.flush().await?;
         let mut reply = [0u8; 2];
         stream.read_exact(&mut reply).await?;
         assert_eq!(&reply, b"ok");

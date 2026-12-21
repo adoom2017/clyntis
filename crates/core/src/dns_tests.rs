@@ -791,7 +791,7 @@ async fn pooled_doh_and_dot_connections_expire_after_idle_ttl() {
     let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn));
     doh_pool.push_at(
         doh_key,
-        DohConn {
+        DohConn::Http1 {
             sender,
             _driver: driver,
         },
@@ -819,7 +819,7 @@ async fn pooled_doh_and_dot_connections_expire_after_idle_ttl() {
         .unwrap();
     resolver.doh_pool.push(
         doh_key,
-        DohConn {
+        DohConn::Http1 {
             sender: sender2,
             _driver: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn2)),
         },
@@ -934,7 +934,7 @@ async fn hung_pooled_dot_and_doh_connections_timeout_and_retry_fresh() {
             .unwrap();
         doh_pool.push(
             doh_key,
-            DohConn {
+            DohConn::Http1 {
                 sender,
                 _driver: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn)),
             },
@@ -978,7 +978,7 @@ async fn hung_pooled_dot_and_doh_connections_timeout_and_retry_fresh() {
                     .handshake(hyper_util::rt::TokioIo::new(client))
                     .await
                     .unwrap();
-                Ok(DohConn {
+                Ok(DohConn::Http1 {
                     sender,
                     _driver: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn)),
                 })
@@ -1853,7 +1853,7 @@ async fn quic_and_h3_url_parsing_dispatch_and_doh_polishes() {
         );
         doh_resolver.doh_pool.push(
             &doh_url,
-            DohConn {
+            DohConn::Http1 {
                 sender,
                 _driver: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn)),
             },
@@ -2428,100 +2428,295 @@ async fn respect_rules_routes_direct_and_proxy_queries_via_classifier() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn query_doh_attempts_doh2_alpn_h2_first_and_falls_back_to_http1() {
-    use tokio::io::AsyncReadExt;
-
-    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tcp_port = tcp_listener.local_addr().unwrap().port();
-    let doh_url = format!("https://127.0.0.1:{tcp_port}/dns-query");
-
-    // Capture the first TLS ClientHello dialed by query_doh2 and verify ALPN "h2".
-    let (alpn_tx, alpn_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
-    let probe_task = tokio::spawn(async move {
-        let (mut sock, _) = tcp_listener.accept().await.unwrap();
-        let mut buf = vec![0u8; 2048];
-        let n = sock.read(&mut buf).await.unwrap();
-        buf.truncate(n);
-        let _ = alpn_tx.send(buf);
-        // Close immediately so DoH2 fails and query_doh falls back to HTTP/1.1.
-    });
-
-    // Seed an HTTP/1.1 DoH fallback connection in doh_pool.
-    let (doh_client, doh_server) = tokio::io::duplex(8192);
-    let srv_task = tokio::spawn(async move {
-        let service =
-            hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| async {
-                use http_body_util::BodyExt;
-                let body = req.into_body().collect().await.unwrap().to_bytes();
-                let mut msg = Message::from_vec(&body).unwrap();
-                assert_eq!(msg.id(), 0, "RFC 8484 §4.1: DoH wire ID must be 0");
-                let qname = msg.queries()[0].name().clone();
-                msg.set_message_type(MessageType::Response)
-                    .add_answer(Record::from_rdata(
-                        qname,
-                        60,
-                        RData::A(A("192.0.2.77".parse().unwrap())),
-                    ));
-                let resp = hyper::Response::builder()
-                    .status(200)
-                    .header(http::header::CONTENT_TYPE, "application/dns-message")
-                    .body(http_body_util::Full::new(bytes::Bytes::from(
-                        msg.to_vec().unwrap(),
-                    )))
-                    .unwrap();
-                Ok::<_, hyper::Error>(resp)
-            });
-        let _ = hyper::server::conn::http1::Builder::new()
-            .serve_connection(hyper_util::rt::TokioIo::new(doh_server), service)
-            .await;
-    });
-    let (sender, conn) = hyper::client::conn::http1::Builder::new()
-        .handshake(hyper_util::rt::TokioIo::new(doh_client))
-        .await
+fn make_self_signed_doh_acceptor(
+    host: &str,
+    server_alpn: &'static [u8],
+) -> (boring::ssl::SslAcceptor, Vec<u8>) {
+    use boring::{
+        asn1::Asn1Time,
+        bn::BigNum,
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::Rsa,
+        ssl::{AlpnError, SslAcceptor, SslMethod},
+        x509::{X509, X509NameBuilder, extension::SubjectAlternativeName},
+    };
+    let rsa = Rsa::generate(2048).unwrap();
+    let pkey = PKey::from_rsa(rsa).unwrap();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", host).unwrap();
+    let name = name.build();
+    let mut builder = X509::builder().unwrap();
+    builder.set_version(2).unwrap();
+    let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+    builder.set_serial_number(&serial).unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(&name).unwrap();
+    builder.set_pubkey(&pkey).unwrap();
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
         .unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+        .unwrap();
+    let san = SubjectAlternativeName::new()
+        .dns(host)
+        .build(&builder.x509v3_context(None, None))
+        .unwrap();
+    builder.append_extension(&san).unwrap();
+    builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+    let cert = builder.build();
+    let pem = cert.to_pem().unwrap();
 
+    let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    acceptor.set_certificate(&cert).unwrap();
+    acceptor.set_private_key(&pkey).unwrap();
+    acceptor.set_alpn_select_callback(move |_, client| {
+        let mut rest = client;
+        while let Some((&len, tail)) = rest.split_first() {
+            let len = usize::from(len);
+            let (proto, next) = tail.split_at(len);
+            if proto == server_alpn {
+                return Ok(proto);
+            }
+            rest = next;
+        }
+        Err(AlpnError::NOACK)
+    });
+    (acceptor.build(), pem)
+}
+
+#[tokio::test]
+async fn doh_pool_negotiates_h2_and_h1_in_single_handshake_and_reuses_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // (a) HTTP/2 DoH server: 2 sequential queries share ONE TLS+H2 connection (1 accept)
+    //     and are evicted cleanly by clear_idle_pools().
+    let (h2_acceptor, h2_ca_pem) = make_self_signed_doh_acceptor("doh2.test", b"h2");
+    let h2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = h2_listener.local_addr().unwrap();
+    let h2_accepts = Arc::new(AtomicUsize::new(0));
+    let h2_accepts_srv = Arc::clone(&h2_accepts);
+    let h2_server = tokio::spawn(async move {
+        while let Ok((tcp, _)) = h2_listener.accept().await {
+            h2_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let acc = h2_acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = tokio_boring::accept(&acc, tcp).await else {
+                    return;
+                };
+                // Read 24-byte HTTP/2 client connection preface.
+                let mut preface = [0u8; 24];
+                if tls.read_exact(&mut preface).await.is_err()
+                    || &preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                {
+                    return;
+                }
+                // Send empty server SETTINGS frame.
+                let _ = tls.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await;
+                let _ = tls.flush().await;
+                let mut bodies: HashMap<u32, Vec<u8>> = HashMap::new();
+                loop {
+                    let mut fh = [0u8; 9];
+                    if tls.read_exact(&mut fh).await.is_err() {
+                        break;
+                    }
+                    let len = ((usize::from(fh[0])) << 16)
+                        | ((usize::from(fh[1])) << 8)
+                        | usize::from(fh[2]);
+                    let frame_type = fh[3];
+                    let flags = fh[4];
+                    let stream_id = u32::from_be_bytes([fh[5] & 0x7f, fh[6], fh[7], fh[8]]);
+                    let mut payload = vec![0u8; len];
+                    if tls.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    match frame_type {
+                        // SETTINGS (ack if not already ACK)
+                        4 if flags & 0x01 == 0 => {
+                            let _ = tls.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await;
+                            let _ = tls.flush().await;
+                        }
+                        // DATA
+                        0 => {
+                            let entry = bodies.entry(stream_id).or_default();
+                            entry.extend_from_slice(&payload);
+                            if flags & 0x01 != 0 {
+                                let raw = bodies.remove(&stream_id).unwrap_or_default();
+                                let mut msg = Message::from_vec(&raw).unwrap();
+                                assert_eq!(msg.id(), 0, "RFC 8484 §4.1: DoH2 wire ID must be 0");
+                                let qname = msg.queries()[0].name().clone();
+                                msg.set_message_type(MessageType::Response).add_answer(
+                                    Record::from_rdata(
+                                        qname,
+                                        60,
+                                        RData::A(A("192.0.2.82".parse().unwrap())),
+                                    ),
+                                );
+                                let resp_bytes = msg.to_vec().unwrap();
+                                // HPACK: :status 200 (0x88) + literal content-type: application/dns-message
+                                let mut hpack = vec![0x88, 0x0f, 0x10, 23];
+                                hpack.extend_from_slice(b"application/dns-message");
+                                let mut out = Vec::new();
+                                let hlen = hpack.len() as u32;
+                                out.extend_from_slice(&[
+                                    ((hlen >> 16) & 0xff) as u8,
+                                    ((hlen >> 8) & 0xff) as u8,
+                                    (hlen & 0xff) as u8,
+                                    1,    // HEADERS
+                                    0x04, // END_HEADERS
+                                ]);
+                                out.extend_from_slice(&stream_id.to_be_bytes());
+                                out.extend_from_slice(&hpack);
+                                let dlen = resp_bytes.len() as u32;
+                                out.extend_from_slice(&[
+                                    ((dlen >> 16) & 0xff) as u8,
+                                    ((dlen >> 8) & 0xff) as u8,
+                                    (dlen & 0xff) as u8,
+                                    0,    // DATA
+                                    0x01, // END_STREAM
+                                ]);
+                                out.extend_from_slice(&stream_id.to_be_bytes());
+                                out.extend_from_slice(&resp_bytes);
+                                let _ = tls.write_all(&out).await;
+                                let _ = tls.flush().await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+
+    let h2_url = format!("https://doh2.test:{}/dns-query", h2_addr.port());
+    let h2_uri: http::Uri = h2_url.parse().unwrap();
     let resolver = Resolver::new(
         Dns {
             enhanced_mode: "redir-host".into(),
-            nameserver: vec![doh_url.clone()],
             ipv6: false,
             ..Dns::default()
         },
         Arc::new(clyntis_platform::DefaultHooks),
     );
-    resolver.doh_pool.push(
-        &doh_url,
-        DohConn {
-            sender,
-            _driver: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn)),
-        },
-    );
-
-    let mut req = Message::new();
-    req.set_id(0x4321)
-        .set_recursion_desired(true)
-        .add_query(Query::query(
-            Name::from_ascii("doh2-fallback.example.").unwrap(),
-            RecordType::A,
-        ));
-    let resp = resolver.query_doh(&doh_url, &req).await.unwrap();
-    assert_eq!(resp.id(), 0x4321);
+    for (id, qname) in [
+        (0x1111u16, "first.h2.test."),
+        (0x2222u16, "second.h2.test."),
+    ] {
+        let mut req = Message::new();
+        req.set_id(id)
+            .set_recursion_desired(true)
+            .add_query(Query::query(
+                Name::from_ascii(qname).unwrap(),
+                RecordType::A,
+            ));
+        let resp = resolver
+            .query_doh_at_with_ca(
+                &h2_url,
+                &h2_uri,
+                "doh2.test",
+                h2_addr,
+                &req,
+                Some(&h2_ca_pem),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.id(), id);
+        assert_eq!(
+            resp.answers()[0].data(),
+            &RData::A(A("192.0.2.82".parse().unwrap()))
+        );
+    }
     assert_eq!(
-        resp.answers()[0].data(),
-        &RData::A(A("192.0.2.77".parse().unwrap()))
+        h2_accepts.load(Ordering::SeqCst),
+        1,
+        "2 sequential DoH2 queries must reuse a single pooled TLS+H2 connection"
     );
+    assert_eq!(resolver.doh_pool.len_for(&h2_url), 1);
+    resolver.clear_idle_pools();
+    assert_eq!(resolver.doh_pool.len_for(&h2_url), 0);
+    h2_server.abort();
 
-    let client_hello = tokio::time::timeout(Duration::from_secs(2), alpn_rx)
-        .await
-        .expect("query_doh must attempt DoH2 first")
-        .unwrap();
-    assert_eq!(client_hello[0], 0x16, "expected TLS ClientHello");
-    assert!(
-        client_hello.windows(3).any(|w| w == b"\x02h2"),
-        "expected DoH2 ClientHello to advertise ALPN h2"
+    // (b) HTTP/1.1-only DoH server: 2 sequential queries negotiate http/1.1 in ONE TLS
+    //     handshake (1 accept) and reuse the pooled connection without re-probing h2.
+    let (h1_acceptor, h1_ca_pem) = make_self_signed_doh_acceptor("doh1.test", b"http/1.1");
+    let h1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_addr = h1_listener.local_addr().unwrap();
+    let h1_accepts = Arc::new(AtomicUsize::new(0));
+    let h1_accepts_srv = Arc::clone(&h1_accepts);
+    let h1_server = tokio::spawn(async move {
+        while let Ok((tcp, _)) = h1_listener.accept().await {
+            h1_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let acc = h1_acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = tokio_boring::accept(&acc, tcp).await else {
+                    return;
+                };
+                let service = hyper::service::service_fn(
+                    |req: hyper::Request<hyper::body::Incoming>| async move {
+                        use http_body_util::BodyExt;
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let mut msg = Message::from_vec(&body).unwrap();
+                        assert_eq!(msg.id(), 0, "RFC 8484 §4.1: DoH1 wire ID must be 0");
+                        let qname = msg.queries()[0].name().clone();
+                        msg.set_message_type(MessageType::Response)
+                            .add_answer(Record::from_rdata(
+                                qname,
+                                60,
+                                RData::A(A("192.0.2.81".parse().unwrap())),
+                            ));
+                        let resp = hyper::Response::builder()
+                            .status(200)
+                            .header(http::header::CONTENT_TYPE, "application/dns-message")
+                            .body(http_body_util::Full::new(bytes::Bytes::from(
+                                msg.to_vec().unwrap(),
+                            )))
+                            .unwrap();
+                        Ok::<_, hyper::Error>(resp)
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+
+    let h1_url = format!("https://doh1.test:{}/dns-query", h1_addr.port());
+    let h1_uri: http::Uri = h1_url.parse().unwrap();
+    for (id, qname) in [
+        (0x3333u16, "first.h1.test."),
+        (0x4444u16, "second.h1.test."),
+    ] {
+        let mut req = Message::new();
+        req.set_id(id)
+            .set_recursion_desired(true)
+            .add_query(Query::query(
+                Name::from_ascii(qname).unwrap(),
+                RecordType::A,
+            ));
+        let resp = resolver
+            .query_doh_at_with_ca(
+                &h1_url,
+                &h1_uri,
+                "doh1.test",
+                h1_addr,
+                &req,
+                Some(&h1_ca_pem),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.id(), id);
+        assert_eq!(
+            resp.answers()[0].data(),
+            &RData::A(A("192.0.2.81".parse().unwrap()))
+        );
+    }
+    assert_eq!(
+        h1_accepts.load(Ordering::SeqCst),
+        1,
+        "2 sequential DoH1 queries must negotiate http/1.1 in 1 TLS handshake and reuse without re-probing h2"
     );
-
-    probe_task.await.unwrap();
-    srv_task.abort();
+    assert_eq!(resolver.doh_pool.len_for(&h1_url), 1);
+    h1_server.abort();
 }

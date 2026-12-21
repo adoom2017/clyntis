@@ -775,9 +775,12 @@ impl<T> ConnPool<T> {
     }
 }
 
-struct DohConn {
-    sender: hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>,
-    _driver: tokio_util::task::AbortOnDropHandle<std::result::Result<(), hyper::Error>>,
+enum DohConn {
+    Http1 {
+        sender: hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>,
+        _driver: tokio_util::task::AbortOnDropHandle<std::result::Result<(), hyper::Error>>,
+    },
+    Http2(clyntis_protocol::tls::Doh2Conn),
 }
 
 pub struct Resolver {
@@ -2094,29 +2097,44 @@ impl Resolver {
         }
         anyhow::bail!("DNS bootstrap failed")
     }
-    async fn connect_doh_addr(&self, server_name: &str, addr: SocketAddr) -> Result<DohConn> {
+    async fn connect_doh_addr_with_ca(
+        &self,
+        server_name: &str,
+        addr: SocketAddr,
+        custom_ca: Option<&[u8]>,
+    ) -> Result<DohConn> {
         let socket = clyntis_platform::tcp_connect(addr, &*self.hooks).await?;
-        let tls = clyntis_protocol::tls::SecureConnector::new(self.clock.clone())
-            .connect(
-                Box::new(socket),
-                &clyntis_protocol::tls::TlsConnectConfig {
-                    server_name: server_name.to_owned(),
-                    alpn: vec!["http/1.1".into()],
-                    verify_cert: true,
-                    fingerprint: clyntis_protocol::tls::TlsFingerprint::Native,
-                    reality: None,
-                },
-            )
-            .await?;
-        let (sender, connection) = hyper::client::conn::http1::Builder::new()
-            .max_buf_size(16384)
-            .handshake(hyper_util::rt::TokioIo::new(tls))
-            .await?;
-        let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
-        Ok(DohConn {
-            sender,
-            _driver: driver,
-        })
+        let extras = clyntis_protocol::tls::TlsExtras {
+            pin_sha256: None,
+            custom_ca_pem: custom_ca.map(ToOwned::to_owned),
+            ech_config_list: None,
+        };
+        match clyntis_protocol::tls::connect_doh_transport(
+            Box::new(socket),
+            server_name,
+            true,
+            clyntis_protocol::tls::TlsFingerprint::Native,
+            self.clock.clone(),
+            &extras,
+        )
+        .await?
+        {
+            clyntis_protocol::tls::DohTransport::Http2(conn) => Ok(DohConn::Http2(conn)),
+            clyntis_protocol::tls::DohTransport::Http1(tls) => {
+                let (sender, connection) = hyper::client::conn::http1::Builder::new()
+                    .max_buf_size(16384)
+                    .handshake(hyper_util::rt::TokioIo::new(tls))
+                    .await?;
+                let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+                Ok(DohConn::Http1 {
+                    sender,
+                    _driver: driver,
+                })
+            }
+        }
+    }
+    async fn connect_doh_addr(&self, server_name: &str, addr: SocketAddr) -> Result<DohConn> {
+        self.connect_doh_addr_with_ca(server_name, addr, None).await
     }
     async fn send_doh_on(
         conn: &mut DohConn,
@@ -2124,49 +2142,58 @@ impl Resolver {
         wire: &[u8],
         request: &Message,
     ) -> Result<(Message, bool)> {
-        use http_body_util::{BodyExt, Full, Limited};
-        conn.sender.ready().await?;
         let path = uri
             .path_and_query()
             .map(|v| v.as_str())
             .unwrap_or("/dns-query");
-        let outgoing = http::Request::post(path)
-            .header(
-                http::header::HOST,
-                uri.authority().context("DoH authority missing")?.as_str(),
-            )
-            .header(http::header::CONTENT_TYPE, "application/dns-message")
-            .header(http::header::ACCEPT, "application/dns-message")
-            .body(Full::new(bytes::Bytes::copy_from_slice(wire)))?;
-        let response = conn.sender.send_request(outgoing).await?;
-        ensure!(response.status() == http::StatusCode::OK, "DoH HTTP error");
-        ensure!(
-            response
-                .headers()
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("application/dns-message")),
-            "DoH content type mismatch"
-        );
-        let close = response
-            .headers()
-            .get(http::header::CONNECTION)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("close"));
-        let body = Limited::new(response.into_body(), 65535)
-            .collect()
-            .await
-            .map_err(anyhow::Error::from_boxed)?
-            .to_bytes();
-        let msg = Message::from_vec(&body)?;
-        validate_response(request, &msg)?;
-        let keep_alive = !close && !conn.sender.is_closed();
-        Ok((msg, keep_alive))
+        let authority = uri.authority().context("DoH authority missing")?.as_str();
+        match conn {
+            DohConn::Http2(h2) => {
+                let body = h2.query(authority, path, wire).await?;
+                let msg = Message::from_vec(&body)?;
+                validate_response(request, &msg)?;
+                let keep_alive = h2.is_alive();
+                Ok((msg, keep_alive))
+            }
+            DohConn::Http1 { sender, .. } => {
+                use http_body_util::{BodyExt, Full, Limited};
+                sender.ready().await?;
+                let outgoing = http::Request::post(path)
+                    .header(http::header::HOST, authority)
+                    .header(http::header::CONTENT_TYPE, "application/dns-message")
+                    .header(http::header::ACCEPT, "application/dns-message")
+                    .body(Full::new(bytes::Bytes::copy_from_slice(wire)))?;
+                let response = sender.send_request(outgoing).await?;
+                ensure!(response.status() == http::StatusCode::OK, "DoH HTTP error");
+                ensure!(
+                    response
+                        .headers()
+                        .get(http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .eq_ignore_ascii_case("application/dns-message")),
+                    "DoH content type mismatch"
+                );
+                let close = response
+                    .headers()
+                    .get(http::header::CONNECTION)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+                let body = Limited::new(response.into_body(), 65535)
+                    .collect()
+                    .await
+                    .map_err(anyhow::Error::from_boxed)?
+                    .to_bytes();
+                let msg = Message::from_vec(&body)?;
+                validate_response(request, &msg)?;
+                let keep_alive = !close && !sender.is_closed();
+                Ok((msg, keep_alive))
+            }
+        }
     }
     async fn query_doh_with<F, Fut>(
         pool: &ConnPool<DohConn>,
@@ -2251,36 +2278,31 @@ impl Resolver {
         }
         Ok(msg)
     }
-    async fn query_doh2_at(
+    #[cfg(test)]
+    async fn query_doh_at_with_ca(
         &self,
-        addr: SocketAddr,
-        server_name: &str,
+        server: &str,
         uri: &http::Uri,
-        doh_request: &Message,
-        wire: &[u8],
-        timeout: Duration,
+        server_name: &str,
+        addr: SocketAddr,
+        request: &Message,
+        custom_ca: Option<&[u8]>,
     ) -> Result<Message> {
-        let authority = uri.authority().context("DoH authority missing")?.as_str();
-        let path = uri
-            .path_and_query()
-            .map(|v| v.as_str())
-            .unwrap_or("/dns-query");
-        let raw = clyntis_protocol::tls::query_doh2(
-            &[addr],
-            server_name,
-            authority,
-            path,
-            wire,
-            timeout,
-            false,
-            None,
-            None,
-            &*self.hooks,
-            self.clock.clone(),
+        // RFC 8484 §4.1: zero the DNS Message ID in DoH queries.
+        let mut doh_request = request.clone();
+        doh_request.set_id(0);
+        let wire = doh_request.to_vec()?;
+        let mut response = Self::query_doh_with(
+            &self.doh_pool,
+            server,
+            uri,
+            &wire,
+            &doh_request,
+            POOLED_QUERY_TIMEOUT,
+            || self.connect_doh_addr_with_ca(server_name, addr, custom_ca),
         )
         .await?;
-        let response = Message::from_vec(&raw)?;
-        validate_response(doh_request, &response)?;
+        response.set_id(request.id());
         Ok(response)
     }
     async fn query_doh_at(
@@ -2295,30 +2317,6 @@ impl Resolver {
         let mut doh_request = request.clone();
         doh_request.set_id(0);
         let wire = doh_request.to_vec()?;
-        match self
-            .query_doh2_at(
-                addr,
-                server_name,
-                uri,
-                &doh_request,
-                &wire,
-                QUIC_DNS_TIMEOUT,
-            )
-            .await
-        {
-            Ok(mut response) => {
-                response.set_id(request.id());
-                return Ok(response);
-            }
-            Err(error) => {
-                tracing::debug!(
-                    %server,
-                    %addr,
-                    error = %error,
-                    "DoH2 failed; falling back to HTTP/1.1 DoH"
-                );
-            }
-        }
         let mut response = Self::query_doh_with(
             &self.doh_pool,
             server,
@@ -3627,7 +3625,7 @@ mod perf_tests {
         let doh_key = "https://dns.test/dns-query";
         doh_pool.push(
             doh_key,
-            DohConn {
+            DohConn::Http1 {
                 sender,
                 _driver: driver,
             },
@@ -3694,7 +3692,7 @@ mod perf_tests {
                         .await
                         .unwrap();
                     let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn));
-                    DohConn {
+                    DohConn::Http1 {
                         sender,
                         _driver: driver,
                     }
