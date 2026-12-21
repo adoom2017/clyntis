@@ -473,7 +473,8 @@ secret: keep-secret
 dns:
   enable: true
   fallback: [1.0.0.1]
-  nameserver: [https://1.1.1.1/dns-query, quic://dns.example]
+  unknown-dns: [1.0.0.1]
+  nameserver: [https://1.1.1.1/dns-query, quic://dns.example, ftp://dns.example]
 proxies:
   - {name: good, type: vless, server: example.com, port: 443, uuid: keep-uuid, tls: true, extra-option: true}
   - {name: ss, type: ss, server: example.com, port: 443, password: private}
@@ -507,13 +508,18 @@ rules:
         assert_eq!(config.proxy_groups[0].proxies, ["good"]);
         assert_eq!(config.rules.len(), 3);
         assert!(config.dns.enable);
-        assert_eq!(config.dns.nameserver, ["https://1.1.1.1/dns-query"]);
+        assert_eq!(
+            config.dns.nameserver,
+            ["https://1.1.1.1/dns-query", "quic://dns.example"]
+        );
+        assert_eq!(config.dns.fallback, ["1.0.0.1"]);
         for credential in ["keep-uuid", "keep-secret", "token=keep"] {
             assert!(yaml.contains(credential));
         }
         for path in [
             "unknown-option",
-            "dns.fallback",
+            "dns.unknown-dns",
+            "dns.nameserver[2]",
             "proxies[0].extra-option",
             "proxy-groups[0].extra",
             "rule-providers.invalid",

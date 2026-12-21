@@ -310,6 +310,16 @@ async fn socks_connection(core: Arc<Core>, mut stream: TcpStream, peer: SocketAd
         Err(err) => {
             if err.downcast_ref::<UnsupportedSocksAtyp>().is_some() {
                 let _ = stream.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                let _ = stream.shutdown().await;
+                let mut drain = [0u8; 64];
+                let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                    while let Ok(n) = stream.read(&mut drain).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                })
+                .await;
             }
             return Err(err);
         }

@@ -66,12 +66,19 @@ def peer():
         sock.bind(("10.77.0.2", 53))
         while True:
             query, address = sock.recvfrom(4096)
-            # The test issues one ordinary A/AAAA question without EDNS.
-            if query[-4:-2] not in [b"\0\x01", b"\0\x1c"] or (b"\x05echo6\x04test" in query and query[-4:-2] == b"\0\x01"):
-                sock.sendto(query[:2] + bytes.fromhex("81800001000000000000") + query[12:], address)
+            pos = 12
+            while pos < len(query) and query[pos] != 0:
+                pos += 1 + query[pos]
+            q_end = pos + 5
+            if q_end > len(query):
                 continue
-            answer = query[:2] + bytes.fromhex("81800001000100000000") + query[12:]
-            v6 = query[-4:-2] == b"\0\x1c"
+            question = query[12:q_end]
+            qtype = query[q_end - 4 : q_end - 2]
+            if qtype not in [b"\0\x01", b"\0\x1c"] or (b"\x05echo6\x04test" in question and qtype == b"\0\x01"):
+                sock.sendto(query[:2] + bytes.fromhex("81800001000000000000") + question, address)
+                continue
+            answer = query[:2] + bytes.fromhex("81800001000100000000") + question
+            v6 = qtype == b"\0\x1c"
             answer += bytes.fromhex("c00c001c00010000003c0010" if v6 else "c00c000100010000003c0004")
             sock.sendto(answer + ipaddress.ip_address("2001:db8:203::1" if v6 else "203.0.113.1").packed, address)
 
