@@ -3,13 +3,13 @@ use crate::{
     BoxStream,
     record::{RecordBoundedStream, RecordStream},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use boring::{
     error::{ErrLib, ErrorStack},
     ssl::{
-        CertificateCompressionAlgorithm, CertificateCompressor, ErrorCode, SslAcceptor,
+        CertificateCompressionAlgorithm, CertificateCompressor, ErrorCode, SslAcceptor, SslAlert,
         SslConnector, SslMethod, SslMode, SslOptions, SslSession, SslSessionCacheMode,
-        SslVerifyMode, SslVersion,
+        SslVerifyError, SslVerifyMode, SslVersion,
     },
     x509::{
         X509, X509VerifyError,
@@ -18,9 +18,13 @@ use boring::{
 };
 use foreign_types_shared::{ForeignType, ForeignTypeRef};
 use rand::seq::SliceRandom;
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -460,6 +464,64 @@ pub struct TlsConnectConfig {
     pub reality: Option<clyntis_config::Reality>,
 }
 
+/// Extended per-connection TLS options: SHA-256 certificate pinning, custom CA
+/// roots, and Encrypted Client Hello (ECH) config list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TlsExtras {
+    pub pin_sha256: Option<[u8; 32]>,
+    pub custom_ca_pem: Option<Vec<u8>>,
+    pub ech_config_list: Option<Vec<u8>>,
+}
+
+impl TlsExtras {
+    pub fn is_empty(&self) -> bool {
+        self.pin_sha256.is_none() && self.custom_ca_pem.is_none() && self.ech_config_list.is_none()
+    }
+
+    pub fn from_proxy(proxy: &clyntis_config::Proxy) -> Result<Self> {
+        let pin_sha256 = proxy
+            .fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(clyntis_config::parse_sha256_fingerprint)
+            .transpose()?;
+        let mut ca_pem = Vec::new();
+        if let Some(ca_str) = proxy
+            .ca_str
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ca_pem.extend_from_slice(ca_str.as_bytes());
+            if !ca_pem.ends_with(b"\n") {
+                ca_pem.push(b'\n');
+            }
+        }
+        if let Some(ca_path) = proxy.ca.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let bytes = std::fs::read(ca_path)
+                .with_context(|| format!("failed to read custom CA file {ca_path}"))?;
+            ca_pem.extend_from_slice(&bytes);
+        }
+        let custom_ca_pem = (!ca_pem.is_empty()).then_some(ca_pem);
+        let ech_config_list = match proxy.ech_opts.as_ref() {
+            Some(ech) if ech.enable => ech
+                .config
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(clyntis_config::decode_reality_base64)
+                .transpose()?,
+            _ => None,
+        };
+        Ok(Self {
+            pin_sha256,
+            custom_ca_pem,
+            ech_config_list,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ContextKey {
     profile: TlsFingerprint,
@@ -540,12 +602,110 @@ fn alpn_wire(alpn: &[String]) -> Result<Vec<u8>> {
     Ok(wire)
 }
 
+fn build_custom_store(custom_ca_pem: &[u8]) -> Result<X509Store> {
+    let certs =
+        X509::stack_from_pem(custom_ca_pem).context("invalid PEM in custom CA certificates")?;
+    ensure!(!certs.is_empty(), "custom CA PEM contains no certificates");
+    let mut builder = X509StoreBuilder::new()?;
+    let mut added = 0usize;
+    for cert in certs {
+        if builder.add_cert(cert).is_ok() {
+            added += 1;
+        }
+    }
+    ensure!(added > 0, "custom CA PEM contains no usable certificates");
+    for root in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        if let Ok(cert) = X509::from_der(root.as_ref()) {
+            let _ = builder.add_cert(cert);
+        }
+    }
+    Ok(builder.build())
+}
+
+fn cert_matches_pin(ssl: &boring::ssl::SslRef, expected: &[u8; 32]) -> bool {
+    let matches = |cert: &boring::x509::X509Ref| -> bool {
+        if let Ok(der) = cert.to_der() {
+            let digest: [u8; 32] = Sha256::digest(&der).into();
+            if digest == *expected {
+                return true;
+            }
+        }
+        if let Ok(pkey) = cert.public_key()
+            && let Ok(spki) = pkey.public_key_to_der()
+        {
+            let spki_digest: [u8; 32] = Sha256::digest(&spki).into();
+            if spki_digest == *expected {
+                return true;
+            }
+        }
+        false
+    };
+    if let Some(leaf) = ssl.peer_certificate()
+        && matches(&leaf)
+    {
+        return true;
+    }
+    if let Some(chain) = ssl.peer_cert_chain() {
+        for cert in chain {
+            if matches(cert) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn install_pin_verify(
+    ssl: &mut boring::ssl::Ssl,
+    pin: [u8; 32],
+    verify_chain: bool,
+    verify_name: bool,
+    server_name: String,
+    clock: Arc<Clock>,
+    custom_store: Option<Arc<X509Store>>,
+) {
+    ssl.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl_ref| {
+        if !cert_matches_pin(ssl_ref, &pin) {
+            return Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE));
+        }
+        if verify_chain
+            && !verify_peer_chain_with_store(
+                ssl_ref,
+                &server_name,
+                &clock,
+                verify_name,
+                custom_store.as_deref(),
+            )
+        {
+            return Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE));
+        }
+        Ok(())
+    });
+}
+
+fn apply_ech_config_list(ssl: &mut boring::ssl::SslRef, ech_config_list: &[u8]) -> Result<()> {
+    ensure!(!ech_config_list.is_empty(), "empty ECH config list");
+    // Do not combine fake ECH GREASE with a real ECHConfigList.
+    ssl.set_enable_ech_grease(false);
+    // SAFETY: `ssl` is a valid BoringSSL `SSL*` and `ech_config_list` is valid for its length.
+    let ok = unsafe {
+        boring_sys::SSL_set1_ech_config_list(
+            ssl.as_ptr(),
+            ech_config_list.as_ptr(),
+            ech_config_list.len(),
+        )
+    };
+    ensure!(ok == 1, "invalid ECH config list");
+    Ok(())
+}
+
 fn build_connector(
     profile: &BrowserProfile,
     alpn: &[String],
     verify: bool,
     reality: bool,
     context_key: Option<ContextKey>,
+    custom_store: Option<&X509Store>,
 ) -> Result<SslConnector> {
     let mut builder = SslConnector::builder(SslMethod::tls())?;
     builder.set_mode(SslMode::RELEASE_BUFFERS);
@@ -565,7 +725,7 @@ fn build_connector(
         builder.enable_signed_cert_timestamps();
     }
     builder.set_alpn_protos(&alpn_wire(alpn)?)?;
-    builder.set_session_cache_mode(if reality {
+    builder.set_session_cache_mode(if reality || custom_store.is_some() {
         SslSessionCacheMode::OFF
     } else {
         SslSessionCacheMode::CLIENT
@@ -603,7 +763,10 @@ fn build_connector(
     }
     if verify && !reality {
         builder.set_verify(SslVerifyMode::PEER);
-        builder.set_cert_store_ref(roots()?);
+        builder.set_cert_store_ref(match custom_store {
+            Some(store) => store,
+            None => roots()?,
+        });
     } else {
         builder.set_verify(SslVerifyMode::NONE);
     }
@@ -614,9 +777,24 @@ fn build_connector(
     Ok(connector)
 }
 
+#[cfg(test)]
 fn connector(
     config: &TlsConnectConfig,
     check_name: bool,
+) -> Result<(
+    SslConnector,
+    BrowserProfile,
+    Vec<String>,
+    Option<SessionKey>,
+)> {
+    connector_with_extras(config, check_name, &TlsExtras::default(), None)
+}
+
+fn connector_with_extras(
+    config: &TlsConnectConfig,
+    check_name: bool,
+    extras: &TlsExtras,
+    custom_store: Option<&X509Store>,
 ) -> Result<(
     SslConnector,
     BrowserProfile,
@@ -639,12 +817,12 @@ fn connector(
         config.alpn.clone()
     };
     let reality = config.reality.is_some();
-    let verify = config.verify_cert && !reality;
-    // A connection using a custom name check must not seed the strict
-    // connector's session cache before the caller has checked the names.
-    if selected == TlsFingerprint::Randomized || (!reality && !check_name) {
+    let verify = config.verify_cert && !reality && extras.pin_sha256.is_none();
+    // Connections with custom name checks, pinning, custom CA, or real ECH do
+    // not share the global connector/session caches.
+    if selected == TlsFingerprint::Randomized || (!reality && !check_name) || !extras.is_empty() {
         return Ok((
-            build_connector(&profile, &alpn, verify, reality, None)?,
+            build_connector(&profile, &alpn, verify, reality, None, custom_store)?,
             profile,
             alpn,
             None,
@@ -670,6 +848,7 @@ fn connector(
         verify,
         reality,
         (!reality).then(|| context_key.clone()),
+        None,
     )?;
     let result = built.clone();
     let mut cache = cache.lock().unwrap();
@@ -680,11 +859,12 @@ fn connector(
     Ok((result, profile, alpn, session_key))
 }
 
+#[cfg(test)]
 fn configure_ssl(
     config: &TlsConnectConfig,
     clock: &Arc<Clock>,
 ) -> Result<(boring::ssl::Ssl, BrowserProfile)> {
-    configure_ssl_with(config, clock, true)
+    configure_ssl_with_extras(config, clock, true, &TlsExtras::default(), None)
 }
 
 fn normalize_server_name(name: &str) -> &str {
@@ -695,14 +875,27 @@ fn normalize_server_name(name: &str) -> &str {
 }
 
 /// `check_name: false` verifies the chain without the server name.
-fn configure_ssl_with(
+fn configure_ssl_with_extras(
     config: &TlsConnectConfig,
     clock: &Arc<Clock>,
     check_name: bool,
+    extras: &TlsExtras,
+    custom_store: Option<Arc<X509Store>>,
 ) -> Result<(boring::ssl::Ssl, BrowserProfile)> {
-    let (connector, profile, alpn, session_key) = connector(config, check_name)?;
+    let custom_store = match custom_store {
+        Some(store) => Some(store),
+        None => extras
+            .custom_ca_pem
+            .as_deref()
+            .map(build_custom_store)
+            .transpose()?
+            .map(Arc::new),
+    };
+    let (connector, profile, alpn, session_key) =
+        connector_with_extras(config, check_name, extras, custom_store.as_deref())?;
     let mut configured = connector.configure()?;
-    let verify_name = check_name && config.verify_cert && config.reality.is_none();
+    let verify_name =
+        check_name && config.verify_cert && config.reality.is_none() && extras.pin_sha256.is_none();
     configured.set_verify_hostname(verify_name);
     let server_name = normalize_server_name(&config.server_name);
     let mut ssl = configured.into_ssl(server_name)?;
@@ -718,16 +911,27 @@ fn configure_ssl_with(
         }
     }
     if config.reality.is_some() {
-        // REALITY deliberately uses an ephemeral certificate whose Ed25519
-        // signature bytes carry an HMAC. Let the handshake receive that
-        // certificate, then authenticate it with RealityGuard below.
-        ssl.set_custom_verify_callback(SslVerifyMode::PEER, |_| Ok(()));
+        // Fail-closed default until `connect_xtls_with_extras` installs the
+        // mid-handshake REALITY + CA-fallback custom verifier.
+        ssl.set_custom_verify_callback(SslVerifyMode::PEER, |_| {
+            Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))
+        });
         // Preserve the browser profile's exact advertised sigalg list while
         // accepting Xray's authenticated ephemeral Ed25519 CertificateVerify.
         unsafe {
             boring_sys::SSL_set_allow_unadvertised_peer_sigalg(ssl.as_ptr(), 1);
             boring_sys::SSL_set_reuse_x25519_key_share(ssl.as_ptr(), 1);
         }
+    } else if let Some(pin) = extras.pin_sha256 {
+        install_pin_verify(
+            &mut ssl,
+            pin,
+            config.verify_cert,
+            check_name && config.verify_cert,
+            server_name.to_owned(),
+            clock.clone(),
+            custom_store,
+        );
     }
     if let Some(now) = clock.unix_seconds() {
         ssl.verify_param_mut().set_time(now as _);
@@ -774,9 +978,12 @@ fn configure_ssl_with(
         &mut ssl,
         &profile,
         &key_shares,
-        config.reality.is_none(),
+        config.reality.is_none() && extras.ech_config_list.is_none(),
         false,
     )?;
+    if let Some(ech) = extras.ech_config_list.as_deref() {
+        apply_ech_config_list(&mut ssl, ech)?;
+    }
     if profile.tls.alps && alpn.iter().any(|value| value == "h2") {
         // Chromium advertises ALPS for h2. The transport layer owns the
         // actual HTTP/2 SETTINGS, so the TLS setting payload is empty.
@@ -864,12 +1071,31 @@ fn apply_profile(
 /// limited to TLS 1.3 (BoringSSL then leaves out the TLS 1.2-only parts, as in
 /// Chromium's own QUIC), the same roots, hostname check and corrected clock
 /// as TCP. The caller installs the QUIC method and transport parameters.
+#[cfg(test)]
 pub(crate) fn quic_ssl(
     server_name: &str,
     alpn: &[String],
     verify: bool,
     fingerprint: TlsFingerprint,
-    clock: &Clock,
+    clock: &Arc<Clock>,
+) -> Result<(boring::ssl::Ssl, BrowserProfile)> {
+    quic_ssl_with_extras(
+        server_name,
+        alpn,
+        verify,
+        fingerprint,
+        clock,
+        &TlsExtras::default(),
+    )
+}
+
+pub(crate) fn quic_ssl_with_extras(
+    server_name: &str,
+    alpn: &[String],
+    verify: bool,
+    fingerprint: TlsFingerprint,
+    clock: &Arc<Clock>,
+    extras: &TlsExtras,
 ) -> Result<(boring::ssl::Ssl, BrowserProfile)> {
     let selected = fingerprint.resolve();
     let profile = if selected == TlsFingerprint::Randomized {
@@ -877,20 +1103,54 @@ pub(crate) fn quic_ssl(
     } else {
         profile(selected)
     };
-    let connector = build_connector(&profile, alpn, verify, false, None)?;
+    let custom_store = extras
+        .custom_ca_pem
+        .as_deref()
+        .map(build_custom_store)
+        .transpose()?
+        .map(Arc::new);
+    let builtin_verify = verify && extras.pin_sha256.is_none();
+    let connector = build_connector(
+        &profile,
+        alpn,
+        builtin_verify,
+        false,
+        None,
+        custom_store.as_deref(),
+    )?;
     let mut configured = connector.configure()?;
-    configured.set_verify_hostname(verify);
+    configured.set_verify_hostname(builtin_verify);
     let server_name = normalize_server_name(server_name);
     let mut ssl = configured.into_ssl(server_name)?;
-    if verify && let Ok(ip) = server_name.parse::<std::net::IpAddr>() {
+    if builtin_verify && let Ok(ip) = server_name.parse::<std::net::IpAddr>() {
         ssl.verify_param_mut().set_ip(ip)?;
+    }
+    if let Some(pin) = extras.pin_sha256 {
+        install_pin_verify(
+            &mut ssl,
+            pin,
+            verify,
+            verify,
+            server_name.to_owned(),
+            clock.clone(),
+            custom_store,
+        );
     }
     ssl.set_min_proto_version(Some(SslVersion::TLS1_3))?;
     ssl.set_max_proto_version(Some(SslVersion::TLS1_3))?;
     if let Some(now) = clock.unix_seconds() {
         ssl.verify_param_mut().set_time(now as _);
     }
-    apply_profile(&mut ssl, &profile, profile.tls.key_shares, true, true)?;
+    apply_profile(
+        &mut ssl,
+        &profile,
+        profile.tls.key_shares,
+        extras.ech_config_list.is_none(),
+        true,
+    )?;
+    if let Some(ech) = extras.ech_config_list.as_deref() {
+        apply_ech_config_list(&mut ssl, ech)?;
+    }
     Ok((ssl, profile))
 }
 
@@ -1232,6 +1492,12 @@ where
         .map_err(|error| classify_client_handshake_error(&error))
 }
 
+#[derive(Default)]
+struct RealityVerifyOutcome {
+    verified_reality: AtomicBool,
+    verified_real_ca: AtomicBool,
+}
+
 #[derive(Clone, Default)]
 pub struct SecureConnector {
     clock: Arc<Clock>,
@@ -1245,10 +1511,23 @@ impl SecureConnector {
     }
 
     pub async fn connect(&self, stream: BoxStream, config: &TlsConnectConfig) -> Result<BoxStream> {
+        self.connect_with_extras(stream, config, &TlsExtras::default())
+            .await
+    }
+
+    pub async fn connect_with_extras(
+        &self,
+        stream: BoxStream,
+        config: &TlsConnectConfig,
+        extras: &TlsExtras,
+    ) -> Result<BoxStream> {
         if config.reality.is_some() {
-            return Ok(Box::new(self.connect_xtls(stream, config).await?));
+            return Ok(Box::new(
+                self.connect_xtls_with_extras(stream, config, extras)
+                    .await?,
+            ));
         }
-        let (ssl, selected) = configure_ssl(config, &self.clock)?;
+        let (ssl, selected) = configure_ssl_with_extras(config, &self.clock, true, extras, None)?;
         tracing::debug!(
             tls_profile = selected.name,
             browser_version = selected.browser_version,
@@ -1276,7 +1555,8 @@ impl SecureConnector {
         );
         // The chain is still verified against the roots; only the name check
         // is left to `names_ok`.
-        let (ssl, _) = configure_ssl_with(config, &self.clock, false)?;
+        let (ssl, _) =
+            configure_ssl_with_extras(config, &self.clock, false, &TlsExtras::default(), None)?;
         let tls = tokio_boring::SslStreamBuilder::new(ssl, DebugStream(stream))
             .connect()
             .await
@@ -1305,9 +1585,66 @@ impl SecureConnector {
         stream: BoxStream,
         config: &TlsConnectConfig,
     ) -> Result<RecordStream<BoxStream>> {
-        let (mut ssl, selected) = configure_ssl(config, &self.clock)?;
-        let guard = if let Some(options) = &config.reality {
-            Some(crate::reality::install(&mut ssl, options, &self.clock)?)
+        self.connect_xtls_with_extras(stream, config, &TlsExtras::default())
+            .await
+    }
+
+    pub async fn connect_xtls_with_extras(
+        &self,
+        stream: BoxStream,
+        config: &TlsConnectConfig,
+        extras: &TlsExtras,
+    ) -> Result<RecordStream<BoxStream>> {
+        let custom_store = extras
+            .custom_ca_pem
+            .as_deref()
+            .map(build_custom_store)
+            .transpose()?
+            .map(Arc::new);
+        let (mut ssl, selected) =
+            configure_ssl_with_extras(config, &self.clock, true, extras, custom_store.clone())?;
+        let reality_state = if let Some(options) = &config.reality {
+            let guard = crate::reality::install(&mut ssl, options, &self.clock)?;
+            let guard_slot = Arc::new(Mutex::new(Some(guard)));
+            let outcome = Arc::new(RealityVerifyOutcome::default());
+            let cb_guard = Arc::clone(&guard_slot);
+            let cb_outcome = Arc::clone(&outcome);
+            let cb_server_name = normalize_server_name(&config.server_name).to_owned();
+            let cb_clock = Arc::clone(&self.clock);
+            let cb_store = custom_store;
+            // Verify REALITY mid-handshake on Certificate before BoringSSL
+            // sends Client Finished: accept REALITY HMAC (+ ML-DSA-65), or a
+            // real CA-valid certificate (to trigger spiderX fallback), and
+            // reject forged/untrusted certificates immediately with
+            // bad_certificate alert.
+            ssl.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl_ref| {
+                let guard_lock = cb_guard.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(guard) = guard_lock.as_ref() else {
+                    return Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE));
+                };
+                match guard.verify_peer(ssl_ref) {
+                    Ok(crate::reality::RealityAuth::Verified) => {
+                        cb_outcome.verified_reality.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                    Ok(crate::reality::RealityAuth::NotReality) => {
+                        if verify_peer_chain_with_store(
+                            ssl_ref,
+                            &cb_server_name,
+                            &cb_clock,
+                            true,
+                            cb_store.as_deref(),
+                        ) {
+                            cb_outcome.verified_real_ca.store(true, Ordering::Release);
+                            Ok(())
+                        } else {
+                            Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))
+                        }
+                    }
+                    Err(_) => Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE)),
+                }
+            });
+            Some((guard_slot, outcome))
         } else {
             None
         };
@@ -1320,51 +1657,65 @@ impl SecureConnector {
             .connect()
             .await
             .map_err(|error| anyhow::anyhow!("TLS handshake failed: {error}"))?;
-        if let Some(guard) = &guard {
-            match guard.verify_peer(tls.ssl())? {
-                crate::reality::RealityAuth::Verified => {}
-                crate::reality::RealityAuth::NotReality => {
-                    let server_name = normalize_server_name(&config.server_name);
-                    if verify_real_peer_chain(tls.ssl(), server_name, &self.clock) {
-                        tracing::warn!(
-                            server_name,
-                            "REALITY: received real certificate (potential MITM or redirection)"
-                        );
-                        let spider_x = guard.spider_x().to_owned();
-                        let host = server_name.to_owned();
-                        tokio::spawn(crate::reality::spider_fallback(tls, host, spider_x));
-                        let jitter_ms = rand::Rng::gen_range(&mut rand::thread_rng(), 50..=200);
-                        tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
-                        anyhow::bail!(
-                            "REALITY: received real certificate (potential MITM or redirection)"
-                        );
-                    }
-                    anyhow::bail!("REALITY server authentication rejected");
-                }
+        let guard = if let Some((guard_slot, outcome)) = reality_state {
+            let guard = guard_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if outcome.verified_reality.load(Ordering::Acquire) {
+                guard
+            } else if outcome.verified_real_ca.load(Ordering::Acquire) {
+                let server_name = normalize_server_name(&config.server_name);
+                tracing::warn!(
+                    server_name,
+                    "REALITY: received real certificate (potential MITM or redirection)"
+                );
+                let spider_x = guard
+                    .as_ref()
+                    .map(|g| g.spider_x().to_owned())
+                    .unwrap_or_else(|| "/".to_owned());
+                let host = server_name.to_owned();
+                tokio::spawn(crate::reality::spider_fallback(tls, host, spider_x));
+                let jitter_ms = rand::Rng::gen_range(&mut rand::thread_rng(), 50..=200);
+                tokio::time::sleep(std::time::Duration::from_millis(jitter_ms)).await;
+                anyhow::bail!("REALITY: received real certificate (potential MITM or redirection)");
+            } else {
+                anyhow::bail!("REALITY server authentication rejected");
             }
-        }
+        } else {
+            None
+        };
         Ok(RecordStream::tls(tls, guard))
     }
 }
 
-fn verify_real_peer_chain(ssl: &boring::ssl::SslRef, server_name: &str, clock: &Clock) -> bool {
+fn verify_peer_chain_with_store(
+    ssl: &boring::ssl::SslRef,
+    server_name: &str,
+    clock: &Clock,
+    verify_name: bool,
+    custom_store: Option<&X509Store>,
+) -> bool {
     let Some(leaf) = ssl.peer_certificate() else {
         return false;
     };
     let Some(chain) = ssl.peer_cert_chain() else {
         return false;
     };
-    let Ok(trust) = roots() else {
-        return false;
+    let trust = match custom_store {
+        Some(store) => store,
+        None => match roots() {
+            Ok(store) => store,
+            Err(_) => return false,
+        },
     };
     let Ok(mut ctx) = boring::x509::X509StoreContext::new() else {
         return false;
     };
     ctx.init(trust, &leaf, chain, |store_ctx| {
-        if let Ok(ip) = server_name.parse::<std::net::IpAddr>() {
-            store_ctx.verify_param_mut().set_ip(ip)?;
-        } else {
-            store_ctx.verify_param_mut().set_host(server_name)?;
+        if verify_name {
+            if let Ok(ip) = server_name.parse::<std::net::IpAddr>() {
+                store_ctx.verify_param_mut().set_ip(ip)?;
+            } else {
+                store_ctx.verify_param_mut().set_host(server_name)?;
+            }
         }
         if let Some(now) = clock.unix_seconds() {
             store_ctx.verify_param_mut().set_time(now as _);
@@ -1401,6 +1752,17 @@ pub async fn connect(
     clock: Arc<Clock>,
 ) -> Result<BoxStream> {
     SecureConnector::new(clock).connect(stream, config).await
+}
+
+pub async fn connect_with_extras(
+    stream: BoxStream,
+    config: &TlsConnectConfig,
+    extras: &TlsExtras,
+    clock: Arc<Clock>,
+) -> Result<BoxStream> {
+    SecureConnector::new(clock)
+        .connect_with_extras(stream, config, extras)
+        .await
 }
 
 #[cfg(test)]
@@ -1624,7 +1986,7 @@ mod tests {
             combinations.insert((selected.tls.curves, selected.tls.key_shares));
             for quic in [false, true] {
                 let connector =
-                    build_connector(&selected, &["h3".into()], false, false, None).unwrap();
+                    build_connector(&selected, &["h3".into()], false, false, None, None).unwrap();
                 let mut ssl = connector
                     .configure()
                     .unwrap()
@@ -2206,5 +2568,346 @@ mod tests {
         assert_eq!(normalize_server_name("[::1]"), "::1");
         assert_eq!(normalize_server_name("1.2.3.4"), "1.2.3.4");
         assert_eq!(normalize_server_name("example.com"), "example.com");
+    }
+
+    fn ca_signed_server(host: &str) -> Result<(SslAcceptor, String, [u8; 32])> {
+        let ca_key = rcgen::KeyPair::generate()?;
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Test Root CA");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key)?;
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+        let leaf_key = rcgen::KeyPair::generate()?;
+        let mut leaf_params = rcgen::CertificateParams::new(vec![host.into()])?;
+        leaf_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, host);
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer)?;
+
+        let leaf_der = leaf_cert.der().as_ref();
+        let leaf_pin: [u8; 32] = Sha256::digest(leaf_der).into();
+        let x509 = X509::from_der(leaf_der)?;
+        let pkey = PKey::private_key_from_pkcs8(&leaf_key.serialize_der())?;
+        let mut server = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+        server.set_certificate(&x509)?;
+        server.set_private_key(&pkey)?;
+        server.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+        let ca_pem =
+            pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, ca_cert.der())?;
+        Ok((server.build(), ca_pem, leaf_pin))
+    }
+
+    fn test_ech_config_list(public_name: &str) -> Vec<u8> {
+        let mut hpke_key = std::mem::MaybeUninit::<boring_sys::EVP_HPKE_KEY>::uninit();
+        let cname = std::ffi::CString::new(public_name).unwrap();
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        unsafe {
+            assert_eq!(
+                boring_sys::EVP_HPKE_KEY_generate(
+                    hpke_key.as_mut_ptr(),
+                    boring_sys::EVP_hpke_x25519_hkdf_sha256(),
+                ),
+                1
+            );
+            assert_eq!(
+                boring_sys::SSL_marshal_ech_config(
+                    &mut out_ptr,
+                    &mut out_len,
+                    1,
+                    hpke_key.as_ptr(),
+                    cname.as_ptr(),
+                    64,
+                ),
+                1
+            );
+            let single = std::slice::from_raw_parts(out_ptr, out_len).to_vec();
+            boring_sys::OPENSSL_free(out_ptr.cast());
+            boring_sys::EVP_HPKE_KEY_cleanup(hpke_key.as_mut_ptr());
+            let mut list = Vec::with_capacity(2 + single.len());
+            list.extend_from_slice(&(single.len() as u16).to_be_bytes());
+            list.extend_from_slice(&single);
+            list
+        }
+    }
+
+    #[tokio::test]
+    async fn reality_forged_cert_aborts_mid_handshake_with_bad_certificate_alert() -> Result<()> {
+        let server = test_acceptor("forged.example", |b| {
+            b.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+            Ok(())
+        })?;
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let accept = tokio::spawn(async move { accept_classified(&server, peer).await });
+
+        let config = TlsConnectConfig {
+            server_name: "forged.example".into(),
+            alpn: vec!["http/1.1".into()],
+            verify_cert: true,
+            fingerprint: TlsFingerprint::Chrome,
+            reality: Some(clyntis_config::Reality {
+                public_key: "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM".into(),
+                short_id: "01020304".into(),
+                ..Default::default()
+            }),
+        };
+        let err = SecureConnector::default()
+            .connect_xtls(Box::new(client), &config)
+            .await
+            .err()
+            .expect("forged cert must fail mid-handshake");
+        assert!(
+            err.to_string().contains("TLS handshake failed"),
+            "expected mid-handshake TLS failure, got: {err:#}"
+        );
+        // Server must observe a TLS certificate rejection alert BEFORE Client Finished.
+        let server_err = accept
+            .await?
+            .expect_err("server must NOT complete handshake with forged cert");
+        assert_eq!(
+            server_err.kind,
+            ClientTlsErrorKind::CertificateRefused,
+            "expected CertificateRefused alert on server, got: {server_err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reality_ca_valid_cert_completes_handshake_and_triggers_spider_fallback() -> Result<()>
+    {
+        let (server, ca_pem, _) = ca_signed_server("decoy.example")?;
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut tls = tokio_boring::accept(&server, peer)
+                .await
+                .expect("CA-valid decoy handshake must complete for spiderX fallback");
+            let mut req = vec![0u8; 1024];
+            let n = tls.read(&mut req).await.unwrap();
+            let text = String::from_utf8_lossy(&req[..n]).into_owned();
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut tls,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )
+            .await;
+            let _ = tokio::io::AsyncWriteExt::flush(&mut tls).await;
+            text
+        });
+
+        let config = TlsConnectConfig {
+            server_name: "decoy.example".into(),
+            alpn: vec!["http/1.1".into()],
+            verify_cert: true,
+            fingerprint: TlsFingerprint::Chrome,
+            reality: Some(clyntis_config::Reality {
+                public_key: "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM".into(),
+                short_id: "01020304".into(),
+                spider_x: Some("/decoy-path".into()),
+                ..Default::default()
+            }),
+        };
+        let extras = TlsExtras {
+            custom_ca_pem: Some(ca_pem.into_bytes()),
+            ..Default::default()
+        };
+        let err = SecureConnector::default()
+            .connect_xtls_with_extras(Box::new(client), &config, &extras)
+            .await
+            .err()
+            .expect("CA-valid non-REALITY cert must report redirection error");
+        assert!(
+            err.to_string().contains("received real certificate"),
+            "unexpected error: {err:#}"
+        );
+        let spider_req = tokio::time::timeout(std::time::Duration::from_secs(2), server_task)
+            .await
+            .expect("spiderX request timed out")?;
+        assert!(
+            spider_req.starts_with("GET /decoy-path HTTP/1.1\r\n"),
+            "unexpected spiderX request: {spider_req}"
+        );
+        assert!(spider_req.contains("Cookie: padding="));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tls_sha256_pinning_and_custom_ca_enforced_including_when_insecure() -> Result<()> {
+        let (server, ca_pem, leaf_pin) = ca_signed_server("pinned.example")?;
+        let mut wrong_pin = leaf_pin;
+        wrong_pin[0] ^= 0xff;
+        let connector = SecureConnector::default();
+
+        // 1. Custom CA succeeds with verify_cert: true.
+        let cfg_verify = TlsConnectConfig {
+            server_name: "pinned.example".into(),
+            alpn: vec!["http/1.1".into()],
+            verify_cert: true,
+            fingerprint: TlsFingerprint::Native,
+            reality: None,
+        };
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let srv = server.clone();
+        let task = tokio::spawn(async move { tokio_boring::accept(&srv, peer).await });
+        let extras_ca = TlsExtras {
+            custom_ca_pem: Some(ca_pem.as_bytes().to_vec()),
+            ..Default::default()
+        };
+        connector
+            .connect_with_extras(Box::new(client), &cfg_verify, &extras_ca)
+            .await?;
+        let _ = task.await;
+
+        // 2. Pin with verify_cert: false (skip_cert_verify: true) accepts matching pin.
+        let cfg_insecure = TlsConnectConfig {
+            verify_cert: false,
+            ..cfg_verify.clone()
+        };
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let srv = server.clone();
+        let task = tokio::spawn(async move { tokio_boring::accept(&srv, peer).await });
+        let extras_pin = TlsExtras {
+            pin_sha256: Some(leaf_pin),
+            ..Default::default()
+        };
+        connector
+            .connect_with_extras(Box::new(client), &cfg_insecure, &extras_pin)
+            .await?;
+        let _ = task.await;
+
+        // 3. Pin with verify_cert: false REJECTS wrong pin mid-handshake!
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let srv = server.clone();
+        let accept = tokio::spawn(async move { accept_classified(&srv, peer).await });
+        let extras_wrong = TlsExtras {
+            pin_sha256: Some(wrong_pin),
+            ..Default::default()
+        };
+        let err = connector
+            .connect_with_extras(Box::new(client), &cfg_insecure, &extras_wrong)
+            .await
+            .err()
+            .expect("wrong SHA-256 pin must fail even when skip_cert_verify is true");
+        assert_eq!(
+            err.downcast_ref::<TlsHandshakeError>().unwrap().kind,
+            TlsHandshakeErrorKind::CertificateInvalid
+        );
+        let srv_err = accept.await?.err().unwrap();
+        assert_eq!(srv_err.kind, ClientTlsErrorKind::CertificateRefused);
+
+        // 4. Pin + verify_cert: true with custom CA succeeds when both match and fails when CA missing.
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let srv = server.clone();
+        let task = tokio::spawn(async move { tokio_boring::accept(&srv, peer).await });
+        let extras_both = TlsExtras {
+            pin_sha256: Some(leaf_pin),
+            custom_ca_pem: Some(ca_pem.into_bytes()),
+            ..Default::default()
+        };
+        connector
+            .connect_with_extras(Box::new(client), &cfg_verify, &extras_both)
+            .await?;
+        let _ = task.await;
+
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let srv = server.clone();
+        let task = tokio::spawn(async move { tokio_boring::accept(&srv, peer).await });
+        assert!(
+            connector
+                .connect_with_extras(Box::new(client), &cfg_verify, &extras_pin)
+                .await
+                .is_err(),
+            "verify_cert: true with untrusted CA must fail even with matching pin"
+        );
+        let _ = task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn real_ech_config_list_is_applied_and_invalid_ech_rejected() -> Result<()> {
+        let ech_list = test_ech_config_list("public.example");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0; 5];
+            stream.read_exact(&mut header).await.unwrap();
+            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            let mut record = header.to_vec();
+            record.resize(5 + len, 0);
+            stream.read_exact(&mut record[5..]).await.unwrap();
+            record
+        });
+        let stream = tokio::net::TcpStream::connect(address).await?;
+        let config = TlsConnectConfig {
+            server_name: "secret-inner.example".into(),
+            alpn: vec!["h2".into()],
+            verify_cert: false,
+            fingerprint: TlsFingerprint::Chrome,
+            reality: None,
+        };
+        let extras = TlsExtras {
+            ech_config_list: Some(ech_list),
+            ..Default::default()
+        };
+        let _ = SecureConnector::default()
+            .connect_with_extras(Box::new(stream), &config, &extras)
+            .await;
+        let hello = parse_client_hello(&server.await?);
+        // ECH extension 0xfe0d must be present, and outer SNI must be public.example (not secret-inner.example).
+        assert!(
+            hello.extensions.iter().any(|(kind, _)| *kind == 0xfe0d),
+            "ECH extension 0xfe0d missing"
+        );
+        let sni = String::from_utf8_lossy(hello.extension(0));
+        assert!(sni.contains("public.example"), "outer SNI was {sni:?}");
+        assert!(
+            !sni.contains("secret-inner.example"),
+            "inner SNI leaked in outer ClientHello: {sni:?}"
+        );
+
+        // Invalid ECHConfigList must fail explicitly.
+        let bad_extras = TlsExtras {
+            ech_config_list: Some(vec![0x00, 0x01, 0xff]),
+            ..Default::default()
+        };
+        let err = configure_ssl_with_extras(
+            &config,
+            &Arc::new(Clock::default()),
+            true,
+            &bad_extras,
+            None,
+        )
+        .expect_err("invalid ECHConfigList must fail");
+        assert!(err.to_string().contains("ECH"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn tls_extras_from_proxy_loads_ca_file_pin_and_ech() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(
+            &ca_path,
+            "-----BEGIN CERTIFICATE-----\nFILE\n-----END CERTIFICATE-----\n",
+        )?;
+        let proxy: clyntis_config::Proxy = serde_json::from_value(serde_json::json!({
+            "name": "p",
+            "type": "vless",
+            "server": "example.com",
+            "port": 443,
+            "fingerprint": "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99",
+            "ca": ca_path.display().to_string(),
+            "ech-opts": {
+                "enable": true,
+                "config": "AQIDBA=="
+            }
+        }))?;
+        let extras = TlsExtras::from_proxy(&proxy)?;
+        assert_eq!(extras.pin_sha256.unwrap()[0], 0xaa);
+        assert!(String::from_utf8_lossy(extras.custom_ca_pem.as_deref().unwrap()).contains("FILE"));
+        assert_eq!(extras.ech_config_list.as_deref(), Some(&[1, 2, 3, 4][..]));
+        Ok(())
     }
 }

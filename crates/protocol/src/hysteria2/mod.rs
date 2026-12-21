@@ -57,6 +57,12 @@ pub struct Options {
     pub mtu_discovery: bool,
     /// The browser whose QUIC ClientHello the handshake resembles.
     pub fingerprint: TlsFingerprint,
+    /// Optional SHA-256 certificate pin (checked even when `insecure` is true).
+    pub pin_sha256: Option<[u8; 32]>,
+    /// Optional custom CA certificate bundle in PEM format.
+    pub custom_ca_pem: Option<Vec<u8>>,
+    /// Optional raw TLS ECHConfigList bytes.
+    pub ech_config_list: Option<Vec<u8>>,
     /// Smaller QUIC windows for hosts with a tight memory limit (the iOS
     /// packet tunnel is killed above ~50 MiB).
     pub compact: bool,
@@ -77,6 +83,7 @@ impl Options {
         } else {
             proxy.password.clone()
         };
+        let tls_extras = crate::tls::TlsExtras::from_proxy(proxy)?;
         Ok(Self {
             addresses,
             ports,
@@ -97,11 +104,18 @@ impl Options {
                 .as_deref()
                 .map(clyntis_config::bandwidth)
                 .transpose()?,
-            obfs: proxy.obfs.is_some().then(|| proxy.obfs_password.clone()),
+            obfs: proxy
+                .obfs
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("salamander"))
+                .then(|| proxy.obfs_password.clone()),
             mtu_discovery: !proxy.disable_mtu_discovery,
             fingerprint: TlsFingerprint::parse(
                 proxy.client_fingerprint.as_deref().unwrap_or(fingerprint),
             )?,
+            pin_sha256: tls_extras.pin_sha256,
+            custom_ca_pem: tls_extras.custom_ca_pem,
+            ech_config_list: tls_extras.ech_config_list,
             compact: false,
         })
     }
@@ -343,6 +357,9 @@ fn client_config(
         verify: !options.insecure,
         fingerprint: options.fingerprint,
         clock,
+        pin_sha256: options.pin_sha256,
+        custom_ca_pem: options.custom_ca_pem.clone(),
+        ech_config_list: options.ech_config_list.clone(),
     }));
     // Hysteria's client defaults; a fraction of them when memory is tight.
     let (stream, connection, datagrams) = if options.compact {
@@ -759,5 +776,36 @@ mod tests {
                 assert_eq!(&whole[..], &[2; 300][..]);
             }
         }
+    }
+
+    #[test]
+    fn from_proxy_enables_salamander_only_for_salamander_and_parses_tls_extras() {
+        let mut proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "name": "hy2",
+            "type": "hysteria2",
+            "server": "example.com",
+            "port": 443,
+            "password": "pw",
+            "obfs": "none",
+            "obfs-password": "secret",
+            "fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "ca-str": "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----",
+            "ech-opts": {
+                "enable": true,
+                "config": "AQID"
+            }
+        }))
+        .unwrap();
+        let opts =
+            Options::from_proxy(&proxy, vec!["127.0.0.1".parse().unwrap()], "chrome").unwrap();
+        assert_eq!(opts.obfs, None, "obfs: none must not enable Salamander");
+        assert!(opts.pin_sha256.is_some());
+        assert!(opts.custom_ca_pem.is_some());
+        assert_eq!(opts.ech_config_list.as_deref(), Some(&[1u8, 2, 3][..]));
+
+        proxy.obfs = Some("Salamander".into());
+        let opts =
+            Options::from_proxy(&proxy, vec!["127.0.0.1".parse().unwrap()], "chrome").unwrap();
+        assert_eq!(opts.obfs.as_deref(), Some("secret"));
     }
 }

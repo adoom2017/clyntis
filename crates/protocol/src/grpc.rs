@@ -98,6 +98,18 @@ async fn connect_lock(key: &str) -> tokio::sync::MutexGuard<'static, ()> {
     locks[hasher.finish() as usize % locks.len()].lock().await
 }
 
+fn effective_authority<'a>(
+    authority: &'a str,
+    options: &'a clyntis_config::GrpcOptions,
+) -> &'a str {
+    options
+        .authority
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(authority)
+}
+
 fn key(
     transport_identity: &str,
     endpoint: &str,
@@ -105,9 +117,13 @@ fn key(
     options: &clyntis_config::GrpcOptions,
     secure: bool,
 ) -> String {
+    let auth = effective_authority(authority, options);
     format!(
-        "{transport_identity}|{secure}|{endpoint}|{authority}|{}|{}|{}",
-        options.grpc_service_name, options.grpc_user_agent, options.ping_interval
+        "{transport_identity}|{secure}|{endpoint}|{auth}|{}|{}|{}|{}",
+        options.grpc_service_name,
+        options.grpc_user_agent,
+        options.ping_interval,
+        options.multi_mode
     )
 }
 
@@ -193,24 +209,37 @@ impl Drop for ActiveLease {
     }
 }
 
-pub async fn connect(
-    stream: BoxStream,
+/// Acquires a pooled HTTP/2 connection before invoking `dial()`, avoiding a
+/// wasted TCP handshake on pool hits.
+pub async fn connect_lazy<F, Fut>(
     endpoint: &str,
     authority: &str,
     options: &clyntis_config::GrpcOptions,
     tls: Option<(crate::tls::TlsConnectConfig, Arc<crate::tls::Clock>)>,
     transport_identity: &str,
-) -> Result<BoxStream> {
+    dial: F,
+) -> Result<GrpcStream>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<BoxStream>>,
+{
     let secure = tls.is_some();
-    let pool_key = key(transport_identity, endpoint, authority, options, secure);
+    let effective_auth = effective_authority(authority, options);
+    let pool_key = key(
+        transport_identity,
+        endpoint,
+        effective_auth,
+        options,
+        secure,
+    );
     let creation_guard = connect_lock(&pool_key).await;
-    let mut incoming = Some(stream);
+    let mut dial = Some(dial);
     let (mut sender, lease) = loop {
         if let Some(physical) = pooled(&pool_key, options) {
             let lease = ActiveLease::new(physical.active.clone());
             match physical.sender.ready().await {
                 Ok(sender) => {
-                    drop(incoming.take());
+                    drop(dial.take());
                     break (sender, lease);
                 }
                 Err(_) => {
@@ -220,9 +249,8 @@ pub async fn connect(
                 }
             }
         }
-        let mut stream = incoming
-            .take()
-            .expect("gRPC transport stream consumed once");
+        let dial_fn = dial.take().expect("gRPC transport dialer invoked once");
+        let mut stream = dial_fn().await?;
         let (sender, mut connection) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             if let Some((config, clock)) = tls.as_ref() {
                 stream = crate::tls::SecureConnector::new(clock.clone())
@@ -300,17 +328,20 @@ pub async fn connect(
     let path = if options.grpc_service_name.starts_with('/') {
         options.grpc_service_name.clone()
     } else {
-        format!(
-            "/{}/Tun",
-            if options.grpc_service_name.is_empty() {
-                "GunService"
-            } else {
-                &options.grpc_service_name
-            }
-        )
+        let service = if options.grpc_service_name.is_empty() {
+            "GunService"
+        } else {
+            &options.grpc_service_name
+        };
+        let method = if options.multi_mode {
+            "TunMulti"
+        } else {
+            "Tun"
+        };
+        format!("/{service}/{method}")
     };
     let scheme = if secure { "https" } else { "http" };
-    let request = http::Request::post(format!("{scheme}://{authority}{path}"))
+    let request = http::Request::post(format!("{scheme}://{effective_auth}{path}"))
         .header(http::header::CONTENT_TYPE, "application/grpc")
         .header(
             http::header::USER_AGENT,
@@ -323,7 +354,7 @@ pub async fn connect(
         .header("te", "trailers")
         .body(())?;
     let (response, send) = sender.send_request(request, false)?;
-    Ok(Box::new(GrpcStream {
+    Ok(GrpcStream {
         send,
         response: Some(response),
         recv: None,
@@ -332,10 +363,32 @@ pub async fn connect(
         payload_at: 0,
         unreleased_incoming: 0,
         unreleased_payload: 0,
+        multi_mode: options.multi_mode,
         data_ended: false,
         closed: false,
+        write_shutdown: false,
         active: lease.transfer(),
-    }))
+    })
+}
+
+pub async fn connect(
+    stream: BoxStream,
+    endpoint: &str,
+    authority: &str,
+    options: &clyntis_config::GrpcOptions,
+    tls: Option<(crate::tls::TlsConnectConfig, Arc<crate::tls::Clock>)>,
+    transport_identity: &str,
+) -> Result<BoxStream> {
+    let grpc = connect_lazy(
+        endpoint,
+        authority,
+        options,
+        tls,
+        transport_identity,
+        move || async move { Ok(stream) },
+    )
+    .await?;
+    Ok(Box::new(grpc))
 }
 
 pub struct GrpcStream {
@@ -347,8 +400,10 @@ pub struct GrpcStream {
     payload_at: usize,
     unreleased_incoming: usize,
     unreleased_payload: usize,
+    multi_mode: bool,
     data_ended: bool,
     closed: bool,
+    write_shutdown: bool,
     active: Arc<AtomicUsize>,
 }
 
@@ -382,6 +437,16 @@ impl GrpcStream {
         if self.incoming.len() < total {
             return Ok(false);
         }
+        // Valid 0-byte proto3 Hunk{} / MultiHunk{}: [0, 0, 0, 0, 0].
+        if length == 0 {
+            let remaining = self.incoming.len() - total;
+            let drained_unreleased = self.unreleased_incoming.saturating_sub(remaining);
+            self.unreleased_incoming = self.unreleased_incoming.min(remaining);
+            self.release_capacity(drained_unreleased);
+            self.incoming.drain(..total);
+            release_if_large(&mut self.incoming);
+            return Ok(true);
+        }
         let proto = &self.incoming[5..total];
         if proto.first() != Some(&0x0a) {
             return Err(io::Error::other("invalid Gun protobuf message"));
@@ -389,40 +454,82 @@ impl GrpcStream {
         let (payload_len, prefix) = decode_varint(&proto[1..])
             .ok_or_else(|| io::Error::other("invalid Gun protobuf length"))?;
         let start = 1 + prefix;
-        if start.checked_add(payload_len) != Some(proto.len()) {
+        let single_end = start.checked_add(payload_len);
+        if single_end == Some(proto.len()) {
+            let payload_start = 5 + start;
+            let remaining = self.incoming.len() - total;
+            let drained_unreleased = self.unreleased_incoming.saturating_sub(remaining);
+            self.unreleased_incoming = self.unreleased_incoming.min(remaining);
+            let release_now = drained_unreleased.saturating_sub(payload_len);
+            self.unreleased_payload += drained_unreleased - release_now;
+            self.release_capacity(release_now);
+
+            if payload_len == 0 {
+                self.incoming.drain(..total);
+                release_if_large(&mut self.incoming);
+            } else if total == self.incoming.len() {
+                self.payload.clear();
+                std::mem::swap(&mut self.payload, &mut self.incoming);
+                self.payload_at = payload_start;
+                release_if_large(&mut self.incoming);
+            } else if remaining < payload_len {
+                self.payload.clear();
+                self.payload.extend_from_slice(&self.incoming[total..]);
+                self.incoming.truncate(total);
+                std::mem::swap(&mut self.payload, &mut self.incoming);
+                self.payload_at = payload_start;
+                release_if_large(&mut self.incoming);
+            } else {
+                self.payload.clear();
+                self.payload
+                    .extend_from_slice(&self.incoming[payload_start..total]);
+                self.payload_at = 0;
+                self.incoming.drain(..total);
+                release_if_large(&mut self.incoming);
+            }
+            return Ok(true);
+        }
+        if !self.multi_mode {
             return Err(io::Error::other("invalid Gun protobuf payload"));
         }
-        let payload_start = 5 + start;
+        // MultiHunk: repeated `bytes data = 1` (0x0a <varint> <bytes>) fields.
+        let mut cursor = 0usize;
+        let mut ranges = Vec::new();
+        let mut total_payload = 0usize;
+        while cursor < proto.len() {
+            if proto[cursor] != 0x0a {
+                return Err(io::Error::other("invalid Gun MultiHunk protobuf message"));
+            }
+            let (chunk_len, vlen) = decode_varint(&proto[cursor + 1..])
+                .ok_or_else(|| io::Error::other("invalid Gun MultiHunk protobuf length"))?;
+            let data_start = cursor + 1 + vlen;
+            let data_end = data_start
+                .checked_add(chunk_len)
+                .filter(|&end| end <= proto.len())
+                .ok_or_else(|| io::Error::other("invalid Gun MultiHunk protobuf payload"))?;
+            if chunk_len > 0 {
+                ranges.push((5 + data_start, 5 + data_end));
+                total_payload += chunk_len;
+            }
+            cursor = data_end;
+        }
         let remaining = self.incoming.len() - total;
         let drained_unreleased = self.unreleased_incoming.saturating_sub(remaining);
         self.unreleased_incoming = self.unreleased_incoming.min(remaining);
-        let release_now = drained_unreleased.saturating_sub(payload_len);
+        let release_now = drained_unreleased.saturating_sub(total_payload);
         self.unreleased_payload += drained_unreleased - release_now;
         self.release_capacity(release_now);
 
-        if payload_len == 0 {
-            self.incoming.drain(..total);
-            release_if_large(&mut self.incoming);
-        } else if total == self.incoming.len() {
-            self.payload.clear();
-            std::mem::swap(&mut self.payload, &mut self.incoming);
-            self.payload_at = payload_start;
-            release_if_large(&mut self.incoming);
-        } else if remaining < payload_len {
-            self.payload.clear();
-            self.payload.extend_from_slice(&self.incoming[total..]);
-            self.incoming.truncate(total);
-            std::mem::swap(&mut self.payload, &mut self.incoming);
-            self.payload_at = payload_start;
-            release_if_large(&mut self.incoming);
-        } else {
-            self.payload.clear();
-            self.payload
-                .extend_from_slice(&self.incoming[payload_start..total]);
-            self.payload_at = 0;
-            self.incoming.drain(..total);
-            release_if_large(&mut self.incoming);
+        self.payload.clear();
+        self.payload_at = 0;
+        if total_payload > 0 {
+            self.payload.reserve(total_payload);
+            for (s, e) in ranges {
+                self.payload.extend_from_slice(&self.incoming[s..e]);
+            }
         }
+        self.incoming.drain(..total);
+        release_if_large(&mut self.incoming);
         Ok(true)
     }
 }
@@ -479,6 +586,21 @@ impl AsyncRead for GrpcStream {
                         response.status()
                     ))));
                 }
+                if let Some(status) = response
+                    .headers()
+                    .get("grpc-status")
+                    .and_then(|v| v.to_str().ok())
+                    && status != "0"
+                {
+                    let msg = response
+                        .headers()
+                        .get("grpc-message")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    return Poll::Ready(Err(io::Error::other(format!(
+                        "gRPC stream failed with status {status}: {msg}"
+                    ))));
+                }
                 self.recv = Some(response.into_body());
                 self.response = None;
             }
@@ -531,6 +653,12 @@ impl AsyncRead for GrpcStream {
                     Ok(None) => {}
                     Err(error) => return Poll::Ready(Err(io::Error::other(error))),
                 }
+                if !self.incoming.is_empty() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated gRPC frame",
+                    )));
+                }
                 self.closed = true;
             }
         }
@@ -543,6 +671,9 @@ impl AsyncWrite for GrpcStream {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.write_shutdown {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         if bytes.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -568,9 +699,12 @@ impl AsyncWrite for GrpcStream {
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.send
-            .send_data(Bytes::new(), true)
-            .map_err(io::Error::other)?;
+        if !self.write_shutdown {
+            self.write_shutdown = true;
+            self.send
+                .send_data(Bytes::new(), true)
+                .map_err(io::Error::other)?;
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -938,5 +1072,184 @@ mod tests {
         assert!(err.to_string().contains("oversized"), "{err}");
         let _ = done_tx.send(());
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_lazy_skips_dial_on_pool_hit() {
+        let _pool = POOL_TESTS.lock().await;
+        let identity = format!("lazy-pool-{}", rand::random::<u64>());
+        let options = clyntis_config::GrpcOptions::default();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            let mut accepted = 0usize;
+            while let Some(Ok((req, mut respond))) = connection.accept().await {
+                accepted += 1;
+                tokio::spawn(async move {
+                    let mut body = req.into_body();
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    send.send_data(gun_frame(b"ok"), true).unwrap();
+                    while body.data().await.is_some() {}
+                });
+                if accepted == 2 {
+                    break;
+                }
+            }
+            // Keep H2 driver running briefly until responses flush.
+            while connection.accept().await.is_some() {}
+        });
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let d1 = dials.clone();
+        let mut s1 = connect_lazy(
+            "lazy.example:443",
+            "lazy.example",
+            &options,
+            None,
+            &identity,
+            move || async move {
+                d1.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(client) as BoxStream)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dials.load(Ordering::Relaxed), 1);
+
+        // Second stream on the same pool must NOT call dial() at all.
+        let d2 = dials.clone();
+        let mut s2 = connect_lazy(
+            "lazy.example:443",
+            "lazy.example",
+            &options,
+            None,
+            &identity,
+            move || async move {
+                d2.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!("dial must not be called on pool hit")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dials.load(Ordering::Relaxed), 1);
+
+        let mut b1 = [0u8; 2];
+        let mut b2 = [0u8; 2];
+        s1.read_exact(&mut b1).await.unwrap();
+        s2.read_exact(&mut b2).await.unwrap();
+        assert_eq!(&b1, b"ok");
+        assert_eq!(&b2, b"ok");
+        // Double shutdown must be idempotent.
+        s1.shutdown().await.unwrap();
+        s1.shutdown().await.unwrap();
+        drop(s1);
+        drop(s2);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn trailers_only_grpc_error_returns_err() {
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            let (_req, mut respond) = connection.accept().await.unwrap().unwrap();
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "12")
+                .header("grpc-message", "unimplemented")
+                .body(())
+                .unwrap();
+            let _ = respond.send_response(resp, true).unwrap();
+            while connection.accept().await.is_some() {}
+        });
+        let options = clyntis_config::GrpcOptions::default();
+        let mut stream = connect(
+            Box::new(client),
+            "trailers-only.example:443",
+            "trailers-only.example",
+            &options,
+            None,
+            &format!("trailers-only-{}", rand::random::<u64>()),
+        )
+        .await
+        .unwrap();
+        let err = stream.read(&mut [0u8; 8]).await.unwrap_err();
+        assert!(err.to_string().contains("status 12"), "{err}");
+        assert!(err.to_string().contains("unimplemented"), "{err}");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn truncated_frame_returns_unexpected_eof() {
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            let (_req, mut respond) = connection.accept().await.unwrap().unwrap();
+            let resp = http::Response::builder().status(200).body(()).unwrap();
+            let mut send = respond.send_response(resp, false).unwrap();
+            // Send only 3 bytes of a 5-byte gRPC frame header, then end the stream.
+            send.send_data(Bytes::from_static(&[0, 0, 0]), true)
+                .unwrap();
+            while connection.accept().await.is_some() {}
+        });
+        let options = clyntis_config::GrpcOptions::default();
+        let mut stream = connect(
+            Box::new(client),
+            "trunc.example:443",
+            "trunc.example",
+            &options,
+            None,
+            &format!("trunc-{}", rand::random::<u64>()),
+        )
+        .await
+        .unwrap();
+        let err = stream.read(&mut [0u8; 8]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_mode_empty_hunk_and_authority_override() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(request.uri().path(), "/svc/TunMulti");
+            assert_eq!(request.uri().authority().unwrap(), "override.example");
+            let resp = http::Response::builder().status(200).body(()).unwrap();
+            let mut send = respond.send_response(resp, false).unwrap();
+            // 1. Valid 0-byte proto3 Hunk{} / MultiHunk{}: [0, 0, 0, 0, 0].
+            // 2. MultiHunk with two repeated 0x0a fields: "hello" + " world".
+            let mut wire = vec![0u8, 0, 0, 0, 0];
+            let multi_proto: Vec<u8> =
+                [&[0x0a, 5][..], b"hello", &[0x0a, 6][..], b" world"].concat();
+            wire.push(0);
+            wire.extend_from_slice(&(multi_proto.len() as u32).to_be_bytes());
+            wire.extend_from_slice(&multi_proto);
+            send.send_data(Bytes::from(wire), true).unwrap();
+            while connection.accept().await.is_some() {}
+        });
+        let options = clyntis_config::GrpcOptions {
+            grpc_service_name: "svc".into(),
+            multi_mode: true,
+            authority: Some("override.example".into()),
+            ..Default::default()
+        };
+        let mut stream = connect(
+            Box::new(client),
+            "origin.example:443",
+            "fallback.example",
+            &options,
+            None,
+            &format!("multi-{}", rand::random::<u64>()),
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello world");
+        server_task.abort();
     }
 }

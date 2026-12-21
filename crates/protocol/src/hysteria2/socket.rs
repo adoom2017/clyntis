@@ -96,10 +96,74 @@ impl Sockets {
     }
 }
 
+/// Compact sorted, merged inclusive port ranges for O(log R) membership checks
+/// and uniform random port selection without retaining O(N) per-port vectors.
+struct PortSet {
+    ranges: Vec<(u16, u16)>,
+    total: usize,
+}
+impl PortSet {
+    fn new(ports: &[u16]) -> Self {
+        if ports.is_empty() {
+            return Self {
+                ranges: Vec::new(),
+                total: 0,
+            };
+        }
+        let mut sorted = ports.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut ranges: Vec<(u16, u16)> = Vec::new();
+        for port in sorted {
+            if let Some(last) = ranges.last_mut()
+                && port <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(port);
+                continue;
+            }
+            ranges.push((port, port));
+        }
+        let total = ranges
+            .iter()
+            .map(|&(start, end)| usize::from(end) - usize::from(start) + 1)
+            .sum();
+        Self { ranges, total }
+    }
+
+    fn contains(&self, port: u16) -> bool {
+        self.ranges
+            .binary_search_by(|&(start, end)| {
+                if port < start {
+                    std::cmp::Ordering::Greater
+                } else if port > end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+    }
+
+    fn random_port(&self, rng: &mut impl Rng) -> Option<u16> {
+        if self.total == 0 {
+            return None;
+        }
+        let mut idx = rng.gen_range(0..self.total);
+        for &(start, end) in &self.ranges {
+            let count = usize::from(end) - usize::from(start) + 1;
+            if idx < count {
+                return Some(start + idx as u16);
+            }
+            idx -= count;
+        }
+        None
+    }
+}
+
 pub struct Transport {
     /// The address quinn believes it talks to: the first port.
     server: SocketAddr,
-    ports: Vec<u16>,
+    ports: PortSet,
     hop_interval: Option<Duration>,
     obfs: Option<Salamander>,
     bind: Binder,
@@ -132,15 +196,18 @@ impl Transport {
         bind: Binder,
     ) -> io::Result<Self> {
         let hopping = ports.len() > 1;
+        let port_set = PortSet::new(&ports);
         let port = if hopping {
-            ports[rand::thread_rng().gen_range(0..ports.len())]
+            port_set
+                .random_port(&mut rand::thread_rng())
+                .unwrap_or_else(|| server.port())
         } else {
             server.port()
         };
         let current = TokioRuntime.wrap_udp_socket(bind(server)?)?;
         Ok(Self {
             server,
-            ports,
+            ports: port_set,
             hop_interval: hopping.then_some(hop_interval),
             obfs,
             bind,
@@ -180,7 +247,10 @@ impl Transport {
                 now + PREVIOUS_GRACE,
             ))
             .map(|(old, _)| old);
-        sockets.port = self.ports[rand::thread_rng().gen_range(0..self.ports.len())];
+        sockets.port = self
+            .ports
+            .random_port(&mut rand::thread_rng())
+            .unwrap_or_else(|| self.server.port());
         sockets.generation += 1;
         if let Some(receiver) = sockets.receiver.take() {
             receiver.wake();
@@ -191,7 +261,7 @@ impl Transport {
     /// server address and, under Salamander, the unscrambled packets.
     fn received(&self, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta], count: usize) {
         for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
-            if self.ports.contains(&meta.addr.port()) && meta.addr.ip() == self.server.ip() {
+            if meta.addr.ip() == self.server.ip() && self.ports.contains(meta.addr.port()) {
                 meta.addr = self.server;
             }
             let Some(obfs) = &self.obfs else { continue };
@@ -468,5 +538,32 @@ mod tests {
             assert!(delay >= base && delay <= max, "unexpected delay {delay:?}");
         }
         assert_eq!(next_hop_delay(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn port_set_collapses_wide_ranges_and_checks_membership() {
+        let mut ports: Vec<u16> = (20_000..=50_000).collect();
+        ports.extend([443, 8443, 443, 25_000, 65_535]);
+        let set = PortSet::new(&ports);
+        assert_eq!(
+            set.ranges,
+            vec![(443, 443), (8443, 8443), (20_000, 50_000), (65_535, 65_535)]
+        );
+        assert!(set.contains(443));
+        assert!(set.contains(8443));
+        assert!(set.contains(20_000));
+        assert!(set.contains(35_123));
+        assert!(set.contains(50_000));
+        assert!(set.contains(65_535));
+        assert!(!set.contains(0));
+        assert!(!set.contains(444));
+        assert!(!set.contains(19_999));
+        assert!(!set.contains(50_001));
+        assert!(!set.contains(65_534));
+        let mut rng = rand::thread_rng();
+        for _ in 0..64 {
+            let p = set.random_port(&mut rng).unwrap();
+            assert!(set.contains(p));
+        }
     }
 }

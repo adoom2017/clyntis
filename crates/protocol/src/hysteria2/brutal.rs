@@ -19,8 +19,11 @@ const SLOTS: usize = 5;
 const MIN_SAMPLES: u64 = 50;
 /// Hysteria never assumes more than 20% loss when inflating the window.
 const MIN_ACK_RATE: f64 = 0.8;
-/// quinn paces from window / RTT; the margin absorbs ack delay jitter.
-const WINDOW_GAIN: f64 = 1.5;
+/// quinn-proto's Pacer refills at 1.25 * window / RTT (RFC draft N = 5/4).
+const PACER_GAIN: f64 = 1.25;
+/// Compensate for quinn-proto's 1.25x pacer refill so effective send rate is
+/// `1.25 * window / rtt == 1.0 * rate / ack_rate` (matching upstream brutal.go).
+const WINDOW_GAIN: f64 = 1.0 / PACER_GAIN;
 
 /// Shared with the connection's controller: 0 keeps BBR, otherwise Brutal at
 /// this many bytes per second.
@@ -121,7 +124,8 @@ struct Brutal {
     mtu: u64,
     rtt: Option<Duration>,
     start: Option<Instant>,
-    /// (second, acked bytes, lost bytes), indexed by second modulo SLOTS.
+    last_event: Option<Instant>,
+    /// (second, acked packets, lost packets), indexed by second modulo SLOTS.
     slots: [(u64, u64, u64); SLOTS],
 }
 impl Brutal {
@@ -130,50 +134,67 @@ impl Brutal {
             mtu: u64::from(mtu),
             rtt: None,
             start: None,
+            last_event: None,
             slots: [(u64::MAX, 0, 0); SLOTS],
         }
     }
     fn slot(&mut self, now: Instant) -> &mut (u64, u64, u64) {
-        let second = now.duration_since(*self.start.get_or_insert(now)).as_secs();
+        self.last_event = Some(self.last_event.map_or(now, |prev| prev.max(now)));
+        let start = *self.start.get_or_insert(now);
+        let second = now.saturating_duration_since(start).as_secs();
         let slot = &mut self.slots[(second % SLOTS as u64) as usize];
         if slot.0 != second {
             *slot = (second, 0, 0);
         }
         slot
     }
+    fn packets_for_bytes(&self, bytes: u64) -> u64 {
+        if bytes == 0 {
+            0
+        } else {
+            bytes.div_ceil(self.mtu.max(1))
+        }
+    }
     fn on_ack(&mut self, now: Instant, bytes: u64, rtt: Duration) {
         self.rtt = Some(rtt);
-        self.slot(now).1 += bytes;
+        let pkts = self.packets_for_bytes(bytes);
+        if pkts > 0 {
+            self.slot(now).1 += pkts;
+        }
     }
     fn on_loss(&mut self, now: Instant, bytes: u64) {
-        self.slot(now).2 += bytes;
+        let pkts = self.packets_for_bytes(bytes);
+        if pkts > 0 {
+            self.slot(now).2 += pkts;
+        }
     }
-    fn ack_rate(&self) -> f64 {
-        let newest = self
-            .slots
-            .iter()
-            .filter(|s| s.0 != u64::MAX)
-            .map(|s| s.0)
-            .max();
-        let Some(newest) = newest else { return 1.0 };
+    fn ack_rate_at(&self, now: Instant) -> f64 {
+        let Some(start) = self.start else {
+            return 1.0;
+        };
+        let effective_now = self.last_event.map_or(now, |last| last.max(now));
+        let current_sec = effective_now.saturating_duration_since(start).as_secs();
         let (acked, lost) = self
             .slots
             .iter()
-            .filter(|s| s.0 != u64::MAX && newest - s.0 < SLOTS as u64)
-            .fold((0, 0), |(a, l), s| (a + s.1, l + s.2));
-        let samples = (acked + lost) / self.mtu.max(1);
+            .filter(|s| s.0 != u64::MAX && s.0 <= current_sec && current_sec - s.0 < SLOTS as u64)
+            .fold((0u64, 0u64), |(a, l), s| (a + s.1, l + s.2));
+        let samples = acked + lost;
         if samples < MIN_SAMPLES {
             return 1.0;
         }
-        (acked as f64 / (acked + lost) as f64).max(MIN_ACK_RATE)
+        (acked as f64 / samples as f64).max(MIN_ACK_RATE)
+    }
+    fn window_at(&self, rate: u64, now: Instant) -> u64 {
+        let floor = 2 * self.mtu;
+        let Some(rtt) = self.rtt else {
+            return floor.max((rate as f64 * 0.1 * WINDOW_GAIN) as u64);
+        };
+        let window = rate as f64 * rtt.as_secs_f64() * WINDOW_GAIN / self.ack_rate_at(now);
+        (window as u64).max(floor)
     }
     fn window(&self, rate: u64) -> u64 {
-        let floor = 10 * self.mtu;
-        let Some(rtt) = self.rtt else {
-            return floor.max(rate / 10);
-        };
-        let window = rate as f64 * rtt.as_secs_f64() * WINDOW_GAIN / self.ack_rate();
-        (window as u64).max(floor)
+        self.window_at(rate, Instant::now())
     }
 }
 
@@ -182,27 +203,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_follows_rate_rtt_and_loss() {
+    fn window_matches_target_pacing_rate_under_quinn_pacer() {
         let start = Instant::now();
         let mut brutal = Brutal::new(1200);
-        // Before any RTT sample: a tenth of a second at the rate.
-        assert_eq!(brutal.window(10_000_000), 1_000_000);
-        brutal.on_ack(start, 1200 * 100, Duration::from_millis(100));
-        assert_eq!(brutal.window(10_000_000), 1_500_000);
-        // 11 lost of 111 inflates the window to make up for it.
+        let rate = 10_000_000u64; // 10 MB/s
+        let rtt = Duration::from_millis(100);
+
+        // Before any RTT sample: 100ms at target rate compensated by WINDOW_GAIN.
+        assert_eq!(brutal.window_at(rate, start), 800_000);
+
+        // With 0% loss, quinn-proto's Pacer refills at 1.25 * window / rtt == 1.0 * rate.
+        brutal.on_ack(start, 1200 * 100, rtt);
+        let win = brutal.window_at(rate, start);
+        assert_eq!(win, 800_000);
+        let effective_send_rate = PACER_GAIN * win as f64 / rtt.as_secs_f64();
+        assert!((effective_send_rate - rate as f64).abs() < 1.0);
+
+        // 11 lost of 111 packets -> ack_rate = 100 / 111; effective pacing rate = rate / ack_rate.
         brutal.on_loss(start, 1200 * 11);
-        assert_eq!(brutal.window(10_000_000), 1_665_000);
-        // Loss beyond 20% is capped.
+        let win_loss = brutal.window_at(rate, start);
+        assert_eq!(win_loss, 888_000);
+        let expected_rate = rate as f64 / (100.0 / 111.0);
+        let effective_loss_rate = PACER_GAIN * win_loss as f64 / rtt.as_secs_f64();
+        assert!((effective_loss_rate - expected_rate).abs() < 10.0);
+
+        // Loss beyond 20% is capped at MIN_ACK_RATE = 0.8 -> window = 800_000 / 0.8 = 1_000_000.
         brutal.on_loss(start, 1200 * 1000);
-        assert_eq!(brutal.window(10_000_000), 1_875_000);
-        // History older than the slots is forgotten.
-        brutal.on_ack(
-            start + Duration::from_secs(SLOTS as u64 + 1),
-            1200 * 100,
-            Duration::from_millis(100),
+        let win_capped = brutal.window_at(rate, start);
+        assert_eq!(win_capped, 1_000_000);
+        let effective_capped_rate = PACER_GAIN * win_capped as f64 / rtt.as_secs_f64();
+        assert!((effective_capped_rate - (rate as f64 / MIN_ACK_RATE)).abs() < 1.0);
+
+        // Stale loss slots expire against current `now` even with no new ACK/loss events!
+        assert_eq!(
+            brutal.ack_rate_at(start + Duration::from_secs(SLOTS as u64)),
+            1.0
         );
-        assert_eq!(brutal.window(10_000_000), 1_500_000);
-        // The window never drops under ten packets.
-        assert_eq!(brutal.window(1), 12_000);
+        assert_eq!(
+            brutal.window_at(rate, start + Duration::from_secs(SLOTS as u64)),
+            800_000
+        );
+
+        // The window floor matches upstream brutal.go (2 * mtu).
+        assert_eq!(brutal.window_at(1, start), 2400);
+    }
+
+    #[test]
+    fn small_packets_and_zero_byte_ecn_events_count_cleanly() {
+        let start = Instant::now();
+        let mut brutal = Brutal::new(1200);
+        let rtt = Duration::from_millis(50);
+        // 50 small 100-byte packets + 10 lost 100-byte packets = 60 packet samples >= MIN_SAMPLES.
+        for _ in 0..50 {
+            brutal.on_ack(start, 100, rtt);
+        }
+        // ECN CE mark with 0 lost bytes must not affect loss rate.
+        brutal.on_loss(start, 0);
+        assert_eq!(brutal.ack_rate_at(start), 1.0);
+
+        for _ in 0..10 {
+            brutal.on_loss(start, 100);
+        }
+        let expected_ack_rate = 50.0 / 60.0;
+        assert!((brutal.ack_rate_at(start) - expected_ack_rate).abs() < 1e-6);
     }
 }

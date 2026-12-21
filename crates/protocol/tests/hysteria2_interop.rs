@@ -50,6 +50,9 @@ fn options(port: u16) -> Options {
         obfs: None,
         mtu_discovery: true,
         fingerprint: TlsFingerprint::Chrome,
+        pin_sha256: None,
+        custom_ca_pem: None,
+        ech_config_list: None,
         compact: false,
     }
 }

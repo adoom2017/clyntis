@@ -3,10 +3,11 @@
 //! and QUIC packet protection with BoringSSL's AEADs. This keeps one TLS stack
 //! in the product and lets a QUIC ClientHello look like a browser's.
 
-use crate::tls::{Clock, TlsFingerprint};
+use crate::tls::{Clock, TlsExtras, TlsFingerprint};
+use anyhow::{Context, Result, ensure};
 use boring::ssl::Ssl;
 use boring_sys as ffi;
-use bytes::BytesMut;
+use bytes::{Buf, Bytes, BytesMut};
 use foreign_types_shared::ForeignType;
 use quinn_proto::{
     ConnectError, ConnectionId, Side, TransportError, TransportErrorCode,
@@ -16,9 +17,12 @@ use quinn_proto::{
 use std::{
     any::Any,
     ffi::{c_int, c_void},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     ptr,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
+use tokio::io::{AsyncRead, AsyncReadExt};
 use zeroize::Zeroizing;
 
 const TAG_LEN: usize = 16;
@@ -583,6 +587,7 @@ pub struct Session {
     ssl: Ssl,
     callbacks: Box<Callbacks>,
     version: Version,
+    side: Side,
     /// The level quinn writes handshake data at.
     level: usize,
     got_handshake_data: bool,
@@ -622,6 +627,7 @@ impl Session {
             ssl,
             callbacks,
             version,
+            side: Side::Client,
             level: INITIAL,
             got_handshake_data: false,
             next: None,
@@ -629,6 +635,39 @@ impl Session {
         // The ClientHello, queued at the initial level.
         session.drive().map_err(|e| e.reason)?;
         Ok(session)
+    }
+
+    #[cfg(test)]
+    fn server(ssl: Ssl, version: Version, params: &TransportParameters) -> Result<Self, String> {
+        let mut callbacks = Box::<Callbacks>::default();
+        let mut encoded = Vec::new();
+        params.write(&mut encoded);
+        let raw = ssl.as_ptr();
+        // SAFETY: `raw` is a live SSL; `callbacks` outlives it (field order),
+        // and its heap address is stable.
+        unsafe {
+            ffi::SSL_set_accept_state(raw);
+            if ffi::SSL_set_quic_method(raw, &QUIC_METHOD) != 1
+                || ffi::SSL_set_ex_data(
+                    raw,
+                    ex_index(),
+                    (&mut *callbacks as *mut Callbacks).cast::<c_void>(),
+                ) != 1
+                || ffi::SSL_set_quic_transport_params(raw, encoded.as_ptr(), encoded.len()) != 1
+            {
+                return Err(error_text());
+            }
+            ffi::SSL_set_quic_use_legacy_codepoint(raw, c_int::from(version == Version::Draft));
+        }
+        Ok(Self {
+            ssl,
+            callbacks,
+            version,
+            side: Side::Server,
+            level: INITIAL,
+            got_handshake_data: false,
+            next: None,
+        })
     }
 
     fn raw(&self) -> *mut ffi::SSL {
@@ -759,10 +798,7 @@ impl crypto::Session for Session {
             }
             std::slice::from_raw_parts(data, len)
         };
-        Ok(Some(TransportParameters::read(
-            Side::Client,
-            &mut &bytes[..],
-        )?))
+        Ok(Some(TransportParameters::read(self.side, &mut &bytes[..])?))
     }
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
@@ -852,6 +888,9 @@ pub struct ClientConfig {
     pub verify: bool,
     pub fingerprint: TlsFingerprint,
     pub clock: Arc<Clock>,
+    pub pin_sha256: Option<[u8; 32]>,
+    pub custom_ca_pem: Option<Vec<u8>>,
+    pub ech_config_list: Option<Vec<u8>>,
 }
 
 impl crypto::ClientConfig for ClientConfig {
@@ -866,12 +905,18 @@ impl crypto::ClientConfig for ClientConfig {
             tracing::debug!(server_name, "QUIC TLS setup failed: {error}");
             ConnectError::InvalidServerName(server_name.into())
         };
-        let (ssl, profile) = crate::tls::quic_ssl(
+        let extras = TlsExtras {
+            pin_sha256: self.pin_sha256,
+            custom_ca_pem: self.custom_ca_pem.clone(),
+            ech_config_list: self.ech_config_list.clone(),
+        };
+        let (ssl, profile) = crate::tls::quic_ssl_with_extras(
             server_name,
             &self.alpn,
             self.verify,
             self.fingerprint,
             &self.clock,
+            &extras,
         )
         .map_err(|e| invalid(format!("{e:#}")))?;
         tracing::debug!(
@@ -883,6 +928,246 @@ impl crypto::ClientConfig for ClientConfig {
             Session::client(ssl, version, params).map_err(invalid)?,
         ))
     }
+}
+
+const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
+
+struct QuicDnsGuard {
+    endpoint: quinn::Endpoint,
+    connection: Option<quinn::Connection>,
+    driver: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for QuicDnsGuard {
+    fn drop(&mut self) {
+        if let Some(driver) = &self.driver {
+            driver.abort();
+        }
+        if let Some(conn) = &self.connection {
+            conn.close(0u32.into(), b"");
+        }
+        self.endpoint.close(0u32.into(), b"");
+    }
+}
+
+async fn connect_quic_dns(
+    addrs: &[SocketAddr],
+    server_name: &str,
+    alpn: Vec<String>,
+    insecure: bool,
+    custom_ca: Option<&[u8]>,
+    ech_config: Option<&[u8]>,
+) -> Result<QuicDnsGuard> {
+    ensure!(!addrs.is_empty(), "no DNS server address");
+    let client_cfg = quinn::ClientConfig::new(Arc::new(ClientConfig {
+        alpn,
+        verify: !insecure,
+        fingerprint: TlsFingerprint::Chrome,
+        clock: Arc::new(Clock::default()),
+        pin_sha256: None,
+        custom_ca_pem: custom_ca.map(ToOwned::to_owned),
+        ech_config_list: ech_config.map(ToOwned::to_owned),
+    }));
+    let mut last_err = anyhow::anyhow!("no DNS server address");
+    for &addr in addrs.iter().take(4) {
+        let bind_addr = if addr.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        };
+        let socket = match std::net::UdpSocket::bind(bind_addr) {
+            Ok(sock) => sock,
+            Err(err) => {
+                last_err = err.into();
+                continue;
+            }
+        };
+        let mut endpoint = match quinn::Endpoint::new(
+            quinn::EndpointConfig::new(Arc::new(ResetKey::random())),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        ) {
+            Ok(ep) => ep,
+            Err(err) => {
+                last_err = err.into();
+                continue;
+            }
+        };
+        endpoint.set_default_client_config(client_cfg.clone());
+        let mut guard = QuicDnsGuard {
+            endpoint,
+            connection: None,
+            driver: None,
+        };
+        match guard.endpoint.connect(addr, server_name) {
+            Ok(connecting) => match connecting.await {
+                Ok(conn) => {
+                    guard.connection = Some(conn);
+                    return Ok(guard);
+                }
+                Err(err) => {
+                    last_err = anyhow::Error::new(err).context("QUIC DNS handshake");
+                }
+            },
+            Err(err) => {
+                last_err = anyhow::Error::new(err).context("QUIC DNS connect");
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn encode_doq_frame(query: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        !query.is_empty() && query.len() <= MAX_DNS_MESSAGE,
+        "invalid DNS query length"
+    );
+    let mut framed = Vec::with_capacity(2 + query.len());
+    framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    framed.extend_from_slice(query);
+    Ok(framed)
+}
+
+async fn read_doq_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 2];
+    reader
+        .read_exact(&mut len_buf)
+        .await
+        .context("DoQ response length")?;
+    let len = usize::from(u16::from_be_bytes(len_buf));
+    ensure!(len >= 12, "DoQ response too short ({len} bytes)");
+    let mut resp = vec![0u8; len];
+    reader
+        .read_exact(&mut resp)
+        .await
+        .context("DoQ response payload")?;
+    Ok(resp)
+}
+
+/// Sends a single DNS-over-QUIC (RFC 9250) query over ALPN `"doq"`.
+pub async fn query_doq(
+    addrs: &[SocketAddr],
+    server_name: &str,
+    query: &[u8],
+    timeout: Duration,
+    insecure: bool,
+    custom_ca: Option<&[u8]>,
+    ech_config: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let framed = encode_doq_frame(query)?;
+    tokio::time::timeout(timeout, async {
+        let guard = connect_quic_dns(
+            addrs,
+            server_name,
+            vec!["doq".to_owned()],
+            insecure,
+            custom_ca,
+            ech_config,
+        )
+        .await?;
+        let conn = guard.connection.as_ref().expect("QUIC connection open");
+        let (mut send, mut recv) = conn.open_bi().await.context("DoQ open stream")?;
+        send.write_all(&framed).await.context("DoQ write query")?;
+        send.finish().context("DoQ finish stream")?;
+        let resp = read_doq_frame(&mut recv).await?;
+        conn.close(0u32.into(), b"");
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("DoQ query timed out"))?
+}
+
+/// Sends a single DNS-over-HTTP/3 (DoH3) POST query over ALPN `"h3"`.
+#[allow(clippy::too_many_arguments)]
+pub async fn query_doh3(
+    addrs: &[SocketAddr],
+    server_name: &str,
+    authority: &str,
+    path: &str,
+    query: &[u8],
+    timeout: Duration,
+    insecure: bool,
+    custom_ca: Option<&[u8]>,
+    ech_config: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    ensure!(
+        !query.is_empty() && query.len() <= MAX_DNS_MESSAGE,
+        "invalid DNS query length"
+    );
+    let normalized_path = if path.is_empty() {
+        "/dns-query".to_owned()
+    } else if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    tokio::time::timeout(timeout, async {
+        let mut guard = connect_quic_dns(
+            addrs,
+            server_name,
+            vec!["h3".to_owned()],
+            insecure,
+            custom_ca,
+            ech_config,
+        )
+        .await?;
+        let conn = guard
+            .connection
+            .as_ref()
+            .expect("QUIC connection open")
+            .clone();
+        let (mut driver, mut requests) = h3::client::builder()
+            .send_grease(false)
+            .build::<_, _, Bytes>(h3_quinn::Connection::new(conn.clone()))
+            .await
+            .context("DoH3 HTTP/3 setup")?;
+        guard.driver = Some(tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        }));
+        let request = http::Request::post(format!("https://{authority}{normalized_path}"))
+            .header(http::header::CONTENT_TYPE, "application/dns-message")
+            .header(http::header::ACCEPT, "application/dns-message")
+            .header(http::header::CONTENT_LENGTH, query.len().to_string())
+            .body(())?;
+        let mut stream = requests
+            .send_request(request)
+            .await
+            .context("DoH3 send request")?;
+        stream
+            .send_data(Bytes::copy_from_slice(query))
+            .await
+            .context("DoH3 send body")?;
+        stream.finish().await.context("DoH3 finish request")?;
+        let response = stream.recv_response().await.context("DoH3 response")?;
+        ensure!(
+            response.status() == http::StatusCode::OK,
+            "DoH3 server returned HTTP {}",
+            response.status()
+        );
+        let mut resp = Vec::new();
+        while let Some(mut chunk) = stream.recv_data().await.context("DoH3 read body")? {
+            while chunk.has_remaining() {
+                let bytes = chunk.chunk();
+                ensure!(
+                    resp.len() + bytes.len() <= MAX_DNS_MESSAGE,
+                    "DoH3 response exceeds DNS size limit"
+                );
+                resp.extend_from_slice(bytes);
+                let len = bytes.len();
+                chunk.advance(len);
+            }
+        }
+        ensure!(
+            resp.len() >= 12,
+            "DoH3 response too short ({} bytes)",
+            resp.len()
+        );
+        conn.close(0u32.into(), b"");
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("DoH3 query timed out"))?
 }
 
 #[cfg(test)]
@@ -996,7 +1281,7 @@ mod tests {
             &["h3".into()],
             true,
             fingerprint,
-            &Clock::default(),
+            &Arc::new(Clock::default()),
         )
         .unwrap_or_else(|error| panic!("{fingerprint:?} QUIC TLS setup failed: {error:#}"));
         // initial_max_data = 1 MiB; BoringSSL refuses empty parameters.
@@ -1078,5 +1363,326 @@ mod tests {
         assert!(key.verify(b"cid", &tag).is_ok());
         assert!(key.verify(b"other", &tag).is_err());
         assert!(ResetKey::random().verify(b"cid", &tag).is_err());
+    }
+
+    struct TestAeadKey;
+    impl crypto::AeadKey for TestAeadKey {
+        fn seal(&self, _data: &mut Vec<u8>, _additional_data: &[u8]) -> Result<(), CryptoError> {
+            Ok(())
+        }
+        fn open<'a>(
+            &self,
+            data: &'a mut [u8],
+            _additional_data: &[u8],
+        ) -> Result<&'a mut [u8], CryptoError> {
+            Ok(data)
+        }
+    }
+
+    struct TestTokenKey;
+    impl crypto::HandshakeTokenKey for TestTokenKey {
+        fn aead_from_hkdf(&self, _random_bytes: &[u8]) -> Box<dyn crypto::AeadKey> {
+            Box::new(TestAeadKey)
+        }
+    }
+
+    struct TestQuicServerCrypto {
+        acceptor: boring::ssl::SslAcceptor,
+    }
+
+    impl crypto::ServerConfig for TestQuicServerCrypto {
+        fn initial_keys(
+            &self,
+            version: u32,
+            dst_cid: &ConnectionId,
+        ) -> Result<Keys, UnsupportedVersion> {
+            Ok(initial_keys(
+                Version::from_wire(version)?,
+                dst_cid,
+                Side::Server,
+            ))
+        }
+
+        fn retry_tag(
+            &self,
+            _version: u32,
+            _orig_dst_cid: &ConnectionId,
+            _packet: &[u8],
+        ) -> [u8; 16] {
+            [0u8; 16]
+        }
+
+        fn start_session(
+            self: Arc<Self>,
+            version: u32,
+            params: &TransportParameters,
+        ) -> Box<dyn crypto::Session> {
+            let version = Version::from_wire(version).expect("supported QUIC version");
+            let ssl = boring::ssl::Ssl::new(self.acceptor.context()).expect("server SSL");
+            Box::new(Session::server(ssl, version, params).expect("server QUIC session"))
+        }
+    }
+
+    fn test_quic_server(
+        host: &str,
+        alpn: &'static [u8],
+    ) -> Result<(quinn::Endpoint, SocketAddr, String, [u8; 32])> {
+        use boring::{
+            pkey::PKey,
+            ssl::{AlpnError, SslAcceptor, SslMethod, SslVersion},
+            x509::X509,
+        };
+        use sha2::{Digest as _, Sha256};
+
+        let ca_key = rcgen::KeyPair::generate()?;
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "QUIC Test Root CA");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key)?;
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+        let leaf_key = rcgen::KeyPair::generate()?;
+        let mut leaf_params = rcgen::CertificateParams::new(vec![host.into()])?;
+        leaf_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, host);
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer)?;
+
+        let leaf_der = leaf_cert.der().as_ref();
+        let leaf_pin: [u8; 32] = Sha256::digest(leaf_der).into();
+        let x509 = X509::from_der(leaf_der)?;
+        let pkey = PKey::private_key_from_pkcs8(&leaf_key.serialize_der())?;
+
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+        builder.set_certificate(&x509)?;
+        builder.set_private_key(&pkey)?;
+        builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+        builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
+        builder.set_alpn_select_callback(move |_, client| {
+            let mut offset = 0;
+            while offset < client.len() {
+                let len = usize::from(client[offset]);
+                let proto = &client[offset + 1..offset + 1 + len];
+                if proto == alpn {
+                    return Ok(proto);
+                }
+                offset += 1 + len;
+            }
+            Err(AlpnError::ALERT_FATAL)
+        });
+        let acceptor = builder.build();
+        let server_cfg = quinn::ServerConfig::new(
+            Arc::new(TestQuicServerCrypto { acceptor }),
+            Arc::new(TestTokenKey),
+        );
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::new(Arc::new(ResetKey::random())),
+            Some(server_cfg),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        let addr = endpoint.local_addr()?;
+        let ca_pem =
+            pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, ca_cert.der())?;
+        Ok((endpoint, addr, ca_pem, leaf_pin))
+    }
+
+    #[tokio::test]
+    async fn doq_frame_roundtrip_and_short_response_rejection() -> Result<()> {
+        let query = [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        let framed = encode_doq_frame(&query)?;
+        assert_eq!(&framed[..2], &(query.len() as u16).to_be_bytes());
+        assert_eq!(&framed[2..], &query);
+        let mut cursor = std::io::Cursor::new(framed);
+        let decoded = read_doq_frame(&mut cursor).await?;
+        assert_eq!(decoded, query);
+
+        // Short response (< 12-byte DNS header) must be rejected.
+        let mut short = std::io::Cursor::new(vec![0, 4, 1, 2, 3, 4]);
+        assert!(read_doq_frame(&mut short).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_sha256_pinning_and_custom_ca_work_end_to_end() -> Result<()> {
+        let (server_ep, addr, ca_pem, leaf_pin) = test_quic_server("quic.example", b"h3")?;
+        let mut wrong_pin = leaf_pin;
+        wrong_pin[0] ^= 0xff;
+
+        let accept_ep = server_ep.clone();
+        let server_task = tokio::spawn(async move {
+            while let Some(incoming) = accept_ep.accept().await {
+                tokio::spawn(async move {
+                    let _ = incoming.await;
+                });
+            }
+        });
+
+        let dial = |verify: bool, pin: Option<[u8; 32]>, ca: Option<Vec<u8>>| async move {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut ep = quinn::Endpoint::new(
+                quinn::EndpointConfig::new(Arc::new(ResetKey::random())),
+                None,
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap();
+            ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(ClientConfig {
+                alpn: vec!["h3".into()],
+                verify,
+                fingerprint: TlsFingerprint::Chrome,
+                clock: Arc::new(Clock::default()),
+                pin_sha256: pin,
+                custom_ca_pem: ca,
+                ech_config_list: None,
+            })));
+            let res = tokio::time::timeout(
+                Duration::from_secs(3),
+                ep.connect(addr, "quic.example").unwrap(),
+            )
+            .await;
+            ep.close(0u32.into(), b"");
+            res
+        };
+
+        // 1. Custom CA with verify: true succeeds.
+        assert!(
+            matches!(
+                dial(true, None, Some(ca_pem.as_bytes().to_vec())).await,
+                Ok(Ok(_))
+            ),
+            "QUIC custom CA verification must succeed"
+        );
+        // 2. Without custom CA, verify: true rejects untrusted cert.
+        assert!(
+            matches!(dial(true, None, None).await, Ok(Err(_))),
+            "QUIC untrusted cert must be rejected"
+        );
+        // 3. Matching SHA-256 pin succeeds even with verify: false (insecure=1&pinSHA256=...).
+        assert!(
+            matches!(dial(false, Some(leaf_pin), None).await, Ok(Ok(_))),
+            "QUIC matching pin with verify=false must succeed"
+        );
+        // 4. Wrong SHA-256 pin FAILS even with verify: false!
+        assert!(
+            matches!(dial(false, Some(wrong_pin), None).await, Ok(Err(_))),
+            "QUIC wrong pin with verify=false must be rejected"
+        );
+
+        server_ep.close(0u32.into(), b"");
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn query_doq_end_to_end_over_localhost_quic() -> Result<()> {
+        let (server_ep, addr, ca_pem, _) = test_quic_server("dns.example", b"doq")?;
+        let query = vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        let expected_resp = vec![
+            0x00, 0x00, 0x81, 0x80, 0x00, 0x01, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4,
+        ];
+
+        let resp_clone = expected_resp.clone();
+        let query_clone = query.clone();
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let got = read_doq_frame(&mut recv).await.unwrap();
+            assert_eq!(got, query_clone);
+            let framed = encode_doq_frame(&resp_clone).unwrap();
+            send.write_all(&framed).await.unwrap();
+            send.finish().unwrap();
+            let _ = conn.closed().await;
+            server_ep.close(0u32.into(), b"");
+        });
+
+        let got = query_doq(
+            &[addr],
+            "dns.example",
+            &query,
+            Duration::from_secs(5),
+            false,
+            Some(ca_pem.as_bytes()),
+            None,
+        )
+        .await?;
+        assert_eq!(got, expected_resp);
+        server_task.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn query_doh3_end_to_end_over_localhost_http3() -> Result<()> {
+        let (server_ep, addr, ca_pem, _) = test_quic_server("doh3.example", b"h3")?;
+        let query = vec![0xab, 0xcd, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        let expected_resp = vec![
+            0xab, 0xcd, 0x81, 0x80, 0x00, 0x01, 0, 1, 0, 0, 0, 0, 9, 8, 7, 6,
+        ];
+
+        let resp_clone = expected_resp.clone();
+        let query_clone = query.clone();
+        let server_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(conn.clone()))
+                .await
+                .unwrap();
+            if let Some(resolver) = h3_conn.accept().await.unwrap() {
+                let (req, mut stream) = resolver.resolve_request().await.unwrap();
+                assert_eq!(req.method(), http::Method::POST);
+                assert_eq!(req.uri().path(), "/dns-query");
+                assert_eq!(
+                    req.headers()[http::header::CONTENT_TYPE],
+                    "application/dns-message"
+                );
+                assert_eq!(
+                    req.headers()[http::header::ACCEPT],
+                    "application/dns-message"
+                );
+                let mut body = Vec::new();
+                while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                    while chunk.has_remaining() {
+                        let b = chunk.chunk();
+                        body.extend_from_slice(b);
+                        let n = b.len();
+                        chunk.advance(n);
+                    }
+                }
+                assert_eq!(body, query_clone);
+                let resp = http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "application/dns-message")
+                    .body(())
+                    .unwrap();
+                stream.send_response(resp).await.unwrap();
+                stream
+                    .send_data(Bytes::copy_from_slice(&resp_clone))
+                    .await
+                    .unwrap();
+                stream.finish().await.unwrap();
+            }
+            let _ = conn.closed().await;
+            server_ep.close(0u32.into(), b"");
+        });
+
+        let got = query_doh3(
+            &[addr],
+            "doh3.example",
+            "doh3.example",
+            "/dns-query",
+            &query,
+            Duration::from_secs(5),
+            false,
+            Some(ca_pem.as_bytes()),
+            None,
+        )
+        .await?;
+        assert_eq!(got, expected_resp);
+        server_task.await?;
+        Ok(())
     }
 }

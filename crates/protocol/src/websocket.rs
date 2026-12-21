@@ -53,16 +53,28 @@ fn split_ed(path: &str, configured: usize, header: &str) -> (String, usize, Stri
     let mut max = configured;
     let mut name = header.to_owned();
     if let Some((base, query)) = path.split_once('?') {
+        let mut kept = Vec::new();
+        let mut found_ed = false;
         for pair in query.split('&') {
             if let Some(value) = pair.strip_prefix("ed=")
-                && let Ok(parsed) = value.parse()
+                && let Ok(parsed) = value.parse::<usize>()
             {
                 max = parsed;
-                name = "Sec-WebSocket-Protocol".into();
+                if name.is_empty() {
+                    name = "Sec-WebSocket-Protocol".into();
+                }
+                found_ed = true;
+            } else {
+                kept.push(pair);
             }
         }
-        if max != configured {
-            return (base.to_owned(), max, name);
+        if found_ed {
+            let cleaned = if kept.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{base}?{}", kept.join("&"))
+            };
+            return (cleaned, max, name);
         }
     }
     (path.to_owned(), max, name)
@@ -477,6 +489,11 @@ impl AsyncWrite for WsStream {
         let n = bytes.len().min(WRITE_CHUNK);
         // flush_outgoing left `outgoing` empty; reuse its capacity.
         Self::frame(&mut self.outgoing, &bytes[..n], 2);
+        // Drive the inner writer immediately so callers that write without
+        // explicitly calling `flush()` (e.g. UDP-over-WS) do not deadlock.
+        if let Poll::Ready(Err(error)) = self.flush_outgoing(cx) {
+            return Poll::Ready(Err(error));
+        }
         Poll::Ready(Ok(n))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -831,6 +848,60 @@ mod tests {
             connect(Box::new(client), "example.com\r\nEvil: 1", &opts, &[])
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_write_transmits_immediately_without_explicit_flush() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let mut ws = upgraded_stream(client);
+        let server_task = tokio::spawn(async move {
+            let payload = read_masked_binary(&mut server).await;
+            assert_eq!(payload, b"udp-datagram");
+            server.write_all(b"\x82\x02ok").await.unwrap();
+        });
+        // Write without calling flush(), then wait for server's response.
+        ws.write_all(b"udp-datagram").await.unwrap();
+        let mut reply = [0u8; 2];
+        tokio::time::timeout(std::time::Duration::from_secs(1), ws.read_exact(&mut reply))
+            .await
+            .expect("WsStream::poll_write deadlocked without explicit flush()")
+            .unwrap();
+        assert_eq!(&reply, b"ok");
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn split_ed_preserves_other_query_params_strips_equal_ed_and_keeps_explicit_header() {
+        assert_eq!(
+            split_ed("/ws?token=abc&ed=2048", 0, ""),
+            (
+                "/ws?token=abc".into(),
+                2048,
+                "Sec-WebSocket-Protocol".into()
+            )
+        );
+        assert_eq!(
+            split_ed("/ws?ed=2048&token=abc&v=2", 0, ""),
+            (
+                "/ws?token=abc&v=2".into(),
+                2048,
+                "Sec-WebSocket-Protocol".into()
+            )
+        );
+        // Strip ed= even when parsed == configured.
+        assert_eq!(
+            split_ed("/ws?ed=2048", 2048, ""),
+            ("/ws".into(), 2048, "Sec-WebSocket-Protocol".into())
+        );
+        assert_eq!(
+            split_ed("/ws?token=abc&ed=2048", 2048, "X-Early-Data"),
+            ("/ws?token=abc".into(), 2048, "X-Early-Data".into())
+        );
+        // Unparseable ed= is left untouched.
+        assert_eq!(
+            split_ed("/ws?ed=abc&token=1", 512, "X-ED"),
+            ("/ws?ed=abc&token=1".into(), 512, "X-ED".into())
         );
     }
 }
