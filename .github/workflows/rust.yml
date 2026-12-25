@@ -7,12 +7,15 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   desktop:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-15]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -44,18 +47,13 @@ jobs:
       - name: Isolated Linux desktop routing and recovery
         if: runner.os == 'Linux'
         run: sudo unshare --net --fork python3 scripts/test-desktop-linux.py "$PWD/target/release/clyntis"
-  ios:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v6
-      - run: rustup toolchain install 1.93.1 --profile minimal --target aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo fetch --locked
+      - name: Install iOS target (macOS)
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-ios --toolchain 1.93.1
       - name: Build iOS arm64 Core and FFI
+        if: runner.os == 'macOS'
         shell: bash
-        run: bash scripts/check-mobile.sh ios --release
+        run: env -u MACOSX_DEPLOYMENT_TARGET bash scripts/check-mobile.sh ios --release
   android:
     runs-on: ubuntu-latest
     steps:
