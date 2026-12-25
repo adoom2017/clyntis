@@ -1548,6 +1548,7 @@ struct GuardedTlsStream<S> {
     // Fields drop in declaration order: SSL must go before callback guard state.
     stream: tokio_boring::SslStream<S>,
     _reality: Option<crate::reality::RealityGuard>,
+    suppress_close_notify: bool,
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncRead
@@ -1578,7 +1579,14 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        let this = self.get_mut();
+        if this.suppress_close_notify {
+            // Chrome / uTLS / REALITY close the underlying transport directly
+            // without sending TLS close_notify (Xray-core #7661).
+            Pin::new(this.stream.get_mut()).poll_shutdown(cx)
+        } else {
+            Pin::new(&mut this.stream).poll_shutdown(cx)
+        }
     }
 
     fn poll_write_vectored(
@@ -1609,6 +1617,8 @@ struct RealityVerifyOutcome {
 pub struct SecureConnector {
     clock: Arc<Clock>,
 }
+const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl SecureConnector {
     pub fn new(clock: Arc<Clock>) -> Self {
         Self { clock }
@@ -1748,15 +1758,28 @@ impl SecureConnector {
         extras: &TlsExtras,
     ) -> Result<BoxStream> {
         let (ssl, _, reality_state) = self.prepare_ssl_with_reality(config, extras)?;
-        let tls = tokio_boring::SslStreamBuilder::new(ssl, DebugStream(stream))
-            .connect()
-            .await
-            .map_err(|error| anyhow::Error::new(classify_upstream_handshake_error(&error)))?;
+        let tls = tokio::time::timeout(
+            TLS_HANDSHAKE_TIMEOUT,
+            tokio_boring::SslStreamBuilder::new(ssl, DebugStream(stream)).connect(),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::Error::new(TlsHandshakeError {
+                kind: TlsHandshakeErrorKind::NetworkIo,
+                message: "TLS handshake failed: timed out after 30s".to_owned(),
+                io_kind: Some(std::io::ErrorKind::TimedOut),
+                ssl_reasons: Vec::new(),
+            })
+        })?
+        .map_err(|error| anyhow::Error::new(classify_upstream_handshake_error(&error)))?;
         let (tls, guard) = Self::finish_reality_handshake(tls, config, reality_state).await?;
-        if guard.is_some() {
+        let suppress_close_notify =
+            config.reality.is_some() || !matches!(config.fingerprint, TlsFingerprint::Native);
+        if guard.is_some() || suppress_close_notify {
             Ok(Box::new(GuardedTlsStream {
                 stream: tls,
                 _reality: guard,
+                suppress_close_notify,
             }))
         } else {
             Ok(Box::new(tls))
@@ -1819,10 +1842,13 @@ impl SecureConnector {
         extras: &TlsExtras,
     ) -> Result<RecordStream<BoxStream>> {
         let (ssl, _, reality_state) = self.prepare_ssl_with_reality(config, extras)?;
-        let tls = tokio_boring::SslStreamBuilder::new(ssl, RecordBoundedStream::new(stream))
-            .connect()
-            .await
-            .map_err(|error| anyhow::anyhow!("TLS handshake failed: {error}"))?;
+        let tls = tokio::time::timeout(
+            TLS_HANDSHAKE_TIMEOUT,
+            tokio_boring::SslStreamBuilder::new(ssl, RecordBoundedStream::new(stream)).connect(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("TLS handshake failed: timed out after 30s"))?
+        .map_err(|error| anyhow::anyhow!("TLS handshake failed: {error}"))?;
         let (tls, guard) = Self::finish_reality_handshake(tls, config, reality_state).await?;
         Ok(RecordStream::tls(tls, guard))
     }
@@ -3615,6 +3641,55 @@ mod tests {
         .await?;
         assert_eq!(got, expected_resp);
         server_task.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn utls_chrome_suppresses_close_notify_while_native_sends_it() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let certified = rcgen::generate_simple_self_signed(["close.example".to_owned()])?;
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+        let cert = X509::from_der(certified.cert.der().as_ref())?;
+        let pkey = PKey::private_key_from_pkcs8(&certified.signing_key.serialize_der())?;
+        builder.set_certificate(&cert)?;
+        builder.set_private_key(&pkey)?;
+        let acceptor = Arc::new(builder.build());
+
+        for (fp, expect_close_notify) in [
+            (TlsFingerprint::Chrome, false),
+            (TlsFingerprint::Native, true),
+        ] {
+            let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+            let acc = acceptor.clone();
+            let server_task = tokio::spawn(async move {
+                let mut tls = tokio_boring::accept(&acc, server_io).await.unwrap();
+                let mut buf = [0u8; 4];
+                tls.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+                let n = tls.read(&mut buf).await.unwrap();
+                assert_eq!(n, 0);
+                // When the client suppresses close_notify, BoringSSL's SSL_get_shutdown
+                // does not observe SSL_RECEIVED_SHUTDOWN (0x02).
+                use foreign_types_shared::ForeignTypeRef as _;
+                const RECEIVED_SHUTDOWN: i32 = 2;
+                let flags = unsafe { boring_sys::SSL_get_shutdown(tls.ssl().as_ptr()) };
+                (flags & RECEIVED_SHUTDOWN) != 0
+            });
+            let connector = SecureConnector::default();
+            let cfg = TlsConnectConfig {
+                server_name: "close.example".to_owned(),
+                alpn: vec!["http/1.1".to_owned()],
+                verify_cert: false,
+                fingerprint: fp,
+                reality: None,
+            };
+            let mut client = connector.connect(Box::new(client_io), &cfg).await?;
+            client.write_all(b"ping").await?;
+            client.shutdown().await?;
+            let got_close_notify = server_task.await?;
+            assert_eq!(got_close_notify, expect_close_notify, "fingerprint={fp:?}");
+        }
         Ok(())
     }
 }

@@ -36,6 +36,9 @@ const END_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_PENDING_ENDS: usize = 32;
 /// Maximum concurrent UDP sessions multiplexed on one physical XUDP stream.
 pub const MAX_SESSIONS_PER_MUX: usize = 128;
+/// Default cumulative session reuse cap per physical XUDP stream (`MaxReuseTimes`,
+/// matching Xray-core PR #4231) before rotating to a fresh TCP connection.
+pub const DEFAULT_MAX_REUSE_TIMES: usize = 1024;
 /// Idle write interval after which an active multiplexer emits a `KEEPALIVE`
 /// frame (`status = 0x04`) so NATs and server `connIdle` timers do not drop it.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -102,6 +105,8 @@ struct Shared {
     routes: StdMutex<Routes>,
     next_id: AtomicU16,
     max_sessions: usize,
+    max_reuse_times: usize,
+    total_sessions: AtomicUsize,
     alive: AtomicBool,
     /// Cancelled when the stream fails or the last owner leaves: pending END
     /// frames stop and release the stream.
@@ -121,10 +126,18 @@ pub struct Multiplexer {
 
 impl Multiplexer {
     pub fn new(stream: BoxStream) -> Arc<Self> {
-        Self::with_max_sessions(stream, MAX_SESSIONS_PER_MUX)
+        Self::with_limits(stream, MAX_SESSIONS_PER_MUX, DEFAULT_MAX_REUSE_TIMES)
     }
 
     pub fn with_max_sessions(stream: BoxStream, max_sessions: usize) -> Arc<Self> {
+        Self::with_limits(stream, max_sessions, DEFAULT_MAX_REUSE_TIMES)
+    }
+
+    pub fn with_limits(
+        stream: BoxStream,
+        max_sessions: usize,
+        max_reuse_times: usize,
+    ) -> Arc<Self> {
         let (reader, writer) = tokio::io::split(stream);
         let shared = Arc::new(Shared {
             writer: Mutex::new(MuxWriter {
@@ -134,6 +147,8 @@ impl Multiplexer {
             routes: StdMutex::new(Routes::default()),
             next_id: AtomicU16::new(1),
             max_sessions: max_sessions.max(1),
+            max_reuse_times,
+            total_sessions: AtomicUsize::new(0),
             alive: AtomicBool::new(true),
             closed: CancellationToken::new(),
             pending_ends: AtomicUsize::new(0),
@@ -163,8 +178,14 @@ impl Multiplexer {
             .len()
     }
 
+    pub fn total_sessions(&self) -> usize {
+        self.shared.total_sessions.load(Ordering::Acquire)
+    }
+
     pub fn is_at_capacity(&self) -> bool {
         self.active_sessions() >= self.shared.max_sessions
+            || (self.shared.max_reuse_times > 0
+                && self.total_sessions() >= self.shared.max_reuse_times)
     }
 
     pub fn close(&self) {
@@ -187,6 +208,12 @@ impl Multiplexer {
             "XUDP multiplexer session capacity reached ({})",
             self.shared.max_sessions
         );
+        let reused = self.shared.total_sessions.load(Ordering::Acquire);
+        ensure!(
+            self.shared.max_reuse_times == 0 || reused < self.shared.max_reuse_times,
+            "XUDP multiplexer max reuse times reached ({})",
+            self.shared.max_reuse_times
+        );
         let id = (0..=u16::MAX)
             .find_map(|_| {
                 let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
@@ -194,6 +221,7 @@ impl Multiplexer {
                     .then_some(id)
             })
             .ok_or_else(|| anyhow::anyhow!("XUDP session ID space exhausted"))?;
+        self.shared.total_sessions.fetch_add(1, Ordering::Release);
         let closed = Arc::new(AtomicBool::new(false));
         routes.active.insert(
             id,
@@ -1436,5 +1464,33 @@ mod tests {
         let avail = pool.get_available().expect("second mux stream available");
         let _s3 = avail.session(target, None).unwrap();
         assert_eq!(mux2.active_sessions(), 1);
+    }
+
+    #[tokio::test]
+    async fn multiplexer_rotates_after_max_reuse_times_while_keeping_existing_sessions_alive() {
+        let (local1, _peer1) = tokio::io::duplex(4096);
+        let mux1 = Multiplexer::with_limits(Box::new(local1), 16, 2);
+        let mut pool = MuxPool::new();
+        pool.insert(&mux1);
+
+        let target = Target::new("1.1.1.1", 53).unwrap();
+        let s1 = mux1.session(target.clone(), None).unwrap();
+        let s2 = mux1.session(target.clone(), None).unwrap();
+        // Close s1 so active_sessions drops to 1 (< max_sessions 16), while total_sessions is 2.
+        drop(s1);
+        assert_eq!(mux1.total_sessions(), 2);
+        assert!(
+            mux1.is_at_capacity(),
+            "max_reuse_times=2 must mark mux full"
+        );
+        assert!(pool.get_available().is_none());
+        assert!(mux1.session(target.clone(), None).is_err());
+        assert!(mux1.is_alive(), "existing s2 must stay alive");
+        drop(s2);
+
+        let (local2, _peer2) = tokio::io::duplex(4096);
+        let mux2 = Multiplexer::with_limits(Box::new(local2), 16, 2);
+        pool.insert(&mux2);
+        assert!(pool.get_available().is_some());
     }
 }

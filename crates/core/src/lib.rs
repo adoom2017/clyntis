@@ -85,6 +85,8 @@ const ADBLOCK_SUMMARY_EVERY: Duration = Duration::from_secs(60);
 /// Retrying resources that were missing at start: first wait, then doubling.
 const MISSING_RETRY_FIRST: Duration = Duration::from_secs(5);
 const MISSING_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+type XudpSlot = Arc<tokio::sync::Mutex<clyntis_protocol::xudp::MuxPool>>;
+
 pub struct Core {
     pub config: Config,
     pub resolver: Arc<dns::Resolver>,
@@ -113,7 +115,7 @@ pub struct Core {
     /// generation, so an unchanged profile is not exported and written again.
     saved_profile: Mutex<Option<(HashMap<String, String>, u64)>>,
     clock: Arc<clyntis_protocol::tls::Clock>,
-    xudp_pool: tokio::sync::Mutex<HashMap<String, clyntis_protocol::xudp::MuxPool>>,
+    xudp_pool: std::sync::Mutex<HashMap<String, XudpSlot>>,
     /// One authenticated QUIC connection per Hysteria2 proxy, shared by all
     /// its TCP and UDP traffic; each slot serializes reconnects.
     hysteria2: Mutex<HashMap<String, Hysteria2Slot>>,
@@ -2427,21 +2429,25 @@ impl Core {
                         "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
                     );
                 if xudp {
-                    let session = {
-                        let mut pool = self.xudp_pool.lock().await;
-                        let entry = pool.entry(name.to_owned()).or_default();
-                        if let Some(session) = entry
-                            .get_available()
-                            .and_then(|mux| mux.session(target.clone(), global_id).ok())
-                        {
-                            session
-                        } else {
-                            let stream = self.vless_stream(proxy, target, 3, 0).await?;
-                            let mux = clyntis_protocol::xudp::Multiplexer::new(stream);
-                            let session = mux.session(target.clone(), global_id)?;
-                            pool.entry(name.to_owned()).or_default().insert(&mux);
-                            session
-                        }
+                    let slot = self
+                        .xudp_pool
+                        .lock()
+                        .unwrap()
+                        .entry(name.to_owned())
+                        .or_default()
+                        .clone();
+                    let mut pool = slot.lock().await;
+                    let session = if let Some(session) = pool
+                        .get_available()
+                        .and_then(|mux| mux.session(target.clone(), global_id).ok())
+                    {
+                        session
+                    } else {
+                        let stream = self.vless_stream(proxy, target, 3, 0).await?;
+                        let mux = clyntis_protocol::xudp::Multiplexer::new(stream);
+                        let session = mux.session(target.clone(), global_id)?;
+                        pool.insert(&mux);
+                        session
                     };
                     Ok(Arc::new(session))
                 } else {
@@ -2865,12 +2871,15 @@ impl Core {
         // streams on them would stall until the dead link timed out (30 s
         // for Hysteria2, TCP keepalive for gRPC/XUDP).
         clyntis_protocol::grpc::reset_pool();
-        let xudp_pools: Vec<_> = {
-            let mut pool = self.xudp_pool.lock().await;
-            pool.drain().map(|(_, mux_pool)| mux_pool).collect()
-        };
-        for mut mux_pool in xudp_pools {
-            mux_pool.close_all();
+        let xudp_slots: Vec<XudpSlot> = self
+            .xudp_pool
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, slot)| slot)
+            .collect();
+        for slot in xudp_slots {
+            slot.lock().await.close_all();
         }
         let slots: Vec<Hysteria2Slot> = self.hysteria2.lock().unwrap().values().cloned().collect();
         for slot in slots {
@@ -2900,7 +2909,7 @@ impl Core {
         self.evict_idle_hysteria2_within(Duration::ZERO);
         // Drop pooled references so new UDP/gRPC streams dial fresh sockets
         // without terminating any live sessions still holding their transport.
-        self.xudp_pool.lock().await.clear();
+        self.xudp_pool.lock().unwrap().clear();
         clyntis_protocol::grpc::reset_pool();
     }
     pub async fn probe(&self, name: &str, url: &str, timeout: Duration) -> Result<u64> {
@@ -3032,14 +3041,20 @@ mod pool_lifecycle_tests {
         let target = Target::new("1.1.1.1", 53).unwrap();
         let session = mux.session(target.clone(), None).unwrap();
         {
-            let mut pool = core.xudp_pool.lock().await;
-            pool.entry("vless-node".into()).or_default().insert(&mux);
+            let slot = core
+                .xudp_pool
+                .lock()
+                .unwrap()
+                .entry("vless-node".into())
+                .or_default()
+                .clone();
+            slot.lock().await.insert(&mux);
         }
         assert!(mux.is_alive());
 
         core.network_changed().await;
 
-        assert!(core.xudp_pool.lock().await.is_empty());
+        assert!(core.xudp_pool.lock().unwrap().is_empty());
         assert!(!mux.is_alive());
         assert!(session.send(&target, b"after-change").await.is_err());
         assert!(session.recv().await.is_err());
@@ -3058,8 +3073,14 @@ mod pool_lifecycle_tests {
         let (local, _peer) = tokio::io::duplex(4096);
         let mux = clyntis_protocol::xudp::Multiplexer::new(Box::new(local));
         {
-            let mut pool = core.xudp_pool.lock().await;
-            pool.entry("vless-node".into()).or_default().insert(&mux);
+            let slot = core
+                .xudp_pool
+                .lock()
+                .unwrap()
+                .entry("vless-node".into())
+                .or_default()
+                .clone();
+            slot.lock().await.insert(&mux);
         }
 
         core.wake_idle_pools().await;
@@ -3069,7 +3090,7 @@ mod pool_lifecycle_tests {
         assert!(!cancel.is_cancelled());
         assert_eq!(core.connection_count(), 1);
         assert_eq!(core.resolver.cache_entry_count(), 1);
-        assert!(core.xudp_pool.lock().await.is_empty());
+        assert!(core.xudp_pool.lock().unwrap().is_empty());
         assert!(mux.is_alive());
         drop(tracker);
     }

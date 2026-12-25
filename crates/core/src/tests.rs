@@ -2304,10 +2304,14 @@ async fn xudp_pool_opens_second_multiplexer_when_first_reaches_capacity() {
         .unwrap();
     assert!(full_mux.is_at_capacity());
     {
-        let mut pool = core.xudp_pool.lock().await;
-        pool.entry("vless-xudp".into())
+        let slot = core
+            .xudp_pool
+            .lock()
+            .unwrap()
+            .entry("vless-xudp".into())
             .or_default()
-            .insert(&full_mux);
+            .clone();
+        slot.lock().await.insert(&full_mux);
     }
 
     // Opening a new datagram session must bypass the full mux and dial a fresh XUDP stream.
@@ -2320,5 +2324,62 @@ async fn xudp_pool_opens_second_multiplexer_when_first_reaches_capacity() {
         .expect("timed out waiting for second XUDP mux TCP connection")
         .unwrap();
     drop(session);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn xudp_cold_start_singleflights_concurrent_opens_per_proxy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_count_srv = accept_count.clone();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            accept_count_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::spawn(async move {
+                // Read VLESS request header (version 1 + uuid 16 + addons_len 1 + cmd 1 = 19B)
+                // then send VLESS response header [0, 0] and keep stream open.
+                let mut hdr = [0u8; 19];
+                if s.read_exact(&mut hdr).await.is_ok() {
+                    let _ = s.write_all(&[0, 0]).await;
+                    let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+                }
+            });
+        }
+    });
+
+    let uuid = "11111111-2222-3333-4444-555555555555";
+    let yaml = format!(
+        "proxies:\n  - {{name: vless-xudp, type: vless, server: 127.0.0.1, port: {port}, uuid: {uuid}, udp: true, xudp: true}}\nrules:\n  - MATCH,vless-xudp\n"
+    );
+    let core = Arc::new(
+        Core::new(
+            clyntis_config::Config::parse(yaml.as_bytes()).unwrap(),
+            Arc::new(clyntis_platform::DefaultHooks),
+        )
+        .unwrap(),
+    );
+
+    let t1 = Target::new("1.1.1.1", 53).unwrap();
+    let t2 = Target::new("8.8.8.8", 53).unwrap();
+    let t3 = Target::new("9.9.9.9", 53).unwrap();
+    let t4 = Target::new("1.0.0.1", 53).unwrap();
+    let (r1, r2, r3, r4) = tokio::join!(
+        core.datagram(&t1),
+        core.datagram(&t2),
+        core.datagram(&t3),
+        core.datagram(&t4),
+    );
+    let _s1 = r1.unwrap();
+    let _s2 = r2.unwrap();
+    let _s3 = r3.unwrap();
+    let _s4 = r4.unwrap();
+    assert_eq!(
+        accept_count.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "concurrent cold-start XUDP opens to the same proxy must coalesce into 1 TCP stream"
+    );
     srv.abort();
 }

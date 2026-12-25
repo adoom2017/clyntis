@@ -59,6 +59,8 @@ fn options(port: u16) -> Options {
         connection_receive_window: None,
         cwnd: None,
         udp_mtu: None,
+        disable_loss_compensation: false,
+        congestion: None,
         handshake_timeout: clyntis_protocol::hysteria2::DEFAULT_HANDSHAKE_TIMEOUT,
     }
 }

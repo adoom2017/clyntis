@@ -208,11 +208,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RecordStream<S> {
         }
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let direct = self.write_direct;
         match &mut self.inner {
             Inner::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            Inner::Tls(stream) if direct => Pin::new(stream.get_mut()).poll_shutdown(cx),
-            Inner::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+            // Suppress outer TLS close_notify for Vision/REALITY streams so
+            // half-closing never leaks outer TLS alerts into raw direct-copy I/O.
+            Inner::Tls(stream) => Pin::new(stream.get_mut()).poll_shutdown(cx),
         }
     }
 }

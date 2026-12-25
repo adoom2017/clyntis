@@ -400,8 +400,11 @@ where
             }
             let mut builder = h2::client::Builder::new();
             builder
+                .header_table_size(65_536)
+                .enable_push(false)
                 .initial_window_size(INITIAL_STREAM_WINDOW_SIZE)
-                .initial_connection_window_size(INITIAL_CONNECTION_WINDOW_SIZE);
+                .initial_connection_window_size(INITIAL_CONNECTION_WINDOW_SIZE)
+                .max_header_list_size(262_144);
             Ok::<_, anyhow::Error>(builder.handshake(stream).await?)
         })
         .await

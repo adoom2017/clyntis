@@ -41,6 +41,7 @@ impl Rate {
 pub struct Factory {
     pub rate: Rate,
     pub initial_cwnd: Option<u64>,
+    pub disable_loss_compensation: bool,
 }
 impl ControllerFactory for Factory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
@@ -52,7 +53,7 @@ impl ControllerFactory for Factory {
         Box::new(Adaptive {
             rate: self.rate.clone(),
             bbr: Arc::new(bbr_cfg).build(now, current_mtu),
-            brutal: Brutal::new(current_mtu),
+            brutal: Brutal::new(current_mtu, self.disable_loss_compensation),
         })
     }
 }
@@ -131,16 +132,18 @@ struct Brutal {
     rtt: Option<Duration>,
     start: Option<Instant>,
     last_event: Option<Instant>,
+    disable_loss_compensation: bool,
     /// (second, acked packets, lost packets), indexed by second modulo SLOTS.
     slots: [(u64, u64, u64); SLOTS],
 }
 impl Brutal {
-    fn new(mtu: u16) -> Self {
+    fn new(mtu: u16, disable_loss_compensation: bool) -> Self {
         Self {
             mtu: u64::from(mtu),
             rtt: None,
             start: None,
             last_event: None,
+            disable_loss_compensation,
             slots: [(u64::MAX, 0, 0); SLOTS],
         }
     }
@@ -175,6 +178,9 @@ impl Brutal {
         }
     }
     fn ack_rate_at(&self, now: Instant) -> f64 {
+        if self.disable_loss_compensation {
+            return 1.0;
+        }
         let Some(start) = self.start else {
             return 1.0;
         };
@@ -211,7 +217,7 @@ mod tests {
     #[test]
     fn window_matches_target_pacing_rate_under_quinn_pacer() {
         let start = Instant::now();
-        let mut brutal = Brutal::new(1200);
+        let mut brutal = Brutal::new(1200, false);
         let rate = 10_000_000u64; // 10 MB/s
         let rtt = Duration::from_millis(100);
 
@@ -257,7 +263,7 @@ mod tests {
     #[test]
     fn small_packets_and_zero_byte_ecn_events_count_cleanly() {
         let start = Instant::now();
-        let mut brutal = Brutal::new(1200);
+        let mut brutal = Brutal::new(1200, false);
         let rtt = Duration::from_millis(50);
         // 50 small 100-byte packets + 10 lost 100-byte packets = 60 packet samples >= MIN_SAMPLES.
         for _ in 0..50 {
@@ -272,5 +278,17 @@ mod tests {
         }
         let expected_ack_rate = 50.0 / 60.0;
         assert!((brutal.ack_rate_at(start) - expected_ack_rate).abs() < 1e-6);
+    }
+
+    #[test]
+    fn disable_loss_compensation_keeps_ack_rate_at_one() {
+        let start = Instant::now();
+        let mut brutal = Brutal::new(1200, true);
+        let rate = 10_000_000u64;
+        let rtt = Duration::from_millis(100);
+        brutal.on_ack(start, 1200 * 80, rtt);
+        brutal.on_loss(start, 1200 * 20);
+        assert!((brutal.ack_rate_at(start) - 1.0).abs() < 1e-6);
+        assert_eq!(brutal.window_at(rate, start), 800_000);
     }
 }

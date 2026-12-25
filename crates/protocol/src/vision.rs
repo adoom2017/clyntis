@@ -21,11 +21,12 @@ enum ServerHelloKind {
     HelloRetryRequest,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct UplinkTlsRecords {
     header: [u8; 5],
     header_len: usize,
     remaining_payload: usize,
+    current_type: u8,
     failed: bool,
 }
 
@@ -34,61 +35,73 @@ impl UplinkTlsRecords {
         self.header = [0; 5];
         self.header_len = 0;
         self.remaining_payload = 0;
+        self.current_type = 0;
         self.failed = false;
     }
 
-    /// Incrementally parses TLS record headers on client uplink writes, tracking
-    /// record boundaries across split writes (<3B headers) and coalesced records
-    /// (e.g. Handshake / CCS followed by `0x17 0x03 0x03`). Returns `true` if
-    /// this write completes or contains an Application Data (`0x17 0x03 0x03`)
-    /// record header.
-    fn observe(&mut self, mut bytes: &[u8]) -> bool {
+    /// Incrementally parses TLS record boundaries across client uplink writes
+    /// (matching Xray-core's `tlsRecordEnd`), returning `Some(end)` for the byte
+    /// offset of the last complete Application Data (`0x17`) record in `bytes`
+    /// if no Handshake (`0x16`) record appears in this write (or spans into it).
+    fn observe_complete_app_data_end(&mut self, bytes: &[u8]) -> Option<usize> {
         if self.failed {
-            return false;
+            return None;
         }
-        let mut found_app_data = false;
-        while !bytes.is_empty() {
+        let mut saw_handshake = (self.remaining_payload > 0 && self.current_type == 0x16)
+            || (self.header_len > 0 && self.header[0] == 0x16);
+        let mut last_complete_app_data_end: Option<usize> = None;
+        let mut pos = 0;
+        while pos < bytes.len() {
             if self.remaining_payload > 0 {
-                let skip = bytes.len().min(self.remaining_payload);
+                let skip = (bytes.len() - pos).min(self.remaining_payload);
                 self.remaining_payload -= skip;
-                bytes = &bytes[skip..];
+                pos += skip;
+                if self.remaining_payload == 0 && self.current_type == 0x17 {
+                    last_complete_app_data_end = Some(pos);
+                }
                 continue;
             }
-            let prev_len = self.header_len;
             let need = 5 - self.header_len;
-            let take = bytes.len().min(need);
-            self.header[self.header_len..self.header_len + take].copy_from_slice(&bytes[..take]);
+            let take = (bytes.len() - pos).min(need);
+            self.header[self.header_len..self.header_len + take]
+                .copy_from_slice(&bytes[pos..pos + take]);
             self.header_len += take;
-            bytes = &bytes[take..];
+            pos += take;
 
             if self.header_len >= 1 && !(20..=23).contains(&self.header[0]) {
                 self.failed = true;
-                return found_app_data;
+                return None;
             }
             if self.header_len >= 2 && self.header[1] != 3 {
                 self.failed = true;
-                return found_app_data;
+                return None;
             }
-            if self.header_len >= 3 {
-                if self.header[2] > 4 {
-                    self.failed = true;
-                    return found_app_data;
-                }
-                if prev_len < 3 && self.header[..3] == [0x17, 0x03, 0x03] {
-                    found_app_data = true;
-                }
+            if self.header_len >= 3 && self.header[2] > 4 {
+                self.failed = true;
+                return None;
+            }
+            if self.header[0] == 0x16 {
+                saw_handshake = true;
             }
             if self.header_len == 5 {
                 let len = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
                 if len > 18432 {
                     self.failed = true;
-                    return found_app_data;
+                    return None;
                 }
+                self.current_type = self.header[0];
                 self.remaining_payload = len;
                 self.header_len = 0;
+                if len == 0 && self.current_type == 0x17 {
+                    last_complete_app_data_end = Some(pos);
+                }
             }
         }
-        found_app_data
+        if saw_handshake {
+            None
+        } else {
+            last_complete_app_data_end
+        }
     }
 }
 
@@ -109,10 +122,10 @@ impl InnerTls {
         self.server.finish();
     }
 
-    fn observe_client(&mut self, bytes: &[u8]) -> bool {
-        let is_app_data = self.uplink.observe(bytes);
+    fn observe_client(&mut self, bytes: &[u8]) -> Option<usize> {
+        let complete_end = self.uplink.observe_complete_app_data_end(bytes);
         self.observe(bytes, false);
-        is_app_data
+        complete_end
     }
 
     fn observe(&mut self, bytes: &[u8], server: bool) {
@@ -627,8 +640,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         if bytes.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let bytes = &bytes[..bytes.len().min(8192 - 21)];
-        let is_app_data = this.sniff.observe_client(bytes);
+        let max_len = bytes.len().min(8192 - 21);
+        let candidate = &bytes[..max_len];
+        let (bytes, is_app_data) = if this.sniff.tls && this.sniff.server.done {
+            let mut probe = this.sniff.uplink;
+            if let Some(end) = probe.observe_complete_app_data_end(candidate)
+                && end > 0
+            {
+                let slice = &candidate[..end];
+                let ok = this.sniff.observe_client(slice).is_some();
+                (slice, ok)
+            } else {
+                let ok = this.sniff.observe_client(candidate).is_some();
+                (candidate, ok)
+            }
+        } else {
+            let ok = this.sniff.observe_client(candidate).is_some();
+            (candidate, ok)
+        };
         let command = if this.sniff.tls && !this.sniff.server.done {
             if this.sniff.remaining == 0 { 1 } else { 0 }
         } else if this.sniff.tls && is_app_data {
@@ -1107,7 +1136,9 @@ mod tests {
         client.read_exact(&mut sh_buf).await.unwrap();
         assert!(client.sniff.tls13 && client.sniff.server.done);
 
-        // Coalesce a preceding Handshake record + CCS record + Application Data record in one write.
+        // Coalesce Handshake + CCS + Application Data in one write: because a
+        // Handshake (0x16) record is present, stay in command=0 (padding), then
+        // switch to command=2 on the next clean complete AppData record.
         let mut coalesced = tls_record(&[0x0b, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00]);
         coalesced.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
         coalesced.extend_from_slice(&app_data_record(b"encrypted-finished"));
@@ -1116,10 +1147,86 @@ mod tests {
         client.flush().await.unwrap();
         let (cmd, content) = read_vision_frame(&mut server, false).await;
         assert_eq!(
-            cmd, 2,
-            "coalesced Handshake+CCS+AppData write must switch directly to command=2"
+            cmd, 0,
+            "coalesced Handshake+CCS+AppData write must stay padded while 0x16 is present"
         );
         assert_eq!(content, coalesced);
+        assert!(!client.write_plain);
+
+        // Next clean AppData record switches to direct copy.
+        let app2 = app_data_record(b"clean-app-data");
+        client.write_all(&app2).await.unwrap();
+        client.flush().await.unwrap();
+        let (cmd, content) = read_vision_frame(&mut server, false).await;
+        assert_eq!(cmd, 2);
+        assert_eq!(content, app2);
         assert!(client.write_plain);
+    }
+
+    #[tokio::test]
+    async fn vision_waits_for_complete_large_app_data_record_and_splits_coalesced_tail() {
+        // 1. Large (>8192B) AppData record must NOT switch on the partial first chunk.
+        let (mut client, mut server) = pair().await;
+        client.write_all(&client_hello_record()).await.unwrap();
+        client.flush().await.unwrap();
+        let _ = read_vision_frame(&mut server, true).await;
+
+        let real_sh = tls_record(&hello(0x1301, true));
+        let mut downlink = vec![0u8, 0];
+        downlink.extend(frame(true, 0, &real_sh, 2));
+        server.write_all(&downlink).await.unwrap();
+        server.flush().await.unwrap();
+        client
+            .read_exact(&mut vec![0u8; real_sh.len()])
+            .await
+            .unwrap();
+
+        let big_payload = vec![0xABu8; 10_000];
+        let big_app = app_data_record(&big_payload);
+        client.write_all(&big_app).await.unwrap();
+        client.flush().await.unwrap();
+        let (cmd1, part1) = read_vision_frame(&mut server, false).await;
+        assert_eq!(cmd1, 0, "mid-record chunk must stay padded (cmd=0)");
+        let (cmd2, part2) = read_vision_frame(&mut server, false).await;
+        assert_eq!(
+            cmd2, 2,
+            "completing chunk must switch to direct copy (cmd=2)"
+        );
+        let mut reassembled = part1;
+        reassembled.extend(part2);
+        assert_eq!(reassembled, big_app);
+        assert!(client.write_plain);
+
+        // 2. Coalesced [Complete AppData | Incomplete AppData]: splits at exact record boundary.
+        let (mut client, mut server) = pair().await;
+        client.write_all(&client_hello_record()).await.unwrap();
+        client.flush().await.unwrap();
+        let _ = read_vision_frame(&mut server, true).await;
+
+        let mut downlink = vec![0u8, 0];
+        downlink.extend(frame(true, 0, &real_sh, 2));
+        server.write_all(&downlink).await.unwrap();
+        server.flush().await.unwrap();
+        client
+            .read_exact(&mut vec![0u8; real_sh.len()])
+            .await
+            .unwrap();
+
+        let rec1 = app_data_record(b"first-complete-record");
+        let rec2 = app_data_record(b"second-record-after-switch");
+        let split = rec2.len() - 5;
+        let mut combined = rec1.clone();
+        combined.extend_from_slice(&rec2[..split]);
+        // Write [rec1 | incomplete rec2]: poll_write consumes rec1 with cmd=2 and leaves
+        // the trailing incomplete rec2 bytes to be sent unpadded after switching.
+        client.write_all(&combined).await.unwrap();
+        client.write_all(&rec2[split..]).await.unwrap();
+        client.flush().await.unwrap();
+        let (cmd, framed_part) = read_vision_frame(&mut server, false).await;
+        assert_eq!(cmd, 2);
+        assert_eq!(framed_part, rec1);
+        let mut direct_tail = vec![0u8; rec2.len()];
+        server.read_exact(&mut direct_tail).await.unwrap();
+        assert_eq!(direct_tail, rec2);
     }
 }

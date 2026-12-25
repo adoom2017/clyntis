@@ -85,6 +85,11 @@ pub struct Options {
     pub cwnd: Option<u64>,
     /// Optional QUIC UDP MTU in bytes (clamped to `1200..=65527`).
     pub udp_mtu: Option<u16>,
+    /// Disable Brutal loss compensation (`ackRate = 1.0`, matching Xray-core
+    /// `BrutalDisableLossCompensation`).
+    pub disable_loss_compensation: bool,
+    /// Congestion mode override (`"brutal"`, `"bbr"`, `"force-brutal"`).
+    pub congestion: Option<String>,
     /// Per-address handshake timeout in the multi-IP failover loop.
     pub handshake_timeout: Duration,
 }
@@ -155,7 +160,7 @@ impl Options {
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("salamander"))
                 .then(|| proxy.obfs_password.clone()),
-            mtu_discovery: !proxy.disable_mtu_discovery,
+            mtu_discovery: !proxy.disable_mtu_discovery && !cfg!(target_os = "ios"),
             fingerprint: TlsFingerprint::parse(
                 proxy.client_fingerprint.as_deref().unwrap_or(fingerprint),
             )?,
@@ -168,6 +173,8 @@ impl Options {
             connection_receive_window,
             cwnd: proxy.cwnd,
             udp_mtu: proxy.udp_mtu,
+            disable_loss_compensation: proxy.disable_loss_compensation,
+            congestion: proxy.congestion.clone(),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         })
     }
@@ -496,8 +503,10 @@ impl Client {
             options.obfs.as_deref().map(socket::Salamander::new),
             bind,
         )?;
+        let mut endpoint_config = quinn::EndpointConfig::new(Arc::new(quic::ResetKey::random()));
+        endpoint_config.cid_generator(|| Box::new(ZeroLenCidGenerator));
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::new(Arc::new(quic::ResetKey::random())),
+            endpoint_config,
             None,
             Arc::new(transport),
             Arc::new(quinn::TokioRuntime),
@@ -552,17 +561,8 @@ impl Client {
                 .to_owned()
         };
         let udp = header("Hysteria-UDP").eq_ignore_ascii_case("true");
-        // As the official client: Brutal at our limit, capped by the server's
-        // receive limit, unless the server asks for BBR ("auto").
         let server_rx = header("Hysteria-CC-RX");
-        if server_rx != "auto" {
-            let max_tx = options.up.unwrap_or(0);
-            let mut tx = server_rx.parse::<u64>().unwrap_or(0);
-            if tx == 0 || tx > max_tx {
-                tx = max_tx;
-            }
-            rate.set(tx);
-        }
+        rate.set(negotiate_brutal_rate(options, &server_rx));
         let udp = udp.then(|| {
             let sessions = Arc::new(Sessions::default());
             guard.tasks.push(tokio::spawn(Sessions::receive(
@@ -625,11 +625,12 @@ impl Client {
         let sessions = self.udp.clone().context("server disabled UDP")?;
         let (sender, receiver) = mpsc::channel(SESSION_QUEUE);
         let id = sessions.open(sender);
+        let initial_packet = rand::thread_rng().gen_range(1..=u16::MAX);
         Ok(UdpSession {
             connection: self.connection.clone(),
             sessions,
             id,
-            packet: AtomicU16::new(0),
+            packet: AtomicU16::new(initial_packet),
             receiver: tokio::sync::Mutex::new(receiver),
         })
     }
@@ -938,22 +939,74 @@ fn client_config(
         .congestion_controller_factory(Arc::new(brutal::Factory {
             rate,
             initial_cwnd: options.cwnd,
+            disable_loss_compensation: options.disable_loss_compensation,
         }));
+    const SALAMANDER_SALT_OVERHEAD: u16 = 8;
+    let salamander_overhead = if options.obfs.is_some() {
+        SALAMANDER_SALT_OVERHEAD
+    } else {
+        0
+    };
     if let Some(raw_mtu) = options.udp_mtu {
         let mtu = raw_mtu.clamp(1200, MAX_QUIC_UDP_MTU);
-        transport.initial_mtu(mtu);
+        let bounded = mtu.saturating_sub(salamander_overhead).max(1200);
+        transport.initial_mtu(bounded);
         if options.mtu_discovery {
             let mut discovery = quinn::MtuDiscoveryConfig::default();
-            discovery.upper_bound(mtu);
+            discovery.upper_bound(bounded);
             transport.mtu_discovery_config(Some(discovery));
         } else {
             transport.mtu_discovery_config(None);
         }
     } else if !options.mtu_discovery {
         transport.mtu_discovery_config(None);
+    } else if salamander_overhead > 0 {
+        let mut discovery = quinn::MtuDiscoveryConfig::default();
+        discovery.upper_bound(1452 - salamander_overhead);
+        transport.mtu_discovery_config(Some(discovery));
     }
     config.transport_config(Arc::new(transport));
     Ok(config)
+}
+
+/// Zero-length client ConnectionIdGenerator matching Chrome's QUIC behavior
+/// (Xray-core `quic.ZeroLengthConnectionIDGenerator`).
+struct ZeroLenCidGenerator;
+impl quinn::ConnectionIdGenerator for ZeroLenCidGenerator {
+    fn generate_cid(&mut self) -> quinn::ConnectionId {
+        quinn::ConnectionId::new(&[])
+    }
+    fn cid_len(&self) -> usize {
+        0
+    }
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+fn negotiate_brutal_rate(options: &Options, server_rx: &str) -> u64 {
+    let mode = options
+        .congestion
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let max_tx = options.up.unwrap_or(0);
+    match mode.as_str() {
+        "bbr" => 0,
+        "force-brutal" => max_tx,
+        _ => {
+            if server_rx.eq_ignore_ascii_case("auto") {
+                0
+            } else {
+                let mut tx = server_rx.parse::<u64>().unwrap_or(0);
+                if tx == 0 || tx > max_tx {
+                    tx = max_tx;
+                }
+                tx
+            }
+        }
+    }
 }
 
 /// QUIC variable-length integer (RFC 9000 §16).
@@ -1042,23 +1095,42 @@ impl Message {
             &self.payload,
         )
     }
-    fn decode(datagram: Bytes) -> Option<Self> {
+    fn decode_raw(datagram: Bytes) -> Option<(u32, u16, u8, u8, Bytes, Bytes)> {
         let header = datagram.get(..8)?;
         let (len, size) = parse_varint(&datagram[8..])?;
         let start = 8 + size;
         let end = start.checked_add(usize::try_from(len).ok()?)?;
-        let address = std::str::from_utf8(datagram.get(start..end)?)
-            .ok()?
-            .to_owned();
-        let message = Self {
-            session: u32::from_be_bytes(header[..4].try_into().ok()?),
-            packet: u16::from_be_bytes(header[4..6].try_into().ok()?),
-            fragment: header[6],
-            fragments: header[7],
+        if end > datagram.len() {
+            return None;
+        }
+        let session = u32::from_be_bytes(header[..4].try_into().ok()?);
+        let packet = u16::from_be_bytes(header[4..6].try_into().ok()?);
+        let fragment = header[6];
+        let fragments = header[7];
+        (fragments > 0 && fragment < fragments).then(|| {
+            (
+                session,
+                packet,
+                fragment,
+                fragments,
+                datagram.slice(start..end),
+                datagram.slice(end..),
+            )
+        })
+    }
+    #[cfg(test)]
+    fn decode(datagram: Bytes) -> Option<Self> {
+        let (session, packet, fragment, fragments, addr_bytes, payload) =
+            Self::decode_raw(datagram)?;
+        let address = std::str::from_utf8(&addr_bytes).ok()?.to_owned();
+        Some(Self {
+            session,
+            packet,
+            fragment,
+            fragments,
             address,
-            payload: datagram.slice(end..),
-        };
-        (message.fragments > 0 && message.fragment < message.fragments).then_some(message)
+            payload,
+        })
     }
     /// Splits a packet into messages that each fit in `max` bytes.
     fn split(
@@ -1101,27 +1173,33 @@ struct Defragger {
     total_bytes: usize,
 }
 impl Defragger {
-    fn feed(&mut self, message: Message) -> Option<(String, Bytes)> {
-        if message.fragments == 1 {
-            return (message.payload.len() <= MAX_REASSEMBLED_UDP)
-                .then_some((message.address, message.payload));
+    fn feed(
+        &mut self,
+        packet: u16,
+        fragment: u8,
+        fragments: u8,
+        addr_bytes: Bytes,
+        payload: Bytes,
+    ) -> Option<(Bytes, Bytes)> {
+        if fragments == 1 {
+            return (payload.len() <= MAX_REASSEMBLED_UDP).then_some((addr_bytes, payload));
         }
-        if message.packet != self.packet || self.parts.len() != usize::from(message.fragments) {
-            self.packet = message.packet;
-            self.parts = vec![None; usize::from(message.fragments)];
+        if packet != self.packet || self.parts.len() != usize::from(fragments) {
+            self.packet = packet;
+            self.parts = vec![None; usize::from(fragments)];
             self.received = 0;
             self.total_bytes = 0;
         }
-        let slot = &mut self.parts[usize::from(message.fragment)];
+        let slot = &mut self.parts[usize::from(fragment)];
         if slot.is_none() {
-            let next_total = self.total_bytes.saturating_add(message.payload.len());
+            let next_total = self.total_bytes.saturating_add(payload.len());
             if next_total > MAX_REASSEMBLED_UDP {
                 self.parts.clear();
                 self.received = 0;
                 self.total_bytes = 0;
                 return None;
             }
-            *slot = Some(message.payload);
+            *slot = Some(payload);
             self.received += 1;
             self.total_bytes = next_total;
         }
@@ -1134,22 +1212,49 @@ impl Defragger {
         }
         self.received = 0;
         self.total_bytes = 0;
-        Some((message.address, whole.into()))
+        Some((addr_bytes, whole.into()))
     }
 }
 
 type Inbox = mpsc::Sender<(Target, Bytes)>;
 
-#[derive(Default)]
 struct Sessions {
     next: AtomicU32,
     open: Mutex<HashMap<u32, (Inbox, Defragger)>>,
+}
+impl Default for Sessions {
+    fn default() -> Self {
+        Self {
+            next: AtomicU32::new(1),
+            open: Mutex::new(HashMap::new()),
+        }
+    }
+}
+fn resolve_cached_target(
+    addr_bytes: &[u8],
+    last_addr: &mut Vec<u8>,
+    last_target: &mut Option<Target>,
+) -> Option<Target> {
+    if last_addr.as_slice() == addr_bytes
+        && let Some(target) = last_target
+    {
+        return Some(target.clone());
+    }
+    let address = std::str::from_utf8(addr_bytes).ok()?;
+    let target = Target::parse(address).ok()?;
+    last_addr.clear();
+    last_addr.extend_from_slice(addr_bytes);
+    *last_target = Some(target.clone());
+    Some(target)
 }
 impl Sessions {
     fn open(&self, inbox: Inbox) -> u32 {
         let mut open = self.open.lock().unwrap();
         loop {
             let id = self.next.fetch_add(1, Ordering::Relaxed);
+            if id == 0 {
+                continue;
+            }
             if let std::collections::hash_map::Entry::Vacant(e) = open.entry(id) {
                 e.insert((inbox, Defragger::default()));
                 return id;
@@ -1159,18 +1264,25 @@ impl Sessions {
     /// Hands each datagram to its session until the connection ends; then
     /// every session's receiver sees the end.
     async fn receive(sessions: Arc<Self>, connection: quinn::Connection) {
+        let mut last_addr: Vec<u8> = Vec::new();
+        let mut last_target: Option<Target> = None;
         while let Ok(datagram) = connection.read_datagram().await {
-            let Some(message) = Message::decode(datagram) else {
+            let Some((session, packet, fragment, fragments, addr_bytes, payload)) =
+                Message::decode_raw(datagram)
+            else {
                 continue;
             };
             let mut open = sessions.open.lock().unwrap();
-            let Some((inbox, defragger)) = open.get_mut(&message.session) else {
+            let Some((inbox, defragger)) = open.get_mut(&session) else {
                 continue;
             };
-            let Some((address, payload)) = defragger.feed(message) else {
+            let Some((addr_bytes, payload)) =
+                defragger.feed(packet, fragment, fragments, addr_bytes, payload)
+            else {
                 continue;
             };
-            let Ok(source) = Target::parse(&address) else {
+            let Some(source) = resolve_cached_target(&addr_bytes, &mut last_addr, &mut last_target)
+            else {
                 continue;
             };
             // A full queue drops the packet, as a congested link would.
@@ -1212,7 +1324,12 @@ impl Datagram for UdpSession {
             .connection
             .max_datagram_size()
             .context("server does not accept datagrams")?;
-        let packet = self.packet.fetch_add(1, Ordering::Relaxed);
+        let packet = loop {
+            let p = self.packet.fetch_add(1, Ordering::Relaxed);
+            if p != 0 {
+                break p;
+            }
+        };
         let mut addr_buf = [0u8; 264];
         let owned;
         let address = match format_target(target, &mut addr_buf) {
@@ -1277,6 +1394,18 @@ mod tests {
         assert_eq!(parse_varint(&[0x44]), None);
     }
 
+    fn feed_test_msg(defragger: &mut Defragger, msg: Message) -> Option<(String, Bytes)> {
+        defragger
+            .feed(
+                msg.packet,
+                msg.fragment,
+                msg.fragments,
+                Bytes::from(msg.address.into_bytes()),
+                msg.payload,
+            )
+            .map(|(addr, payload)| (String::from_utf8(addr.to_vec()).unwrap(), payload))
+    }
+
     #[test]
     fn udp_messages_round_trip_and_reassemble_out_of_order() {
         let payload: Vec<u8> = (0..=255).cycle().take(3000).collect();
@@ -1290,14 +1419,14 @@ mod tests {
         assert_eq!(decoded[0], parts[0]);
         let mut defragger = Defragger::default();
         let last = decoded.remove(2);
-        assert_eq!(defragger.feed(last), None);
+        assert_eq!(feed_test_msg(&mut defragger, last), None);
         // A repeated fragment changes nothing.
         assert_eq!(
-            defragger.feed(Message::decode(parts[2].encode()).unwrap()),
+            feed_test_msg(&mut defragger, Message::decode(parts[2].encode()).unwrap()),
             None
         );
-        assert_eq!(defragger.feed(decoded.remove(1)), None);
-        let (address, whole) = defragger.feed(decoded.remove(0)).unwrap();
+        assert_eq!(feed_test_msg(&mut defragger, decoded.remove(1)), None);
+        let (address, whole) = feed_test_msg(&mut defragger, decoded.remove(0)).unwrap();
         assert_eq!(address, "[::1]:53");
         assert_eq!(&whole[..], &payload[..]);
 
@@ -1337,11 +1466,11 @@ mod tests {
         let new = Message::split(1, 2, "a:1".into(), &[2; 300], 120).unwrap();
         assert_eq!(new.len(), old.len());
         assert_eq!(
-            defragger.feed(Message::decode(old[0].encode()).unwrap()),
+            feed_test_msg(&mut defragger, Message::decode(old[0].encode()).unwrap()),
             None
         );
         for (i, part) in new.iter().enumerate() {
-            let result = defragger.feed(Message::decode(part.encode()).unwrap());
+            let result = feed_test_msg(&mut defragger, Message::decode(part.encode()).unwrap());
             assert_eq!(result.is_some(), i == new.len() - 1);
             if let Some((_, whole)) = result {
                 assert_eq!(&whole[..], &[2; 300][..]);
@@ -1433,6 +1562,7 @@ mod tests {
         let factory = Arc::new(brutal::Factory {
             rate: brutal::Rate::default(),
             initial_cwnd: Some(64),
+            disable_loss_compensation: true,
         });
         let ctrl = factory.build(std::time::Instant::now(), 1350);
         assert_eq!(ctrl.initial_window(), 64 * 1350);
@@ -1474,6 +1604,8 @@ mod tests {
             connection_receive_window: None,
             cwnd: None,
             udp_mtu: None,
+            disable_loss_compensation: false,
+            congestion: None,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         }
     }
@@ -1631,5 +1763,48 @@ mod tests {
         server_ep.close(0u32.into(), b"");
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
         Ok(())
+    }
+
+    #[test]
+    fn zero_len_cid_sessions_start_at_one_congestion_and_cached_target() {
+        use quinn::ConnectionIdGenerator as _;
+
+        // 1. Zero-length client CID generator
+        let mut cid_gen = ZeroLenCidGenerator;
+        assert_eq!(cid_gen.cid_len(), 0);
+        assert!(cid_gen.generate_cid().is_empty());
+        assert!(cid_gen.cid_lifetime().is_none());
+
+        // 2. Sessions::open starts at 1 and skips 0 on wraparound
+        let sessions = Sessions::default();
+        let (tx, _rx) = mpsc::channel(1);
+        assert_eq!(sessions.open(tx.clone()), 1);
+        sessions.next.store(u32::MAX, Ordering::Relaxed);
+        assert_eq!(sessions.open(tx.clone()), u32::MAX);
+        assert_eq!(sessions.open(tx), 1 + 1); // wrapped past 0, skipped already-open 1 -> 2
+
+        // 3. Congestion mode negotiation
+        let mut opts = test_options(
+            vec!["127.0.0.1".parse().unwrap()],
+            443,
+            String::new(),
+            false,
+        );
+        opts.up = Some(10_000_000);
+        assert_eq!(negotiate_brutal_rate(&opts, "auto"), 0);
+        assert_eq!(negotiate_brutal_rate(&opts, "5000000"), 5_000_000);
+        opts.congestion = Some("bbr".into());
+        assert_eq!(negotiate_brutal_rate(&opts, "5000000"), 0);
+        opts.congestion = Some("force-brutal".into());
+        assert_eq!(negotiate_brutal_rate(&opts, "auto"), 10_000_000);
+
+        // 4. Cached UDP target resolution
+        let mut last_addr = Vec::new();
+        let mut last_target = None;
+        let t1 = resolve_cached_target(b"1.1.1.1:53", &mut last_addr, &mut last_target).unwrap();
+        let t2 = resolve_cached_target(b"1.1.1.1:53", &mut last_addr, &mut last_target).unwrap();
+        assert_eq!(t1, t2);
+        let t3 = resolve_cached_target(b"8.8.8.8:53", &mut last_addr, &mut last_target).unwrap();
+        assert_ne!(t1, t3);
     }
 }

@@ -24,8 +24,8 @@ use zeroize::Zeroizing;
 const SESSION_OFFSET: usize = 39;
 const SESSION_LEN: usize = 32;
 /// Client version embedded into the encrypted REALITY SessionId payload.
-/// Matches modern Xray-core (`26.2.6`) so servers with `minClientVer` accept connections.
-const REALITY_CLIENT_VERSION: [u8; 3] = [26, 2, 6];
+/// Matches modern Xray-core (`26.12.22`) so servers with `minClientVer` accept connections.
+const REALITY_CLIENT_VERSION: [u8; 3] = [26, 12, 22];
 /// RFC 8446 §4.1.3 HelloRetryRequest random sentinel.
 const HRR_RANDOM: [u8; 32] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
@@ -703,7 +703,15 @@ pub async fn spider_fallback_with_profile<S>(
     let is_h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
     let _ = tokio::time::timeout(Duration::from_secs(10), async move {
         if is_h2 {
-            let (mut send_req, conn) = h2::client::handshake(tls).await?;
+            // Align H2 SETTINGS with Chromium's HTTP/2 client profile (Xray-core #7674).
+            let mut h2_builder = h2::client::Builder::new();
+            h2_builder
+                .header_table_size(65_536)
+                .enable_push(false)
+                .initial_window_size(6_291_456)
+                .initial_connection_window_size(15_663_105)
+                .max_header_list_size(262_144);
+            let (mut send_req, conn) = h2_builder.handshake::<_, bytes::Bytes>(tls).await?;
             let conn_task = tokio::spawn(async move {
                 let _ = conn.await;
             });

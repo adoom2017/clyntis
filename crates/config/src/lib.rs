@@ -282,6 +282,10 @@ pub struct Proxy {
     pub max_connection_receive_window: Option<u64>,
     #[serde(default)]
     pub disable_mtu_discovery: bool,
+    #[serde(default, alias = "brutalDisableLossCompensation")]
+    pub disable_loss_compensation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub congestion: Option<String>,
     #[serde(default)]
     pub fast_open: bool,
     /// Another proxy (or group) that carries this proxy's own connections;
@@ -1059,6 +1063,14 @@ impl Config {
                             "unsupported packet-encoding"
                         );
                     }
+                    ensure!(
+                        !p.disable_loss_compensation,
+                        "proxies[{index}].disable-loss-compensation is only valid for hysteria2 proxies"
+                    );
+                    ensure!(
+                        p.congestion.is_none(),
+                        "proxies[{index}].congestion is only valid for hysteria2 proxies"
+                    );
                 }
                 ProxyKind::Hysteria2 => {
                     ensure!(
@@ -1163,6 +1175,13 @@ impl Config {
                         ensure!(
                             init <= max,
                             "proxies[{index}].initial-connection-receive-window must not exceed max-connection-receive-window"
+                        );
+                    }
+                    if let Some(congestion) = &p.congestion {
+                        let c = congestion.trim().to_ascii_lowercase();
+                        ensure!(
+                            matches!(c.as_str(), "" | "brutal" | "bbr" | "force-brutal"),
+                            "proxies[{index}].congestion: unsupported value `{congestion}` (expected brutal, bbr, or force-brutal)"
                         );
                     }
                 }
@@ -2185,8 +2204,33 @@ proxies:
     init-stream-receive-window: 100
     init-conn-receive-window: 200
     max-conn-receive-window: 400
+    disable-loss-compensation: true
+    congestion: force-brutal
 "#;
         let alias_cfg = Config::parse(alias_yaml).unwrap();
+        assert!(alias_cfg.proxies[0].disable_loss_compensation);
+        assert_eq!(
+            alias_cfg.proxies[0].congestion.as_deref(),
+            Some("force-brutal")
+        );
+
+        let bbr_yaml = br#"
+proxies:
+  - name: hy2-bbr
+    type: hysteria2
+    server: hy.example.com
+    port: 443
+    password: secret
+    brutalDisableLossCompensation: true
+    congestion: BBR
+"#;
+        let bbr = Config::parse(bbr_yaml).unwrap();
+        assert!(bbr.proxies[0].disable_loss_compensation);
+        assert_eq!(bbr.proxies[0].congestion.as_deref(), Some("BBR"));
+
+        assert!(Config::parse(b"proxies:\n  - {name: h, type: hysteria2, server: a.com, port: 443, password: pw, congestion: reno}\n").is_err());
+        assert!(Config::parse(b"proxies:\n  - {name: v, type: vless, server: a.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, congestion: bbr}\n").is_err());
+        assert!(Config::parse(b"proxies:\n  - {name: v, type: vless, server: a.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, disable-loss-compensation: true}\n").is_err());
         assert_eq!(
             alias_cfg.proxies[0].initial_stream_receive_window,
             Some(100)
