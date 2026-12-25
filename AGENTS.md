@@ -29,15 +29,16 @@ bash scripts/set-version.sh --check
 ## 3. GitHub Actions CI Failure Lessons & Prevention Rules
 
 ### 3.1 macOS Runner Capacity / 15-Minute Acquisition Timeout
-- **Incident (`51716857801`, `51716857741`, `50804015603`, `50804012347`)**: `macos-15` jobs failed after 15m02s with zero steps executed (`steps: []`) and annotation:
-  `The job was not acquired by Runner of type hosted even after multiple attempts` / `Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times`.
-  Simultaneously, Windows, Ubuntu, Android, and iOS jobs all succeeded.
-- **Root Cause**: The `macos-15` hosted pool is congested/rolling into deprecation, and each push to `main` previously spawned **3 concurrent macOS jobs** (`rust.yml` `desktop`, `rust.yml` `ios`, and `desktop.yml` `desktop`).
+- **Incidents**:
+  - `51716857801`, `51716857741`, `50804015603`, `50804012347` (`macos-15`): failed after 15m02s with `steps: []` and annotation `The job was not acquired by Runner of type hosted even after multiple attempts` / `Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times`, while Windows/Ubuntu/Android/iOS succeeded.
+  - `51734657289` vs `51734657373` (`macos-latest` with 2 concurrent macOS jobs): `Desktop App` acquired a `macos-latest` runner after ~10m queue and succeeded in 21m16s, whereas `Rust Checks`'s `desktop (macos-latest)` timed out at 15m02s (`steps: []`) waiting for a second macOS runner.
+- **Root Cause**: The `macos-15` pool is congested/deprecating, and even on `macos-latest` GitHub hosted macOS arm64 capacity currently stalls when a single push requests >1 concurrent macOS runner within the 15-minute acquisition window.
 - **Rules**:
   1. Target `macos-latest` instead of `macos-15` across `.github/workflows/{rust,desktop,release-desktop}.yml`.
-  2. Keep the iOS arm64 FFI check (`check-mobile.sh ios --release`) folded into `rust.yml`'s macOS `desktop` job (with `env -u MACOSX_DEPLOYMENT_TARGET`) instead of spawning a separate macOS runner, limiting each push to **2 macOS runners** and reusing the warm Cargo cache.
-  3. Keep `concurrency` configured on `rust.yml` and `desktop.yml` (canceling stale PR runs while never canceling `main`).
-  4. When CI fails on macOS, always run `gh run view <id>` first to inspect job annotations and `steps: []`. For pure GitHub hosted-runner acquisition timeouts, re-run with `gh run rerun <id> --failed` rather than misdiagnosing code regressions.
+  2. Keep the iOS arm64 FFI check (`check-mobile.sh ios --release`) folded into `rust.yml`'s macOS `desktop` job (with `env -u MACOSX_DEPLOYMENT_TARGET`) instead of spawning a separate macOS runner.
+  3. **Strict 1 macOS runner per push on `main`**: trigger `.github/workflows/desktop.yml` via `workflow_run` after `Rust Checks` succeeds on `main` (instead of parallel `push: branches: [main]`), so `Rust Checks` and `Desktop App` never compete for macOS arm64 capacity at the same time.
+  4. Keep `concurrency` configured on `rust.yml` and `desktop.yml` (canceling stale PR runs while never canceling `main`), and do not `gh run rerun` a failed macOS job while another `main` macOS job is already queued/running.
+  5. When CI fails on macOS, always run `gh run view <id>` first to inspect job annotations and `steps: []`. For pure GitHub hosted-runner acquisition timeouts, re-run with `gh run rerun <id> --failed` once no competing macOS job is active.
 
 ### 3.2 Version Bumps & `--locked --offline` Consistency
 - **Rule**: Never edit version strings by hand. Always use:
