@@ -66,3 +66,9 @@ bash scripts/set-version.sh --check
 ### 3.6 iOS Build & Physical-Device Verification
 - Always pass `--skip-project-generation` to `scripts/build-ios.sh` when building locally so `DEVELOPMENT_TEAM` in `ios/Clyntis.xcodeproj` is preserved.
 - Physical-device XCTests in `ios/Tests/ProfileStoreTests.swift` are opt-in and require `TEST_RUNNER_CLYNTIS_DEVICE_TUN_TEST=1` with `xcodebuild test`.
+
+### 3.7 Tokio `start_paused = true` + Real OS I/O Race
+- **Incident (`51740931930`)**: `packet::tests::hosted_udp_session_expires_quic_faster_than_non_quic` panicked on `macos-latest` at `q_replies.recv().await.unwrap()` (`None`).
+- **Root Cause**: Under `#[tokio::test(start_paused = true)]`, Tokio automatically fast-forwards its simulated clock to the next timer (e.g., `udp_unreplied_idle = 15s`) whenever all tasks are `Pending` waiting on real OS UDP/TCP socket readiness. If the OS loopback I/O hasn't woken up yet, the session times out before the reply arrives.
+- **Rule**: Never combine `#[tokio::test(start_paused = true)]` with real OS `UdpSocket`/`TcpStream` expecting I/O to complete before a simulated timer expires; use in-memory channels, `tokio::io::duplex`, or an in-memory `Datagram` mock instead.
+

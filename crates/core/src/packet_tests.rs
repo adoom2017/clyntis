@@ -1044,6 +1044,35 @@ async fn direct_udp_multiplexes_targets_from_one_source_port_restores_fake_ip_an
 
 #[tokio::test(start_paused = true)]
 async fn hosted_udp_session_expires_quic_faster_than_non_quic() {
+    struct EchoDatagram {
+        tx: mpsc::UnboundedSender<(Target, Vec<u8>)>,
+        rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<(Target, Vec<u8>)>>,
+    }
+    impl EchoDatagram {
+        fn new() -> Arc<Self> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            Arc::new(Self {
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            })
+        }
+    }
+    #[async_trait::async_trait]
+    impl clyntis_protocol::Datagram for EchoDatagram {
+        async fn send(&self, target: &Target, bytes: &[u8]) -> Result<()> {
+            let _ = self.tx.send((target.clone(), bytes.to_vec()));
+            Ok(())
+        }
+        async fn recv(&self) -> Result<(Target, Vec<u8>)> {
+            self.rx
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("echo datagram closed"))
+        }
+    }
+
     BUDGET.set(Some(Budget {
         udp_idle: Duration::from_secs(60),
         udp_quic_idle: Duration::from_secs(30),
@@ -1053,23 +1082,16 @@ async fn hosted_udp_session_expires_quic_faster_than_non_quic() {
         close_above: 0,
         ..Budget::HOSTED
     }));
-    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr = echo.local_addr().unwrap();
-    let echo_task = tokio::spawn(async move {
-        let mut buf = [0u8; 64];
-        while let Ok((n, peer)) = echo.recv_from(&mut buf).await {
-            let _ = echo.send_to(&buf[..n], peer).await;
-        }
-    });
 
     let core = Core::new(
         CoreConfig::default(),
         Arc::new(clyntis_platform::DefaultHooks),
     )
     .unwrap();
-    let target = Target::new(echo_addr.ip().to_string(), echo_addr.port()).unwrap();
-    let quic_session_io = core.datagram(&target).await.unwrap();
-    let voip_session_io = core.datagram(&target).await.unwrap();
+    let quic_target = Target::new("203.0.113.1", 443).unwrap();
+    let voip_target = Target::new("203.0.113.1", 5004).unwrap();
+    let quic_session_io = EchoDatagram::new();
+    let voip_session_io = EchoDatagram::new();
 
     let quic_flow = Flow {
         source: "10.0.0.2:42000".parse().unwrap(),
@@ -1097,7 +1119,7 @@ async fn hosted_udp_session_expires_quic_faster_than_non_quic() {
         quic_flow,
         1,
         quic_session_io,
-        target.clone(),
+        quic_target,
         q_init,
         q_rx,
         q_out,
@@ -1108,7 +1130,7 @@ async fn hosted_udp_session_expires_quic_faster_than_non_quic() {
         voip_flow,
         2,
         voip_session_io,
-        target,
+        voip_target,
         v_init,
         v_rx,
         v_out,
@@ -1139,7 +1161,6 @@ async fn hosted_udp_session_expires_quic_faster_than_non_quic() {
 
     quic_task.await.unwrap().unwrap();
     voip_task.await.unwrap().unwrap();
-    echo_task.abort();
     BUDGET.set(None);
 }
 
