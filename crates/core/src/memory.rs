@@ -96,10 +96,6 @@ pub fn footprint() -> Option<u64> {
 pub fn heap_stats() -> (u64, u64) {
     (0, 0)
 }
-#[cfg(all(not(target_vendor = "apple"), test))]
-pub fn usage() -> Option<Usage> {
-    None
-}
 /// Returns free heap pages to the system; the bytes released.
 #[cfg(not(target_vendor = "apple"))]
 pub fn relieve() -> u64 {
