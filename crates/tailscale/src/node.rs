@@ -1390,6 +1390,7 @@ async fn choose_home(
         derp: &DerpMap,
         skip_region: Option<u32>,
     ) -> Option<u32> {
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
         let mut probes = tokio::task::JoinSet::new();
         for region in derp.regions.values() {
             if region.avoid || region.no_measure_no_home || skip_region == Some(region.region_id) {
@@ -1404,8 +1405,9 @@ async fn choose_home(
             if nodes.is_empty() {
                 continue;
             }
-            let (dialer, id) = (dialer.clone(), region.region_id);
+            let (dialer, id, sem) = (dialer.clone(), region.region_id, sem.clone());
             probes.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
                 for node in nodes.into_iter().take(2) {
                     let started = tokio::time::Instant::now();
                     let port = if node.derp_port == 0 {
@@ -2912,5 +2914,74 @@ mod tests {
         })
         .await
         .expect("MapResponse.PingRequest callback was not invoked");
+    }
+
+    #[tokio::test]
+    async fn choose_home_bounds_concurrent_derp_probes_and_picks_fastest() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ProbeDialer {
+            active: AtomicUsize,
+            max_active: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Dialer for ProbeDialer {
+            async fn connect_tcp(&self, _: &str, _: u16) -> Result<BoxStream> {
+                bail!("unused")
+            }
+            async fn connect_tls(&self, host: &str, _: u16) -> Result<BoxStream> {
+                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(cur, Ordering::SeqCst);
+                let delay_ms = if host == "r3.example" { 5 } else { 30 };
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                let (a, _b) = tokio::io::duplex(64);
+                Ok(Box::new(a))
+            }
+            async fn resolve(&self, _: &str) -> Result<Vec<IpAddr>> {
+                Ok(vec![])
+            }
+            async fn bind_udp(&self) -> Result<tokio::net::UdpSocket> {
+                bail!("unused")
+            }
+            async fn local_ipv4(&self) -> Option<IpAddr> {
+                None
+            }
+        }
+
+        let mut regions = std::collections::BTreeMap::new();
+        for id in 1..=10u32 {
+            regions.insert(
+                id.to_string(),
+                tailcfg::DerpRegion {
+                    region_id: id,
+                    region_code: format!("r{id}"),
+                    avoid: false,
+                    no_measure_no_home: false,
+                    nodes: vec![tailcfg::DerpNode {
+                        name: format!("n{id}"),
+                        host_name: format!("r{id}.example"),
+                        ipv4: String::new(),
+                        ipv6: String::new(),
+                        stun_port: 0,
+                        stun_only: false,
+                        derp_port: 443,
+                    }],
+                },
+            );
+        }
+        let derp = DerpMap { regions };
+        let probe_dialer = Arc::new(ProbeDialer {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+        });
+        let dialer: Arc<dyn Dialer> = probe_dialer.clone();
+        let chosen = choose_home(&dialer, &derp, None).await;
+        assert_eq!(chosen, Some(3));
+        assert!(
+            probe_dialer.max_active.load(Ordering::SeqCst) <= 4,
+            "concurrent probes exceeded 4: {}",
+            probe_dialer.max_active.load(Ordering::SeqCst)
+        );
     }
 }

@@ -19,7 +19,21 @@ use std::{
 const MODULE_LIMIT: usize = 2 << 20;
 const HOSTED_MOCK_LIMIT: usize = 2 << 20;
 const HOSTED_LIMIT: usize = 16 * 1024 * 1024;
+const HOSTED_GEO_LIMIT: usize = 32 * 1024 * 1024;
 const LIMIT: usize = 128 * 1024 * 1024;
+
+#[derive(Debug)]
+struct ResourceSizeLimit;
+impl std::fmt::Display for ResourceSizeLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("resource exceeds size limit")
+    }
+}
+impl std::error::Error for ResourceSizeLimit {}
+
+const fn hosted_geo_limit(hosted: bool) -> usize {
+    if hosted { HOSTED_GEO_LIMIT } else { LIMIT }
+}
 
 const fn rewrite_mock_limit(hosted: bool) -> usize {
     if hosted { HOSTED_MOCK_LIMIT } else { LIMIT }
@@ -359,6 +373,10 @@ impl Resources {
             proxy: proxy.as_ref().map(|(core, name)| (*core, name.as_str())),
             download: mode != LoadMode::Cached,
         };
+        let geo_fetch = Fetch {
+            limit: hosted_geo_limit(config.internal_host_packet_io),
+            ..fetch
+        };
         let refresh = refresh && fetch.download;
         // Unchanged geo data shares its compiled sets with the live snapshot.
         let geo_refresh = refresh;
@@ -388,7 +406,14 @@ impl Resources {
                         &mut staged,
                     )
                     .await?;
-                    let stamp = Stamp::of(&data)?;
+                    let stamp = if mode != LoadMode::Cached {
+                        let data_for_stamp = data.clone();
+                        tokio::task::spawn_blocking(move || Stamp::of(&data_for_stamp))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("rule provider hash task failed: {e}"))??
+                    } else {
+                        Stamp::of(&data)?
+                    };
                     let source = ProviderSource {
                         behavior: p.behavior.clone(),
                         format: p.format.clone(),
@@ -457,12 +482,17 @@ impl Resources {
                 } else {
                     &config.geox_url.mmdb
                 };
+                let geoip_fetch = if config.geodata_mode {
+                    &geo_fetch
+                } else {
+                    &fetch
+                };
                 let data = asset(
                     &path,
                     url,
                     geo_interval(config),
                     geo_refresh,
-                    &fetch,
+                    geoip_fetch,
                     &mut staged,
                 )
                 .await?;
@@ -522,7 +552,7 @@ impl Resources {
                     &config.geox_url.geosite,
                     geo_interval(config),
                     geo_refresh,
-                    &fetch,
+                    &geo_fetch,
                     &mut staged,
                 )
                 .await?;
@@ -944,11 +974,24 @@ async fn adblock(
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         }
         .map(|d| d.as_secs());
-        let committed = data.and_then(|data| {
-            let stamp = Stamp::of(&data)?;
-            staged.commit()?;
-            Ok((path, stamp))
-        });
+        let committed = match data {
+            Ok(data) => {
+                let stamp_result = if mode != LoadMode::Cached {
+                    let data_for_stamp = data.clone();
+                    tokio::task::spawn_blocking(move || Stamp::of(&data_for_stamp))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("adblock hash task failed: {e}"))
+                        .and_then(|r| r)
+                } else {
+                    Stamp::of(&data)
+                };
+                stamp_result.and_then(|stamp| {
+                    staged.commit()?;
+                    Ok((path, stamp))
+                })
+            }
+            Err(error) => Err(error),
+        };
         let stamp = committed.as_ref().ok().map(|(_, stamp)| *stamp);
         sources.push(ListSource {
             list: list.clone(),
@@ -1928,7 +1971,9 @@ async fn asset(
     let remote = interval.is_some() && !url.is_empty();
     let refresh_cache = refresh && (expired(meta.as_ref(), interval) || (oversized && remote));
     if meta.is_some() && !refresh_cache {
-        ensure!(!oversized, "resource exceeds size limit");
+        if oversized {
+            return Err(ResourceSizeLimit.into());
+        }
         return Ok(path.into());
     }
     ensure!(remote, "local routing resource is missing");
@@ -1956,25 +2001,33 @@ async fn asset(
     )
     .await;
     if let (Err(error), Some((_, name))) = (&result, fetch.proxy) {
-        tracing::warn!(
-            error = %format!("{error:#}"),
-            proxy = name,
-            "routing resource download through the proxy failed; retrying directly"
-        );
-        use std::io::Seek;
-        file.set_len(0)?;
-        file.rewind()?;
-        result = download_conditional(
-            url,
-            fetch.resolver,
-            fetch.hooks,
-            None,
-            TIMEOUTS,
-            fetch.limit,
-            condition.as_ref(),
-            &mut file,
-        )
-        .await;
+        if error.downcast_ref::<ResourceSizeLimit>().is_some() {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                proxy = name,
+                "routing resource download through the proxy exceeded size limit; skipping direct retry"
+            );
+        } else {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                proxy = name,
+                "routing resource download through the proxy failed; retrying directly"
+            );
+            use std::io::Seek;
+            file.set_len(0)?;
+            file.rewind()?;
+            result = download_conditional(
+                url,
+                fetch.resolver,
+                fetch.hooks,
+                None,
+                TIMEOUTS,
+                fetch.limit,
+                condition.as_ref(),
+                &mut file,
+            )
+            .await;
+        }
     }
     let result = result
         .and_then(|outcome| {
@@ -2469,7 +2522,8 @@ async fn download_conditional(
             }
             ensure!(
                 response.status().is_success(),
-                "resource HTTP request failed"
+                "resource HTTP request failed (HTTP {})",
+                response.status()
             );
             let meta = HttpCacheMeta {
                 etag: response
@@ -2498,10 +2552,9 @@ async fn download_conditional(
                 let Some(frame) = frame else { break };
                 let frame = frame.map_err(|_| anyhow::anyhow!("resource body failed"))?;
                 if let Some(chunk) = frame.data_ref() {
-                    ensure!(
-                        received + chunk.len() <= limit,
-                        "resource exceeds size limit"
-                    );
+                    if received + chunk.len() > limit {
+                        return Err(ResourceSizeLimit.into());
+                    }
                     sink.write_all(chunk)?;
                     received += chunk.len();
                 }
@@ -5572,6 +5625,155 @@ rules:
         let resources = core.resources.read().unwrap().clone();
         assert!(resources.adblock.is_some());
         assert_eq!(core.policy.read().unwrap().rules.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hosted_geo_limit_allows_32_mib_streamed_geo_while_keeping_16_mib_default() {
+        assert_eq!(HOSTED_LIMIT, 16 * 1024 * 1024);
+        assert_eq!(HOSTED_GEO_LIMIT, 32 * 1024 * 1024);
+        assert_eq!(hosted_geo_limit(true), 32 * 1024 * 1024);
+        assert_eq!(hosted_geo_limit(false), 128 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn download_conditional_reports_http_status_code_on_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+
+        let resolver = crate::dns::Resolver::new(
+            clyntis_config::Dns::default(),
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        let hooks: clyntis_platform::Hooks = Arc::new(clyntis_platform::DefaultHooks);
+        let url = format!("http://{addr}/missing.list");
+        let mut sink = Vec::new();
+        let Err(err) = download_conditional(
+            &url, &resolver, &hooks, None, TIMEOUTS, 1024, None, &mut sink,
+        )
+        .await
+        else {
+            panic!("expected HTTP 404 error");
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("resource HTTP request failed (HTTP 404"),
+            "unexpected error message: {msg}"
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn asset_skips_direct_retry_when_proxy_exceeds_size_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("meta-asset-limit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Direct server should never be contacted when proxy fails with ResourceSizeLimit.
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_srv = direct_hits.clone();
+        let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let direct_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = direct_listener.accept().await {
+                direct_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        // Proxy server: a minimal socks-like/unused? Instead, use a Core with an unreachable proxy?
+        // No, we need the proxy download itself to return ResourceSizeLimit!
+        // We can test with a local VLESS/direct? Even simpler: configure a Core whose proxy is a
+        // mock TCP listener? No, Core::dial supports VLESS/Hysteria2/Tailscale.
+        // Wait: if `via` is `None`? No, we need `fetch.proxy = Some(...)`.
+        // Let's use `Core::new` with a `MATCH,Proxy`? Wait: if `Proxy` is a VLESS TCP proxy without TLS
+        // (plain TCP, flow: "", network: tcp), a mock TCP server can accept the VLESS v0 header
+        // and reply with `[0, 0]` + HTTP 200 + 2048-byte body!
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut socket, _) = proxy_listener.accept().await.unwrap();
+            // Read VLESS request header (version 1 + uuid 16 + addons 1 + cmd 1 + port 2 + atype 1 + ip 4 = 26 bytes)
+            let mut hdr = [0u8; 64];
+            let _ = socket.read(&mut hdr).await.unwrap();
+            // Read HTTP GET request
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await.unwrap();
+            // Send VLESS response header [0, 0] + HTTP 200 with 2048 bytes (exceeding limit=512).
+            let body = vec![b'a'; 2048];
+            let mut resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            let mut wire = vec![0u8, 0u8];
+            wire.append(&mut resp);
+            wire.extend_from_slice(&body);
+            let _ = socket.write_all(&wire).await;
+        });
+
+        let yaml = format!(
+            "proxies:\n  - {{name: P, type: vless, server: 127.0.0.1, port: {}, uuid: 11111111-1111-1111-1111-111111111111}}\nrules:\n  - MATCH,P\n",
+            proxy_addr.port()
+        );
+        let mut cfg = Config::parse(yaml.as_bytes()).unwrap();
+        cfg.directory = dir.clone();
+        let core = crate::Core::new(cfg, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        let resolver = crate::dns::Resolver::new(
+            clyntis_config::Dns::default(),
+            Arc::new(clyntis_platform::DefaultHooks),
+        );
+        let hooks: clyntis_platform::Hooks = Arc::new(clyntis_platform::DefaultHooks);
+        let fetch = Fetch {
+            resolver: &resolver,
+            hooks: &hooks,
+            proxy: Some((&core, "P")),
+            download: true,
+            limit: 512,
+        };
+        let mut staged = Staged::default();
+        let url = format!("http://{direct_addr}/big.dat");
+        let err = asset(
+            &dir.join("big.dat"),
+            &url,
+            Some(3600),
+            true,
+            &fetch,
+            &mut staged,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("resource exceeds size limit"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            0,
+            "must not retry directly after ResourceSizeLimit"
+        );
+        direct_task.abort();
+        proxy_task.abort();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

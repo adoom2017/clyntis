@@ -2,6 +2,7 @@
 //! ~50 MiB iOS Network Extension limit. Elsewhere nothing is measured.
 
 /// Footprint and heap figures, in bytes.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
     pub footprint: u64,
@@ -13,6 +14,7 @@ pub struct Usage {
 
 #[cfg(target_vendor = "apple")]
 mod apple {
+    #[cfg(test)]
     use super::Usage;
 
     /// `task_vm_info` up to `phys_footprint` (TASK_VM_INFO_REV1_COUNT); the
@@ -35,7 +37,7 @@ mod apple {
         ) -> libc::size_t;
     }
 
-    pub fn usage() -> Option<Usage> {
+    pub fn footprint() -> Option<u64> {
         let mut info = TaskVmInfo::default();
         let mut count = (size_of::<TaskVmInfo>() / size_of::<libc::natural_t>())
             as libc::mach_msg_type_number_t;
@@ -49,9 +51,10 @@ mod apple {
                 &mut count,
             )
         };
-        if result != libc::KERN_SUCCESS {
-            return None;
-        }
+        (result == libc::KERN_SUCCESS).then_some(info.phys_footprint)
+    }
+
+    pub fn heap_stats() -> (u64, u64) {
         let mut heap = libc::malloc_statistics_t {
             blocks_in_use: 0,
             size_in_use: 0,
@@ -60,10 +63,17 @@ mod apple {
         };
         // SAFETY: a null zone asks for the totals of every zone.
         unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &mut heap) };
+        (heap.size_in_use as u64, heap.size_allocated as u64)
+    }
+
+    #[cfg(test)]
+    pub fn usage() -> Option<Usage> {
+        let footprint = footprint()?;
+        let (heap_used, heap_reserved) = heap_stats();
         Some(Usage {
-            footprint: info.phys_footprint,
-            heap_used: heap.size_in_use as u64,
-            heap_reserved: heap.size_allocated as u64,
+            footprint,
+            heap_used,
+            heap_reserved,
         })
     }
 
@@ -73,10 +83,20 @@ mod apple {
     }
 }
 
+#[cfg(all(target_vendor = "apple", test))]
+pub use apple::usage;
 #[cfg(target_vendor = "apple")]
-pub use apple::{relieve, usage};
+pub use apple::{footprint, heap_stats, relieve};
 
 #[cfg(not(target_vendor = "apple"))]
+pub fn footprint() -> Option<u64> {
+    None
+}
+#[cfg(not(target_vendor = "apple"))]
+pub fn heap_stats() -> (u64, u64) {
+    (0, 0)
+}
+#[cfg(all(not(target_vendor = "apple"), test))]
 pub fn usage() -> Option<Usage> {
     None
 }
@@ -93,6 +113,7 @@ mod tests {
     #[test]
     #[cfg(target_vendor = "apple")]
     fn measures_this_process() {
+        assert!(super::footprint().unwrap() > 0);
         let usage = super::usage().unwrap();
         assert!(usage.footprint > 0 && usage.heap_reserved >= usage.heap_used);
         let _ = super::relieve();

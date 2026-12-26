@@ -1103,7 +1103,7 @@ private final class TunnelWatchdog {
     private let lock = NSLock()
     private var operation = "starting"
     private var operationSince = TunnelWatchdog.uptime()
-    private var answered = TunnelWatchdog.uptime()
+    private var pingSentAt: TimeInterval?
     private var reported: TimeInterval?
     private var timer: DispatchSourceTimer?
     private var coreHandle: UInt64?
@@ -1151,7 +1151,7 @@ private final class TunnelWatchdog {
             lastHeartbeatOperation = ""
             lastHeartbeatBlocked = -1
             lock.lock()
-            answered = Self.uptime()
+            pingSentAt = nil
             reported = nil
             lock.unlock()
             let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -1181,21 +1181,27 @@ private final class TunnelWatchdog {
     }
 
     private func tick(_ tunnelQueue: DispatchQueue) {
-        tunnelQueue.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            self.answered = Self.uptime()
-            self.lock.unlock()
-        }
         let now = Self.uptime()
         lock.lock()
-        let blocked = now - answered
+        let blocked = pingSentAt.map { now - $0 } ?? 0
+        let shouldPing = pingSentAt == nil
+        if shouldPing {
+            pingSentAt = now
+        }
         let operation = self.operation
         let busy = now - operationSince
         let report = blocked > 10 && reported.map { now - $0 >= 30 } ?? true
         if report { reported = now }
         if blocked <= 10 { reported = nil }
         lock.unlock()
+        if shouldPing {
+            tunnelQueue.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.pingSentAt = nil
+                self.lock.unlock()
+            }
+        }
         let footprint = String(format: "%.1f", Diagnostics.footprintMiB())
         if report {
             let progress = coreHandle.map { " " + coreProgress($0) } ?? ""

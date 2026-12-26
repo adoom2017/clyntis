@@ -296,15 +296,7 @@ impl Guard {
     }
     /// Samples memory and acts on it. Returns whether every connection was
     /// closed, so the loop releases its packet flows too.
-    fn check(
-        &mut self,
-        core: &Core,
-        usage: Option<memory::Usage>,
-        load: impl FnOnce() -> Load,
-    ) -> bool {
-        self.check_at(core, usage, Instant::now(), load)
-    }
-
+    #[cfg(test)]
     fn check_at(
         &mut self,
         core: &Core,
@@ -312,18 +304,33 @@ impl Guard {
         now: Instant,
         load: impl FnOnce() -> Load,
     ) -> bool {
+        let (footprint, heap_used, heap_reserved) = match usage {
+            Some(u) => (Some(u.footprint), u.heap_used, u.heap_reserved),
+            None => (None, 0, 0),
+        };
+        self.check_footprint(core, footprint, now, || (heap_used, heap_reserved), load)
+    }
+
+    fn check_footprint(
+        &mut self,
+        core: &Core,
+        footprint: Option<u64>,
+        now: Instant,
+        heap: impl FnOnce() -> (u64, u64),
+        load: impl FnOnce() -> Load,
+    ) -> bool {
         self.sampled = now;
         self.reconnect_slots = 0;
-        let Some(usage) = usage else {
+        let Some(footprint) = footprint else {
             return false;
         };
         let mib = |bytes: u64| format!("{:.1}", bytes as f64 / MIB as f64);
         let elapsed_since = |at: Option<Instant>, period: u64| {
             at.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(period))
         };
-        let decision = self.decide(usage.footprint, now);
+        let decision = self.decide(footprint, now);
         if self.shedding
-            && usage.footprint < self.budget.close_above.saturating_sub(MIB)
+            && footprint < self.budget.close_above.saturating_sub(MIB)
             && self
                 .closed
                 .is_none_or(|at| now.saturating_duration_since(at) >= CLOSE_COOLDOWN)
@@ -331,11 +338,11 @@ impl Guard {
             self.reconnect_slots = RECONNECTS_PER_SAMPLE;
         }
         let inspection_paused = self.inspection_paused;
-        if self.shedding || usage.footprint >= INSPECTION_PAUSE_ABOVE {
+        if self.shedding || footprint >= INSPECTION_PAUSE_ABOVE {
             self.inspection_paused = true;
             self.inspection_recovering = None;
         } else if inspection_paused {
-            if usage.footprint < INSPECTION_PAUSE_ABOVE - RECOVER_MARGIN {
+            if footprint < INSPECTION_PAUSE_ABOVE - RECOVER_MARGIN {
                 let since = *self.inspection_recovering.get_or_insert(now);
                 if now.saturating_duration_since(since) >= INSPECTION_RECOVERY {
                     self.inspection_paused = false;
@@ -350,7 +357,7 @@ impl Guard {
             core.mitm.set_memory_limited(self.inspection_paused);
             if self.inspection_paused {
                 tracing::warn!(
-                    footprint_mib = mib(usage.footprint),
+                    footprint_mib = mib(footprint),
                     "memory rising; paused new HTTPS inspection"
                 );
             } else {
@@ -363,7 +370,7 @@ impl Guard {
                 self.relieved = Some(now);
                 relieved_now = true;
                 tracing::warn!(
-                    footprint_mib = mib(usage.footprint),
+                    footprint_mib = mib(footprint),
                     released_kib = released / 1024,
                     times = self.counts.refusing,
                     "memory high; limiting new connections"
@@ -372,7 +379,7 @@ impl Guard {
             Some(false) => {
                 self.relieved = None;
                 tracing::warn!(
-                    footprint_mib = mib(usage.footprint),
+                    footprint_mib = mib(footprint),
                     times_refusing = self.counts.refusing,
                     times_closed = self.counts.closed,
                     "memory recovered; accepting new connections"
@@ -388,7 +395,7 @@ impl Guard {
             if closed > 0 || released >= MIB || elapsed_since(self.closed_logged, 60) {
                 self.closed_logged = Some(now);
                 tracing::warn!(
-                    footprint_mib = mib(usage.footprint),
+                    footprint_mib = mib(footprint),
                     closed,
                     released_kib = released / 1024,
                     times = self.counts.closed,
@@ -411,7 +418,7 @@ impl Guard {
             self.relieved = Some(now);
             if released >= MIB {
                 tracing::info!(
-                    footprint_mib = mib(usage.footprint),
+                    footprint_mib = mib(footprint),
                     released_kib = released / 1024,
                     "memory relief reclaimed free pages"
                 );
@@ -420,18 +427,19 @@ impl Guard {
         if !self.inspection_paused && !self.shedding {
             self.relieved = None;
         }
-        let moved = usage.footprint.abs_diff(self.logged_footprint) >= MIB;
-        if usage.footprint >= self.budget.trace_above
+        let moved = footprint.abs_diff(self.logged_footprint) >= MIB;
+        if footprint >= self.budget.trace_above
             && elapsed_since(self.logged, 1)
             && (moved || elapsed_since(self.logged, 30))
         {
             self.logged = Some(now);
-            self.logged_footprint = usage.footprint;
+            self.logged_footprint = footprint;
+            let (heap_used, heap_reserved) = heap();
             let load = load();
             tracing::warn!(
-                footprint_mib = mib(usage.footprint),
-                heap_used_mib = mib(usage.heap_used),
-                heap_reserved_mib = mib(usage.heap_reserved),
+                footprint_mib = mib(footprint),
+                heap_used_mib = mib(heap_used),
+                heap_reserved_mib = mib(heap_reserved),
                 https_inspections = core.mitm.active_inspections(),
                 captured_body_kib = core.requests.captured_bytes() / 1024,
                 connections = core.connection_count(),
@@ -2393,13 +2401,20 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
         }
         if guard.due() {
             let was_shedding = guard.shedding;
-            let closed = guard.check(&core, memory::usage(), || Load {
-                tcp_flows: tcp_flows.len() + system_tcp.as_ref().map_or(0, |s| s.active_count()),
-                udp_flows: udp.flows.len() + direct_udp.destination_count(),
-                udp_ports: direct_udp.port_count(),
-                queued_packets: device.incoming.len(),
-                tasks: tasks.len(),
-            });
+            let closed = guard.check_footprint(
+                &core,
+                memory::footprint(),
+                Instant::now(),
+                memory::heap_stats,
+                || Load {
+                    tcp_flows: tcp_flows.len()
+                        + system_tcp.as_ref().map_or(0, |s| s.active_count()),
+                    udp_flows: udp.flows.len() + direct_udp.destination_count(),
+                    udp_ports: direct_udp.port_count(),
+                    queued_packets: device.incoming.len(),
+                    tasks: tasks.len(),
+                },
+            );
             if !closed && guard.shedding && !was_shedding {
                 let now_instant = Instant::now();
                 let stale = udp.purge_stale(now_instant, Duration::from_secs(10))
@@ -2476,7 +2491,9 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     if let Some(sys) = system_tcp.as_mut() {
                         sys.session_finished(ipv6, nat_port, generation, Instant::now());
                     }
-                    if let Err(error) = result {
+                    if let Err(error) = result
+                        && error.downcast_ref::<crate::Rejected>().is_none()
+                    {
                         tracing::debug!(source = %flow.source, target = %flow.target, %error, "TUN TCP session failed");
                         tcp_failed += 1;
                         last_tcp_error = Some(format!("{}: {error:#}", flow.target));
@@ -2490,9 +2507,11 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     if flow.tcp {
                         tcp_active = true;
                         if let Err(error) = result {
-                            tracing::debug!(source = %flow.source, target = %flow.target, %error, "TUN TCP session failed");
-                            tcp_failed += 1;
-                            last_tcp_error = Some(format!("{}: {error:#}", flow.target));
+                            if error.downcast_ref::<crate::Rejected>().is_none() {
+                                tracing::debug!(source = %flow.source, target = %flow.target, %error, "TUN TCP session failed");
+                                tcp_failed += 1;
+                                last_tcp_error = Some(format!("{}: {error:#}", flow.target));
+                            }
                             if let Some(stack) = smoltcp.as_mut()
                                 && let Some(state) = tcp_flows.get_mut(&flow)
                             {
@@ -2833,7 +2852,10 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
         }
     }
     tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
     Ok(())
 }
 
@@ -3208,6 +3230,61 @@ mod guard_tests {
         assert!(!guard.shedding);
         assert!(!guard.refuses_new_tcp());
         assert!(!guard.refuses_new_udp());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_footprint_skips_heap_stats_below_trace_threshold() {
+        let dir = std::env::temp_dir().join(format!("meta-guard-heap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = clyntis_config::Config::parse(
+            b"proxies:\n  - {name: P, type: vless, server: 1.2.3.4, port: 443, uuid: 11111111-1111-1111-1111-111111111111}\nrules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        config.directory = dir.clone();
+        let core = crate::Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        let empty_load = || Load {
+            tcp_flows: 0,
+            udp_flows: 0,
+            udp_ports: 0,
+            queued_packets: 0,
+            tasks: 0,
+        };
+        let budget = Budget::HOSTED;
+        let mut guard = Guard::new(budget);
+        let t0 = Instant::now();
+        let mut heap_calls = 0usize;
+
+        assert!(!guard.check_footprint(
+            &core,
+            Some(14 * MIB),
+            t0,
+            || {
+                heap_calls += 1;
+                (0, 0)
+            },
+            empty_load,
+        ));
+        assert_eq!(
+            heap_calls, 0,
+            "heap stats must not be sampled below trace_above"
+        );
+
+        assert!(!guard.check_footprint(
+            &core,
+            Some(budget.trace_above),
+            t0 + Duration::from_secs(2),
+            || {
+                heap_calls += 1;
+                (budget.trace_above, budget.trace_above)
+            },
+            empty_load,
+        ));
+        assert_eq!(
+            heap_calls, 1,
+            "heap stats should be sampled when logging memory load"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -501,7 +501,7 @@ pub(crate) struct Handle {
 
 fn build_runtime(is_ios: bool) -> Result<tokio::runtime::Runtime> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.worker_threads(2).enable_all();
+    builder.worker_threads(3).enable_all();
     if is_ios {
         // Cap blocking-pool stack spikes in the ~50 MiB iOS PacketTunnel extension.
         builder
@@ -573,7 +573,7 @@ impl Handle {
                 let net_core = owner.clone();
                 let net_updates = network_updates.clone();
                 let net_progress = worker_progress.clone();
-                let network_task = tokio::spawn(async move {
+                let mut network_task = tokio::spawn(async move {
                     loop {
                         tokio::select! {
                             biased;
@@ -652,11 +652,19 @@ impl Handle {
                     }
                 }
                 owner.stop.cancel();
-                let _ = network_task.await;
-                if let Some(running) = running { running.shutdown().await; }
+                if tokio::time::timeout(Duration::from_millis(300), &mut network_task)
+                    .await
+                    .is_err()
+                {
+                    network_task.abort();
+                }
+                if let Some(running) = running {
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(1500), running.shutdown()).await;
+                }
             });
-                // Runtime drop joins workers: no callback survives stop/destroy.
-                drop(runtime);
+                // Bound runtime teardown so a wedged blocking/worker task cannot block shutdown_bounded.
+                runtime.shutdown_timeout(Duration::from_millis(500));
                 let _ = done_tx.send(());
             })?;
         Ok(Self {
@@ -1014,5 +1022,19 @@ mod wake_tests {
             .unwrap();
         assert!(big_batch.iter().all(Option::is_none));
         assert_eq!(consumer.await.unwrap(), vec![10, 11, 12, 13, 14, 15]);
+    }
+
+    #[test]
+    fn handle_shutdown_bounded_completes_within_timeout() {
+        let yaml = b"mixed-port: 0\nlog-level: info\nmode: rule\nproxies:\n  - {name: P1, type: vless, server: 1.2.3.4, port: 443, uuid: 11111111-1111-1111-1111-111111111111}\nproxy-groups:\n  - {name: Auto, type: select, proxies: [P1, DIRECT]}\nrules:\n  - MATCH,Auto\n";
+        let config = clyntis_config::Config::parse(yaml).unwrap();
+        let handle = Handle::new(999_001, config, HostHooks::default()).unwrap();
+        handle.start().unwrap();
+        let started = Instant::now();
+        let joined = handle
+            .shutdown_bounded(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert!(joined, "shutdown_bounded should join cleanly");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

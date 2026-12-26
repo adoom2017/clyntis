@@ -573,8 +573,11 @@ impl Running {
         Ok(())
     }
     pub async fn shutdown(mut self) {
-        if self.core.save_profile_async().await.is_err() {
-            tracing::warn!("cannot save profile");
+        match tokio::time::timeout(Duration::from_millis(500), self.core.save_profile_async()).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => tracing::warn!("cannot save profile"),
+            Err(_) => tracing::warn!("timed out saving profile during shutdown"),
         }
         self.core.stop.cancel();
         // Closes the Hysteria2 connections once their streams are gone.
@@ -583,7 +586,10 @@ impl Running {
         clyntis_protocol::grpc::reset_pool();
         self.tasks.abort_all();
         self.system_dns_tasks.abort_all();
-        while self.tasks.join_next().await.is_some() {}
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while self.tasks.join_next().await.is_some() {}
+        })
+        .await;
         *self.core.lifecycle.lock().unwrap() = false;
     }
 }
