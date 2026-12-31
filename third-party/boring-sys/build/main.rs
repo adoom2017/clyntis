@@ -478,6 +478,14 @@ fn get_extra_clang_args_for_bindgen(config: &Config) -> Vec<String> {
     params
 }
 
+struct TempGitDirGuard(PathBuf);
+
+impl Drop for TempGitDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 // Patch progress is routine, so it goes to build-script stderr (visible with
 // `cargo build -vv`) instead of `cargo:warning`, which flags it on every build.
 fn ensure_patches_applied(config: &Config) -> io::Result<()> {
@@ -505,10 +513,15 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
 
     lock_file.lock()?;
 
-    // NOTE: init git in the copied files, so we can apply patches
-    if !has_git {
+    // NOTE: init git in the copied files, so we can apply patches, then remove
+    // the temporary .git directory once patching finishes (or fails).
+    let _temp_git_guard = if !has_git {
+        let guard = TempGitDirGuard(src_path.join(".git"));
         run_command(Command::new("git").arg("init").current_dir(src_path))?;
-    }
+        Some(guard)
+    } else {
+        None
+    };
 
     if config.features.allow_crl_extensions_bad_version {
         eprintln!(
@@ -752,6 +765,22 @@ fn configure_windows_libclang() {
 #[cfg(not(windows))]
 fn configure_windows_libclang() {}
 
+fn cleanup_copied_boringssl_source(config: &Config) {
+    if config.env.source_path.is_some() {
+        return;
+    }
+
+    let copied_src = config.out_dir.join("boringssl");
+    if copied_src.exists() {
+        if let Err(err) = fs::remove_dir_all(&copied_src) {
+            println!(
+                "cargo:warning=failed to remove temporary boringssl source dir {}: {err}",
+                copied_src.display()
+            );
+        }
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     configure_windows_libclang();
     let config = Config::from_env()?;
@@ -764,6 +793,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         install_artifacts(&config, install_dir)
             .map_err(|e| format!("install artifacts failed: {e}"))?;
     }
+    cleanup_copied_boringssl_source(&config);
     Ok(())
 }
 
