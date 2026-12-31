@@ -65,6 +65,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var observedNetwork: NetworkSnapshot?
     private var observedPath: Network.NWPath?
     private var networkReportID: UUID?
+    private var networkChangeGeneration: UInt64 = 0
     private var pendingReconnect = false
     private var pendingNetwork: DispatchWorkItem?
     private var ignoredPathUpdates = 0
@@ -279,6 +280,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         observedNetwork = nil
         observedPath = nil
         networkReportID = nil
+        networkChangeGeneration = 0
         pendingReconnect = false
         ignoredPathUpdates = 0
         resetStall()
@@ -549,41 +551,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private static let pathSettleDelay: DispatchTimeInterval = .seconds(1)
+    private static let pathSettleDelay: DispatchTimeInterval = .milliseconds(500)
 
     /// Tells the core about a settled path only when sockets bound to the old
-    /// one may no longer work. NWPathMonitor also reports updates that change
-    /// none of that (IPv6 temporary address rotation, DNS or cost changes,
-    /// every ~25 s on some Wi-Fi networks); each closed every connection,
-    /// re-tested url-test groups and reconnected Tailscale's DERP relay.
+    /// primary interface may no longer work. NWPathMonitor also emits updates
+    /// for secondary interfaces (e.g. background Wi-Fi association while cellular
+    /// stays primary), IPv6 temporary address rotation, DNS or cost changes;
+    /// reconnecting on those tore down healthy active streams.
     private func pathSettled(_ path: Network.NWPath) {
         guard core != nil, receivedInitialPath else { return }
         watchdog.begin("network change")
         defer { watchdog.end() }
         let snapshot = NetworkSnapshot(path)
-        let changes = observedNetwork.map { snapshot.changes(from: $0) } ?? ["initial"]
-        guard !changes.isEmpty else {
+        let change = observedNetwork.map { snapshot.changes(from: $0) }
+            ?? NetworkSnapshot.Change(reasons: ["initial"], needsReconnect: true)
+        guard !change.reasons.isEmpty else {
             ignoredPathUpdates += 1
             return
         }
+        networkChangeGeneration &+= 1
+        let generation = networkChangeGeneration
+        pendingReconnect = pendingReconnect || change.needsReconnect
         observedNetwork = snapshot
         observedPath = path
-        let line = "network changed: \(changes.joined(separator: ", ")) (\(ignoredPathUpdates) unchanged updates ignored) \(snapshot)"
+        let line = "network changed: \(change.reasons.joined(separator: ", ")) "
+            + "(reconnect=\(change.needsReconnect), \(ignoredPathUpdates) unchanged updates ignored) \(snapshot)"
         // Nothing gets through while iOS reports the network unusable.
         if snapshot.usable { log.info(line) } else { log.warning(line) }
         ignoredPathUpdates = 0
         if snapshot.usable { endStall() } else { beginStall() }
-        reportNetwork(path, snapshot: snapshot, reconnect: true)
         let ipv6 = profileIPv6 && path.supportsIPv6
-        guard let routed = routesIPv6, routed != ipv6 else { return }
-        let epoch = self.epoch
-        applySettings(ipv6: ipv6) { error in
-            guard self.epoch == epoch, self.core != nil else { return }
-            if let error {
-                log.error("network settings update failed: \(Diagnostics.describe(error))")
-            } else {
-                log.info("IPv6 \(ipv6 ? "now routed through the tunnel" : "left on the device network") after network change")
+        if let routed = routesIPv6, routed != ipv6 {
+            let epoch = self.epoch
+            applySettings(ipv6: ipv6) { error in
+                guard self.epoch == epoch, self.core != nil else { return }
+                if let error {
+                    log.error("network settings update failed: \(Diagnostics.describe(error))")
+                } else {
+                    log.info("IPv6 \(ipv6 ? "now routed through the tunnel" : "left on the device network") after network change")
+                }
+                if self.networkChangeGeneration == generation {
+                    self.reportNetwork(path, snapshot: snapshot, reconnect: false)
+                }
             }
+        } else {
+            reportNetwork(path, snapshot: snapshot, reconnect: false)
         }
     }
 
@@ -609,7 +621,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return succeeded
         }
 
-        guard path.usesInterfaceType(.wifi) else {
+        guard snapshot.primaryKind == "wifi" else {
             if submit(nil, pendingReconnect) {
                 pendingReconnect = false
             }
@@ -977,17 +989,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 }
 
 /// What a network change must alter before sockets need rebinding: status,
-/// the usable interfaces in preference order, their gateways, IPv4/IPv6
-/// reachability and the interfaces' IPv4 addresses (an address can change on
-/// the same interface and gateway). IPv6 addresses are left out: temporary
-/// ones rotate without breaking anything.
+/// the primary physical interface, its IPv4 gateways, IPv4 reachability, and
+/// the primary interface's IPv4 addresses. Secondary interfaces and temporary
+/// IPv6 address rotations are left out so background interface bring-up does
+/// not tear down active streams on the primary interface.
 private struct NetworkSnapshot: Equatable, CustomStringConvertible {
+    struct Change {
+        let reasons: [String]
+        let needsReconnect: Bool
+    }
+
     let status: String
+    let primaryInterface: String?
+    let primaryKind: String?
     let interfaces: [String]
     let gateways: [String]
+    let ipv4Gateways: [String]
     let ipv4: Bool
     let ipv6: Bool
     let addresses: [String]
+    let ipv6Addresses: [String]
 
     init(_ path: Network.NWPath) {
         // iOS says why a path is unusable: cellular data turned off for the
@@ -998,35 +1019,9 @@ private struct NetworkSnapshot: Equatable, CustomStringConvertible {
         // repeat an interface; only distinct physical ones matter.
         var seen = Set<String>()
         let physical = path.availableInterfaces.filter { $0.type != .other && seen.insert($0.name).inserted }
-        interfaces = physical.map { "\($0.name)(\(Self.kind($0.type)))" }
-        gateways = path.gateways.map { "\($0)" }.sorted()
-        ipv4 = path.supportsIPv4
-        ipv6 = path.supportsIPv6
-        addresses = Self.ipv4Addresses(on: Set(physical.map(\.name)))
-    }
-
-    /// Names of the fields that differ from `old`; empty when nothing that
-    /// matters to sockets changed.
-    func changes(from old: NetworkSnapshot) -> [String] {
-        var changed: [String] = []
-        if status != old.status { changed.append("status") }
-        if interfaces != old.interfaces { changed.append("interfaces") }
-        if gateways != old.gateways { changed.append("gateways") }
-        if ipv4 != old.ipv4 || ipv6 != old.ipv6 { changed.append("ip-versions") }
-        if addresses != old.addresses { changed.append("addresses") }
-        return changed
-    }
-
-    var description: String {
-        "status=\(status) interfaces=\(interfaces) gateways=\(gateways) ipv4=\(ipv4) ipv6=\(ipv6) addresses=\(addresses)"
-    }
-
-    var usable: Bool { status == "satisfied" }
-
-    /// The network as `meta_report_network_v1` takes it: the preferred physical
-    /// interface's type, its IPv4 addresses and the gateways.
-    func info(for path: Network.NWPath, ssid: String?) throws -> Data {
-        let kind = path.availableInterfaces.first { $0.type != .other }.flatMap { interface -> String? in
+        let primary = physical.first
+        primaryInterface = primary.map { "\($0.name)(\(Self.kind($0.type)))" }
+        primaryKind = primary.flatMap { interface -> String? in
             switch interface.type {
             case .wifi: "wifi"
             case .cellular: "cellular"
@@ -1034,6 +1029,68 @@ private struct NetworkSnapshot: Equatable, CustomStringConvertible {
             default: nil
             }
         }
+        interfaces = physical.map { "\($0.name)(\(Self.kind($0.type)))" }
+        gateways = path.gateways.map { "\($0)" }.sorted()
+        ipv4Gateways = path.gateways.compactMap { endpoint -> String? in
+            guard case let .hostPort(host, _) = endpoint, case let .ipv4(address) = host else { return nil }
+            return "\(address)"
+        }.sorted()
+        ipv4 = path.supportsIPv4
+        ipv6 = path.supportsIPv6
+        addresses = primary.map { Self.ipv4Addresses(on: [$0.name]) } ?? []
+        ipv6Addresses = primary.map { Self.globalIPv6Addresses(on: $0.name) } ?? []
+    }
+
+    static func == (lhs: NetworkSnapshot, rhs: NetworkSnapshot) -> Bool {
+        lhs.status == rhs.status
+            && lhs.primaryInterface == rhs.primaryInterface
+            && lhs.ipv4Gateways == rhs.ipv4Gateways
+            && lhs.ipv4 == rhs.ipv4
+            && lhs.ipv6 == rhs.ipv6
+            && lhs.addresses == rhs.addresses
+    }
+
+    /// Names of the primary-path fields that differ from `old`, and whether
+    /// existing connections bound to the old path should be reconnected.
+    func changes(from old: NetworkSnapshot) -> Change {
+        var reasons: [String] = []
+        var needsReconnect = false
+        if status != old.status {
+            reasons.append("status")
+            needsReconnect = true
+        }
+        if primaryInterface != old.primaryInterface {
+            reasons.append("interface")
+            needsReconnect = true
+        }
+        if ipv4Gateways != old.ipv4Gateways {
+            reasons.append("gateways")
+            needsReconnect = true
+        }
+        if ipv4 != old.ipv4 {
+            reasons.append("ipv4")
+            needsReconnect = true
+        }
+        if addresses != old.addresses {
+            reasons.append("addresses")
+            needsReconnect = true
+        }
+        if ipv6 != old.ipv6 {
+            reasons.append("ipv6")
+        }
+        return Change(reasons: reasons, needsReconnect: needsReconnect)
+    }
+
+    var description: String {
+        "status=\(status) primary=\(primaryInterface ?? "none") interfaces=\(interfaces) "
+            + "gateways=\(gateways) ipv4=\(ipv4) ipv6=\(ipv6) addresses=\(addresses)"
+    }
+
+    var usable: Bool { status == "satisfied" }
+
+    /// The network as `meta_report_network_v1` takes it: the preferred physical
+    /// interface's type, its IPv4/non-link-local-IPv6 addresses, and gateways.
+    func info(for path: Network.NWPath, ssid: String?) throws -> Data {
         let gateways: [String] = path.gateways.compactMap { endpoint in
             guard case let .hostPort(host, _) = endpoint else { return nil }
             switch host {
@@ -1043,11 +1100,12 @@ private struct NetworkSnapshot: Equatable, CustomStringConvertible {
             default: return nil
             }
         }
+        let reportedAddresses = addresses.compactMap { $0.split(separator: "=").last.map(String.init) } + ipv6Addresses
         var info: [String: Any] = [
-            "addresses": addresses.compactMap { $0.split(separator: "=").last.map(String.init) },
+            "addresses": reportedAddresses,
             "gateways": gateways,
         ]
-        info["type"] = kind
+        info["type"] = primaryKind
         info["ssid"] = ssid
         return try JSONSerialization.data(withJSONObject: info)
     }
@@ -1086,6 +1144,34 @@ private struct NetworkSnapshot: Equatable, CustomStringConvertible {
             if getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count),
                            nil, 0, NI_NUMERICHOST) == 0 {
                 result.append("\(name)=\(String(cString: host))")
+            }
+        }
+        return result.sorted()
+    }
+
+    private static func globalIPv6Addresses(on targetName: String) -> [String] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
+        defer { freeifaddrs(head) }
+        var result: [String] = []
+        for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let name = String(cString: entry.pointee.ifa_name)
+            guard name == targetName, let address = entry.pointee.ifa_addr,
+                  address.pointee.sa_family == UInt8(AF_INET6),
+                  Int(address.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size else { continue }
+            let sin6 = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+            let bytes = withUnsafeBytes(of: sin6.sin6_addr) { Array($0) }
+            let isAllZeroPrefix = bytes.dropLast().allSatisfy { $0 == 0 }
+            if isAllZeroPrefix && (bytes[15] == 0 || bytes[15] == 1) { continue }
+            if bytes[0] == 0xff { continue }
+            if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count),
+                           nil, 0, NI_NUMERICHOST) == 0 {
+                if let bare = String(cString: host).split(separator: "%").first.map(String.init),
+                   !result.contains(bare) {
+                    result.append(bare)
+                }
             }
         }
         return result.sorted()

@@ -17,7 +17,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -355,11 +355,11 @@ impl Cache {
 
 type InflightResult = std::result::Result<Message, String>;
 type InflightSlot = tokio::sync::watch::Receiver<Option<InflightResult>>;
-type InflightMap = Arc<Mutex<HashMap<(LookupScope, Vec<u8>), InflightSlot>>>;
+type InflightMap = Arc<Mutex<HashMap<(u64, LookupScope, Vec<u8>), InflightSlot>>>;
 
 struct InflightGuard {
     map: InflightMap,
-    key: Option<(LookupScope, Vec<u8>)>,
+    key: Option<(u64, LookupScope, Vec<u8>)>,
     tx: Option<tokio::sync::watch::Sender<Option<InflightResult>>>,
 }
 impl InflightGuard {
@@ -791,6 +791,7 @@ pub struct Resolver {
     cache: Arc<Mutex<Cache>>,
     proxy_cache: Arc<Mutex<Cache>>,
     proxy_cache_bytes: AtomicUsize,
+    cache_epoch: Arc<AtomicU64>,
     inflight: InflightMap,
     fake: Mutex<FakeMap>,
     policy: Arc<RwLock<DnsPolicy>>,
@@ -981,6 +982,7 @@ impl Resolver {
             cache: Arc::new(Mutex::new(Cache::default())),
             proxy_cache: Arc::new(Mutex::new(Cache::default())),
             proxy_cache_bytes: AtomicUsize::new(CACHE_BYTES),
+            cache_epoch: Arc::new(AtomicU64::new(0)),
             inflight: Arc::new(Mutex::new(HashMap::new())),
             fake: Mutex::new(FakeMap::new(FAKE_CAPACITY)),
         }
@@ -994,6 +996,7 @@ impl Resolver {
             cache: Arc::clone(&self.cache),
             proxy_cache: Arc::clone(&self.proxy_cache),
             proxy_cache_bytes: AtomicUsize::new(self.proxy_cache_bytes.load(Ordering::Relaxed)),
+            cache_epoch: Arc::clone(&self.cache_epoch),
             inflight: Arc::clone(&self.inflight),
             fake: Mutex::new(FakeMap::new(0)),
             policy: Arc::clone(&self.policy),
@@ -1346,6 +1349,8 @@ impl Resolver {
         self.proxy_cache.lock().unwrap().evict_to_bytes(max_bytes);
     }
     pub fn clear_cache(&self) {
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
+        self.inflight.lock().unwrap().clear();
         {
             let mut cache = self.cache.lock().unwrap();
             let max_bytes = cache.max_bytes;
@@ -1543,7 +1548,8 @@ impl Resolver {
         Ok(())
     }
     fn spawn_refresh(&self, request: &Message, key: Vec<u8>, scope: LookupScope) {
-        let inflight_key = (scope, key.clone());
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
+        let inflight_key = (epoch, scope, key.clone());
         let guard = {
             let mut inflight = self.inflight.lock().unwrap();
             if inflight.contains_key(&inflight_key) {
@@ -1568,7 +1574,9 @@ impl Resolver {
             let result = bg.exchange_for_scope(&req, scope).await;
             match result {
                 Ok(response) => {
-                    if let Err(error) = Self::cache_store(cache, key, &response) {
+                    if bg.cache_epoch.load(Ordering::Acquire) == epoch
+                        && let Err(error) = Self::cache_store(cache, key, &response)
+                    {
                         guard.finish_err(&error);
                     } else {
                         guard.finish_ok(&response);
@@ -1599,6 +1607,7 @@ impl Resolver {
         };
         let key = scoped_cache_key(request, scope)?;
         loop {
+            let epoch = self.cache_epoch.load(Ordering::Acquire);
             match cache.lock().unwrap().get(&key, request.id()) {
                 CacheLookup::Fresh(response) => return Ok(response),
                 CacheLookup::Stale(response) => {
@@ -1607,7 +1616,7 @@ impl Resolver {
                 }
                 CacheLookup::Miss => {}
             }
-            let inflight_key = (scope, key.clone());
+            let inflight_key = (epoch, scope, key.clone());
             let role = {
                 let mut inflight = self.inflight.lock().unwrap();
                 if let Some(rx) = inflight.get(&inflight_key) {
@@ -1639,7 +1648,9 @@ impl Resolver {
                     let result = self.exchange_for_scope(request, scope).await;
                     match result {
                         Ok(response) => {
-                            if let Err(error) = Self::cache_store(cache, key, &response) {
+                            if self.cache_epoch.load(Ordering::Acquire) == epoch
+                                && let Err(error) = Self::cache_store(cache, key, &response)
+                            {
                                 guard.finish_err(&error);
                                 return Err(error);
                             }
@@ -2061,6 +2072,7 @@ impl Resolver {
                 }
                 CacheLookup::Miss => {}
             }
+            let epoch = self.cache_epoch.load(Ordering::Acquire);
             let mut negative = None;
             for server in &self.config.default_nameserver {
                 let result = tokio::time::timeout(
@@ -2084,14 +2096,18 @@ impl Resolver {
                     }
                 };
                 if let Some(found) = self.first_bootstrap_addr(&response, port) {
-                    let _ = Self::cache_store(&self.cache, key, &response);
+                    if self.cache_epoch.load(Ordering::Acquire) == epoch {
+                        let _ = Self::cache_store(&self.cache, key, &response);
+                    }
                     return Ok(found);
                 }
                 if answered(&response) && negative.is_none() {
                     negative = Some(response);
                 }
             }
-            if let Some(response) = negative {
+            if let Some(response) = negative
+                && self.cache_epoch.load(Ordering::Acquire) == epoch
+            {
                 let _ = Self::cache_store(&self.cache, key, &response);
             }
         }

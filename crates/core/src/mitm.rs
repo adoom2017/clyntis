@@ -1096,6 +1096,49 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
+impl<S: crate::PeerReset> crate::PeerReset for Prefixed<S> {
+    fn reset_peer(&mut self) {
+        self.inner.reset_peer();
+    }
+}
+
+/// Triggers `PeerReset::reset_peer` on drop when the relay's cancellation
+/// token fired, so TLS-wrapped MITM sockets still emit TCP RST on cancel.
+struct ResetOnCancel<S: crate::PeerReset> {
+    inner: S,
+    cancel: tokio_util::sync::CancellationToken,
+}
+impl<S: crate::PeerReset> Drop for ResetOnCancel<S> {
+    fn drop(&mut self) {
+        if self.cancel.is_cancelled() {
+            self.inner.reset_peer();
+        }
+    }
+}
+impl<S: AsyncRead + crate::PeerReset + Unpin> AsyncRead for ResetOnCancel<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+impl<S: AsyncWrite + crate::PeerReset + Unpin> AsyncWrite for ResetOnCancel<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, bytes)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 impl Core {
     /// Whether a TCP connection goes through [`Core::inspect_tcp`]: decryption
@@ -1136,7 +1179,7 @@ impl Core {
         source: String,
     ) -> Result<()>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
+        S: AsyncRead + AsyncWrite + crate::PeerReset + Unpin + Send,
     {
         let restored = self.restore_target(&target);
         let wants_sniff = self.wants_sniff(&restored);
@@ -1253,7 +1296,7 @@ impl Core {
     /// client, for the caller to pass it through as raw TLS instead.
     pub(crate) async fn observe<S>(
         self: &Arc<Self>,
-        client: S,
+        mut client: S,
         route: Target,
         outbound: BoxStream,
         routed: Routed,
@@ -1261,7 +1304,7 @@ impl Core {
         slot: OwnedSemaphorePermit,
     ) -> Result<Option<S>>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
+        S: AsyncRead + AsyncWrite + crate::PeerReset + Unpin + Send,
     {
         let _slot = slot;
         let host = route.host.clone();
@@ -1337,8 +1380,9 @@ impl Core {
                         || self.stop.is_cancelled()
                         || matches!(failure, UpstreamHandshakeFailure::Cancelled)
                     {
+                        client.reset_peer();
                         crate::log_close(&state, &Ok("cancelled"));
-                        return Err(anyhow::anyhow!("cancelled"));
+                        return Err(crate::Cancelled.into());
                     }
                     match failure {
                         UpstreamHandshakeFailure::Cancelled => unreachable!(),
@@ -1411,6 +1455,10 @@ impl Core {
                 None => std::future::pending().await,
             }
         };
+        let client = ResetOnCancel {
+            inner: client,
+            cancel: cancel.clone(),
+        };
         let relay = async {
             if !tls {
                 return observe::relay(client, upstream, &context).await;
@@ -1451,12 +1499,19 @@ impl Core {
             };
             observe::relay(client, upstream, &context).await
         };
+        let mut cancelled = false;
         let outcome = tokio::select! {
-            _ = cancel.cancelled() => Ok("cancelled"),
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                Ok("cancelled")
+            }
             reason = expired => Ok(reason),
             result = relay => result.map(|_| "closed"),
         };
         crate::log_close(&state, &outcome);
+        if cancelled {
+            return Err(crate::Cancelled.into());
+        }
         outcome.map(|_| None).map_err(Into::into)
     }
 }

@@ -1961,4 +1961,100 @@ mod tun_bench {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn cancelled_smoltcp_tcp_session_emits_rst_and_not_error() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (device, host_io) = pair();
+            let mut config = CoreConfig::default();
+            config.tun.enable = true;
+            config.tun.stack = "gvisor".into();
+            let core = Core::new(config, Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+            let running = core.start_with_packets(Some(device)).await.unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = listener.local_addr().unwrap();
+            let _oracle = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.write_all(b"hello").await.unwrap();
+                std::future::pending::<()>().await;
+            }));
+
+            let started = Instant::now();
+            let now = || NetInstant::from_millis(started.elapsed().as_millis() as i64);
+            let (outgoing, mut output) = mpsc::channel(256);
+            let mut smol_dev = PacketDevice {
+                incoming: VecDeque::new(),
+                outgoing,
+                mtu: 1500,
+            };
+            let mut iface_cfg = Config::new(HardwareAddress::Ip);
+            iface_cfg.random_seed = 456;
+            let mut iface = Interface::new(iface_cfg, &mut smol_dev, now());
+            let source: IpAddress = "10.0.0.2".parse().unwrap();
+            iface.update_ip_addrs(|addresses| {
+                addresses.push(IpCidr::new(source, 0)).unwrap();
+            });
+            let remote = IpEndpoint::new(target.ip().into(), target.port());
+            let local = IpEndpoint::new(source, 54322);
+            let mut sockets = SocketSet::new(vec![]);
+            let mut socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; Budget::DESKTOP.tcp_buffer]),
+                tcp::SocketBuffer::new(vec![0; Budget::DESKTOP.tcp_buffer]),
+            );
+            socket.connect(iface.context(), remote, local).unwrap();
+            let handle = sockets.add(socket);
+
+            let mut buf = vec![0u8; 65535];
+            let mut received = Vec::new();
+            let mut cancelled = false;
+            let mut saw_rst = false;
+            let mut tick = tokio::time::interval(Duration::from_millis(2));
+            loop {
+                iface.poll(now(), &mut smol_dev, &mut sockets);
+                let sock = sockets.get_mut::<tcp::Socket>(handle);
+                while sock.can_recv() {
+                    sock.recv(|bytes| {
+                        received.extend_from_slice(bytes);
+                        (bytes.len(), ())
+                    })
+                    .unwrap();
+                }
+                if !cancelled && received == b"hello" {
+                    assert_eq!(core.close_connections(), 1);
+                    cancelled = true;
+                }
+                if cancelled && saw_rst {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "timed out waiting for smoltcp RST (received={received:?}, cancelled={cancelled}, state={:?})",
+                    sock.state()
+                );
+                iface.poll(now(), &mut smol_dev, &mut sockets);
+                while let Ok(pkt) = output.try_recv() {
+                    host_io.send(&pkt.bytes).await.unwrap();
+                }
+                tokio::select! {
+                    n = host_io.recv(&mut buf) => {
+                        let n = n.unwrap();
+                        let raw = &buf[..n];
+                        if raw.len() >= 40 && (raw[0] >> 4) == 4 && raw[9] == 6 {
+                            let ihl = ((raw[0] & 0x0f) as usize) * 4;
+                            if raw.len() >= ihl + 14 && (raw[ihl + 13] & 0x04) != 0 {
+                                saw_rst = true;
+                            }
+                        }
+                        smol_dev.incoming.push_back(raw.to_vec());
+                    }
+                    _ = tick.tick() => {}
+                }
+            }
+            assert!(saw_rst);
+            running.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
 }

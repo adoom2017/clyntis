@@ -86,6 +86,11 @@ const ADBLOCK_SUMMARY_EVERY: Duration = Duration::from_secs(60);
 const MISSING_RETRY_FIRST: Duration = Duration::from_secs(5);
 const MISSING_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 type XudpSlot = Arc<tokio::sync::Mutex<clyntis_protocol::xudp::MuxPool>>;
+type DialProxyFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<(BoxStream, Option<std::net::IpAddr>)>> + Send + 'a,
+    >,
+>;
 
 pub struct Core {
     pub config: Config,
@@ -126,6 +131,10 @@ pub struct Core {
     /// The device network as the host last reported it, and the index of the
     /// network-overrides entry applied for it.
     network: RwLock<(clyntis_config::network::NetworkInfo, Option<usize>)>,
+    /// Local device addresses seen on the most recent `network_changed` (or
+    /// initial `set_network`) so flows already bound to newly added addresses
+    /// survive debounced reconnects.
+    last_reconnected_ips: Mutex<Option<Vec<std::net::IpAddr>>>,
     /// Recent connections and decrypted HTTP requests.
     pub requests: Arc<requests::Requests>,
     /// HTTPS decryption: the settings, the CA and the per-host certificates.
@@ -162,6 +171,34 @@ impl std::fmt::Display for Rejected {
 }
 impl std::error::Error for Rejected {}
 
+#[derive(Debug)]
+pub(crate) struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("connection cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
+
+pub(crate) trait PeerReset {
+    /// Hints that closing this inbound peer stream after cancellation
+    /// should send TCP RST instead of FIN so streaming clients treat it
+    /// as a network reset rather than a clean EOF.
+    fn reset_peer(&mut self) {}
+}
+impl PeerReset for BoxStream {}
+impl PeerReset for tokio::io::DuplexStream {}
+impl<S: tokio::io::AsyncRead + PeerReset> PeerReset for tokio::io::BufReader<S> {
+    fn reset_peer(&mut self) {
+        self.get_mut().reset_peer();
+    }
+}
+impl PeerReset for tokio::net::TcpStream {
+    fn reset_peer(&mut self) {
+        let _ = socket2::SockRef::from(&*self).set_linger(Some(Duration::ZERO));
+    }
+}
+
 /// Where a relayed connection goes and why: the node, the rule that chose it
 /// and the client that opened it, for the connection list and request log.
 #[derive(Clone, Debug, Default)]
@@ -169,6 +206,7 @@ pub struct Routed {
     pub node: String,
     pub rule: String,
     pub source: String,
+    pub(crate) local_ip: Option<std::net::IpAddr>,
 }
 impl Routed {
     pub(crate) fn new(decision: &RouteDecision, source: &str) -> Self {
@@ -176,7 +214,13 @@ impl Routed {
             node: decision.node.clone(),
             rule: decision.rule.clone(),
             source: source.to_owned(),
+            local_ip: None,
         }
+    }
+
+    pub(crate) fn with_local_ip(mut self, local_ip: Option<std::net::IpAddr>) -> Self {
+        self.local_ip = local_ip;
+        self
     }
 }
 impl From<String> for Routed {
@@ -681,6 +725,7 @@ impl Core {
             tailscale: Default::default(),
             network_epoch: tokio::sync::watch::channel(0).0,
             network: Default::default(),
+            last_reconnected_ips: Mutex::new(None),
             policy_epoch: AtomicU64::new(0),
             route_cache: Default::default(),
             started_at: Instant::now(),
@@ -1699,7 +1744,7 @@ impl Core {
         via_name: &'a str,
         target: Target,
         depth: usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BoxStream>> + Send + 'a>> {
+    ) -> DialProxyFuture<'a> {
         Box::pin(async move {
             ensure!(
                 depth < MAX_DIALER_PROXY_DEPTH,
@@ -1707,7 +1752,9 @@ impl Core {
             );
             let leaf = self.leaf(via_name)?;
             if leaf == "DIRECT" {
-                return Ok(Box::new(self.raw_tcp(&target).await?) as BoxStream);
+                let stream = self.raw_tcp(&target).await?;
+                let local_ip = stream.local_addr().ok().map(|a| a.ip());
+                return Ok((Box::new(stream) as BoxStream, local_ip));
             }
             if leaf == "REJECT" {
                 bail!("dialer-proxy `{via_name}` resolved to REJECT");
@@ -1732,9 +1779,9 @@ impl Core {
                         } else {
                             "Tailscale is turned off in the settings"
                         })?;
-                    node.dial(&target.host, target.port).await
+                    Ok((node.dial(&target.host, target.port).await?, None))
                 }
-                ProxyKind::Hysteria2 => self.hysteria2_stream(proxy, &target).await,
+                ProxyKind::Hysteria2 => Ok((self.hysteria2_stream(proxy, &target).await?, None)),
                 ProxyKind::Trojan => {
                     bail!("configured outbound protocol is unavailable in this build")
                 }
@@ -1747,14 +1794,14 @@ impl Core {
         target: &Target,
         command: u8,
         depth: usize,
-    ) -> Result<BoxStream> {
+    ) -> Result<(BoxStream, Option<std::net::IpAddr>)> {
         let via = proxy
             .dialer_proxy
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if proxy.network == "grpc" {
-            return clyntis_protocol::vless::connect_lazy_with_options(
+            let stream = clyntis_protocol::vless::connect_lazy_with_options(
                 proxy,
                 target,
                 command,
@@ -1771,7 +1818,10 @@ impl Core {
                             via_name,
                             target
                         );
-                        return self.dial_proxy_stream(via_name, server_target, depth).await;
+                        return self
+                            .dial_proxy_stream(via_name, server_target, depth)
+                            .await
+                            .map(|(stream, _)| stream);
                     }
                     let mut addresses = self
                         .resolver
@@ -1795,7 +1845,8 @@ impl Core {
                     Ok(Box::new(socket) as BoxStream)
                 },
             )
-            .await;
+            .await?;
+            return Ok((stream, None));
         }
         if let Some(via_name) = via {
             let server_target = Target::new(&proxy.server, proxy.port)?;
@@ -1807,10 +1858,10 @@ impl Core {
                 via_name,
                 target
             );
-            let socket = self
+            let (socket, local_ip) = self
                 .dial_proxy_stream(via_name, server_target, depth)
                 .await?;
-            return clyntis_protocol::vless::connect_with_options(
+            let stream = clyntis_protocol::vless::connect_with_options(
                 socket,
                 proxy,
                 target,
@@ -1818,7 +1869,8 @@ impl Core {
                 &self.config.global_client_fingerprint,
                 self.clock.clone(),
             )
-            .await;
+            .await?;
+            return Ok((stream, local_ip));
         }
         let mut addresses = self
             .resolver
@@ -1857,7 +1909,7 @@ impl Core {
             )
             .await
             {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => return Ok((stream, local.map(|addr| addr.ip()))),
                 Err(error) => {
                     if let Some(remote) = peer {
                         tracing::warn!(
@@ -1996,12 +2048,20 @@ impl Core {
         target: &Target,
         selected: Option<&str>,
     ) -> Result<(BoxStream, String)> {
-        let (stream, decision) = tokio::select! {
+        let (stream, node, _) = self.dial_with_local_ip(target, selected).await?;
+        Ok((stream, node))
+    }
+    pub(crate) async fn dial_with_local_ip(
+        &self,
+        target: &Target,
+        selected: Option<&str>,
+    ) -> Result<(BoxStream, String, Option<std::net::IpAddr>)> {
+        let (stream, decision, local_ip) = tokio::select! {
             biased;
             _ = self.stop.cancelled() => bail!("core stopped"),
             result = tokio::time::timeout(Duration::from_secs(20), self.dial_inner(target, selected, "tcp")) => result??,
         };
-        Ok((stream, decision.node))
+        Ok((stream, decision.node, local_ip))
     }
     pub(crate) async fn dial_logged(
         &self,
@@ -2015,7 +2075,7 @@ impl Core {
             _ = self.stop.cancelled() => bail!("core stopped"),
             result = tokio::time::timeout(Duration::from_secs(20), self.dial_inner(&display_target, selected, "tcp")) => result?,
         };
-        let (stream, decision) = match outcome {
+        let (stream, decision, local_ip) = match outcome {
             Ok(dialed) => dialed,
             Err(error) => {
                 // Refused connections are logged too, so REJECT rules show up.
@@ -2028,7 +2088,10 @@ impl Core {
             }
         };
         Self::log_connection("TCP", source, &display_target, &decision);
-        Ok((stream, Routed::new(&decision, source)))
+        Ok((
+            stream,
+            Routed::new(&decision, source).with_local_ip(local_ip),
+        ))
     }
     pub(crate) fn log_connection(
         network: &str,
@@ -2068,7 +2131,7 @@ impl Core {
         target: &Target,
         selected: Option<&str>,
         network: &str,
-    ) -> Result<(BoxStream, RouteDecision)> {
+    ) -> Result<(BoxStream, RouteDecision, Option<std::net::IpAddr>)> {
         self.note_dial();
         let target = self.restore_target(target);
         self.refuse_stale_fake(&target)?;
@@ -2091,7 +2154,7 @@ impl Core {
                 group: "DIRECT".into(),
                 rule: "TailnetSelf".into(),
             };
-            return Ok((Box::new(stream), decision));
+            return Ok((Box::new(stream), decision, None));
         }
         let decision = match selected {
             Some(n) => RouteDecision {
@@ -2102,9 +2165,14 @@ impl Core {
             None => self.route_decision(&target, network).await?,
         };
         let name = &decision.node;
-        let stream = tokio::time::timeout(Duration::from_secs(20), async {
+        let (stream, local_ip) = tokio::time::timeout(Duration::from_secs(20), async {
             if name == "DIRECT" {
-                return Ok::<BoxStream, anyhow::Error>(Box::new(self.raw_tcp(&target).await?));
+                let stream = self.raw_tcp(&target).await?;
+                let local_ip = stream.local_addr().ok().map(|addr| addr.ip());
+                return Ok::<(BoxStream, Option<std::net::IpAddr>), anyhow::Error>((
+                    Box::new(stream),
+                    local_ip,
+                ));
             }
             if name == "REJECT" {
                 return Err(Rejected(decision.clone()).into());
@@ -2129,16 +2197,16 @@ impl Core {
                         } else {
                             "Tailscale is turned off in the settings"
                         })?;
-                    node.dial(&target.host, target.port).await
+                    Ok((node.dial(&target.host, target.port).await?, None))
                 }
-                ProxyKind::Hysteria2 => self.hysteria2_stream(p, &target).await,
+                ProxyKind::Hysteria2 => Ok((self.hysteria2_stream(p, &target).await?, None)),
                 ProxyKind::Trojan => {
                     bail!("configured outbound protocol is unavailable in this build")
                 }
             }
         })
         .await??;
-        Ok((stream, decision))
+        Ok((stream, decision, local_ip))
     }
     pub(crate) fn bind_direct_udp(
         &self,
@@ -2449,7 +2517,7 @@ impl Core {
                     {
                         session
                     } else {
-                        let stream = self.vless_stream(proxy, target, 3, 0).await?;
+                        let (stream, _) = self.vless_stream(proxy, target, 3, 0).await?;
                         let mux = clyntis_protocol::xudp::Multiplexer::new(stream);
                         let session = mux.session(target.clone(), global_id)?;
                         pool.insert(&mux);
@@ -2457,7 +2525,7 @@ impl Core {
                     };
                     Ok(Arc::new(session))
                 } else {
-                    let stream = self.vless_stream(proxy, target, 2, 0).await?;
+                    let (stream, _) = self.vless_stream(proxy, target, 2, 0).await?;
                     Ok(Arc::new(clyntis_protocol::vless::UdpSession::new(
                         stream,
                         target.clone(),
@@ -2493,11 +2561,16 @@ impl Core {
         outbound: BoxStream,
         routed: Routed,
     ) -> Result<()> {
-        self.relay_io(inbound, target, outbound, routed).await
+        match self.relay_io(inbound, target, outbound, routed).await {
+            Err(error) if error.downcast_ref::<Cancelled>().is_some() => Ok(()),
+            other => other,
+        }
     }
-    pub(crate) async fn relay_io<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    pub(crate) async fn relay_io<
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + PeerReset + Unpin,
+    >(
         self: &Arc<Self>,
-        mut inbound: S,
+        inbound: S,
         target: Target,
         outbound: BoxStream,
         routed: Routed,
@@ -2513,7 +2586,7 @@ impl Core {
             tracker,
         };
         let mut inbound = traffic::EofWatch {
-            inner: &mut inbound,
+            inner: inbound,
             state: state.clone(),
         };
         // Application silence is valid for SSE and other long-lived streams.
@@ -2526,13 +2599,23 @@ impl Core {
                 None => std::future::pending().await,
             }
         };
+        let mut cancelled = false;
         let outcome = tokio::select! {
             // Closed by a network change, the controller or a stopping core.
-            _ = cancel.cancelled() => Ok("cancelled"),
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                Ok("cancelled")
+            }
             reason = expired => Ok(reason),
             result = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => result.map(|_| "closed"),
         };
+        if cancelled {
+            inbound.inner.reset_peer();
+        }
         log_close(&state, &outcome);
+        if cancelled {
+            return Err(Cancelled.into());
+        }
         outcome.map(drop).map_err(Into::into)
     }
 }
@@ -2810,12 +2893,19 @@ impl Core {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        let reported_addrs = info.addresses.clone();
         let previous = {
             let mut network = self.network.write().unwrap();
             let previous = network.1;
             *network = (info, active);
             previous
         };
+        {
+            let mut last = self.last_reconnected_ips.lock().unwrap();
+            if last.is_none() {
+                *last = Some(reported_addrs);
+            }
+        }
         if self.config.networks.is_empty() {
             return Ok(());
         }
@@ -2872,7 +2962,30 @@ impl Core {
         })
     }
     pub async fn network_changed(&self) {
-        self.close_connections();
+        let current_addrs = self.network.read().unwrap().0.addresses.clone();
+        let prev_addrs = self
+            .last_reconnected_ips
+            .lock()
+            .unwrap()
+            .replace(current_addrs.clone());
+        let keep_ips: Vec<std::net::IpAddr> = match prev_addrs {
+            Some(prev) => current_addrs
+                .iter()
+                .copied()
+                .filter(|ip| !prev.contains(ip))
+                .collect(),
+            None => Vec::new(),
+        };
+        let cancelled = self
+            .traffic
+            .lock()
+            .unwrap()
+            .cancel_except_local_ips(&keep_ips);
+        tracing::debug!(
+            cancelled,
+            ?keep_ips,
+            "network_changed cancelled stale flows"
+        );
         // Multiplexed transports outlive the cancelled connections: new
         // streams on them would stall until the dead link timed out (30 s
         // for Hysteria2, TCP keepalive for gRPC/XUDP).
@@ -2885,16 +2998,35 @@ impl Core {
             .map(|(_, slot)| slot)
             .collect();
         for slot in xudp_slots {
-            slot.lock().await.close_all();
+            if let Ok(mut guard) = slot.try_lock() {
+                guard.close_all();
+            } else {
+                tokio::spawn(async move {
+                    slot.lock().await.close_all();
+                });
+            }
         }
-        let slots: Vec<Hysteria2Slot> = self.hysteria2.lock().unwrap().values().cloned().collect();
+        let slots: Vec<Hysteria2Slot> = self
+            .hysteria2
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, slot)| slot)
+            .collect();
         for slot in slots {
-            // A slot being dialed holds its lock and is getting a fresh
-            // connection anyway; waiting for it would delay the change.
-            if let Ok(mut slot) = slot.try_lock()
-                && let Some(entry) = slot.take()
-            {
-                entry.client.close();
+            // A contended slot is currently dialing on the previous path;
+            // detach it from the map and close it asynchronously once unlocked
+            // so new-network connections never queue behind a dead dial.
+            if let Ok(mut guard) = slot.try_lock() {
+                if let Some(entry) = guard.take() {
+                    entry.client.close();
+                }
+            } else {
+                tokio::spawn(async move {
+                    if let Some(entry) = slot.lock().await.take() {
+                        entry.client.close();
+                    }
+                });
             }
         }
         self.resolver.clear_cache();
@@ -3099,5 +3231,194 @@ mod pool_lifecycle_tests {
         assert!(core.xudp_pool.lock().unwrap().is_empty());
         assert!(mux.is_alive());
         drop(tracker);
+    }
+
+    #[tokio::test]
+    async fn network_changed_preserves_connections_on_new_local_ip_and_cancels_old_ones() {
+        let core = Core::new(Config::default(), Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        let wifi_ip: std::net::IpAddr = "172.16.18.205".parse().unwrap();
+        let cell_ip: std::net::IpAddr = "100.88.198.164".parse().unwrap();
+
+        core.set_network(clyntis_config::network::NetworkInfo {
+            kind: Some("wifi".into()),
+            addresses: vec![wifi_ip],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let target = Target::new("audiopay.cos.tx.xmcdn.com", 443).unwrap();
+        let old_tracker = traffic::Tracker::new(
+            core.clone(),
+            target.clone(),
+            Routed::from("DIRECT").with_local_ip(Some(wifi_ip)),
+            "tcp",
+        )
+        .unwrap();
+        let new_tracker = traffic::Tracker::new(
+            core.clone(),
+            target.clone(),
+            Routed::from("DIRECT").with_local_ip(Some(cell_ip)),
+            "tcp",
+        )
+        .unwrap();
+        let mux_tracker =
+            traffic::Tracker::new(core.clone(), target.clone(), Routed::from("Proxy"), "tcp")
+                .unwrap();
+
+        // Switch Wi-Fi -> 5G: flows already bound to the new 5G IP survive.
+        core.set_network(clyntis_config::network::NetworkInfo {
+            kind: Some("cellular".into()),
+            addresses: vec![cell_ip],
+            ..Default::default()
+        })
+        .unwrap();
+        core.network_changed().await;
+
+        assert!(old_tracker.cancel().is_cancelled());
+        assert!(mux_tracker.cancel().is_cancelled());
+        assert!(!new_tracker.cancel().is_cancelled());
+        drop(old_tracker);
+        drop(mux_tracker);
+
+        // Subsequent reconnect with no new IP (e.g. Wi-Fi A -> Wi-Fi B with
+        // identical IP or manual reconnect) cancels remaining flows.
+        core.set_network(clyntis_config::network::NetworkInfo {
+            kind: Some("cellular".into()),
+            addresses: vec![cell_ip],
+            ..Default::default()
+        })
+        .unwrap();
+        core.network_changed().await;
+        assert!(new_tracker.cancel().is_cancelled());
+        drop(new_tracker);
+
+        // Unsatisfied (empty addresses) -> 5G (new cell IP) also preserves new-IP flows.
+        core.set_network(clyntis_config::network::NetworkInfo::default())
+            .unwrap();
+        core.network_changed().await;
+        let recovered_tracker = traffic::Tracker::new(
+            core.clone(),
+            target,
+            Routed::from("DIRECT").with_local_ip(Some(cell_ip)),
+            "tcp",
+        )
+        .unwrap();
+        core.set_network(clyntis_config::network::NetworkInfo {
+            kind: Some("cellular".into()),
+            addresses: vec![cell_ip],
+            ..Default::default()
+        })
+        .unwrap();
+        core.network_changed().await;
+        assert!(!recovered_tracker.cancel().is_cancelled());
+        drop(recovered_tracker);
+    }
+
+    #[tokio::test]
+    async fn network_changed_does_not_block_on_contended_xudp_or_hysteria2_slot() {
+        let core = Core::new(Config::default(), Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        let (local, _peer) = tokio::io::duplex(4096);
+        let mux = clyntis_protocol::xudp::Multiplexer::new(Box::new(local));
+        let xudp_slot = core
+            .xudp_pool
+            .lock()
+            .unwrap()
+            .entry("vless-node".into())
+            .or_default()
+            .clone();
+        {
+            xudp_slot.lock().await.insert(&mux);
+        }
+        let hy2_slot = core
+            .hysteria2
+            .lock()
+            .unwrap()
+            .entry("hy2-node".into())
+            .or_default()
+            .clone();
+
+        let xudp_guard = xudp_slot.lock().await;
+        let hy2_guard = hy2_slot.lock().await;
+
+        tokio::time::timeout(Duration::from_millis(200), core.network_changed())
+            .await
+            .expect("network_changed must not block on contended mux slots");
+        assert!(core.xudp_pool.lock().unwrap().is_empty());
+        assert!(core.hysteria2.lock().unwrap().is_empty());
+
+        drop(hy2_guard);
+        drop(xudp_guard);
+        for _ in 0..20 {
+            if !mux.is_alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!mux.is_alive());
+    }
+
+    #[tokio::test]
+    async fn relay_io_cancel_resets_peer_tcp_stream_with_rst() {
+        use tokio::io::AsyncReadExt;
+
+        let core = Core::new(Config::default(), Arc::new(clyntis_platform::DefaultHooks)).unwrap();
+        let inbound_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inbound_addr = inbound_listener.local_addr().unwrap();
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(inbound_addr).await.unwrap();
+        let (inbound_server, _) = inbound_listener.accept().await.unwrap();
+        let outbound = tokio::net::TcpStream::connect(upstream_addr).await.unwrap();
+        let (mut upstream_server, _) = upstream_listener.accept().await.unwrap();
+
+        let relay = {
+            let core = core.clone();
+            tokio::spawn(async move {
+                core.relay_io(
+                    inbound_server,
+                    Target::new("audio.test", 443).unwrap(),
+                    Box::new(outbound),
+                    Routed::from("DIRECT"),
+                )
+                .await
+            })
+        };
+
+        client.write_all(b"GET").await.unwrap();
+        let mut req = [0u8; 3];
+        upstream_server.read_exact(&mut req).await.unwrap();
+        assert_eq!(&req, b"GET");
+
+        upstream_server.write_all(b"OK").await.unwrap();
+        let mut resp = [0u8; 2];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"OK");
+
+        assert_eq!(core.close_connections(), 1);
+        let relay_res = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            relay_res.unwrap_err().downcast_ref::<Cancelled>().is_some(),
+            "cancelled relay_io should return Cancelled"
+        );
+
+        let mut buf = [0u8; 16];
+        let read_res = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                read_res,
+                Err(ref err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                    )
+            ),
+            "expected TCP RST error on peer stream, got {read_res:?}"
+        );
     }
 }

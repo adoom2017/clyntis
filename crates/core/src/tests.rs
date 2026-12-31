@@ -1500,6 +1500,7 @@ async fn traffic_details_tracks_active_and_closed_connections() {
                         node: "ProxyA".into(),
                         rule: "DomainSuffix(example.test)".into(),
                         source: "127.0.0.1".into(),
+                        local_ip: None,
                     },
                 )
                 .await

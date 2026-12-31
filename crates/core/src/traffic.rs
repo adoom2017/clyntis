@@ -485,6 +485,22 @@ impl Ledger {
         self.active.len()
     }
 
+    /// Cancels active connections whose outbound socket local IP is not in
+    /// `keep_ips` (preserving flows already established on the new network).
+    pub(crate) fn cancel_except_local_ips(&self, keep_ips: &[std::net::IpAddr]) -> usize {
+        if keep_ips.is_empty() {
+            return self.cancel_all();
+        }
+        let mut cancelled = 0;
+        for state in self.active.values() {
+            if !state.info.local_ip.is_some_and(|ip| keep_ips.contains(&ip)) {
+                state.info.cancel.cancel();
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
     /// Cancels every active connection whose `chains` contains `group`, without
     /// cloning [`Connection`] snapshots. Returns how many were signalled.
     #[allow(dead_code)]
@@ -747,6 +763,7 @@ struct ConnectionInfo {
     chains: Arc<[String]>,
     rule: Arc<str>,
     source: String,
+    local_ip: Option<std::net::IpAddr>,
     start: String,
     cancel: tokio_util::sync::CancellationToken,
 }
@@ -852,6 +869,7 @@ impl Tracker {
             chains: Arc::from([routed.node]),
             rule: Arc::from(routed.rule.as_str()),
             source: routed.source,
+            local_ip: routed.local_ip,
             start: started_unix.to_string(),
             cancel: core.stop.child_token(),
         };
@@ -1079,6 +1097,7 @@ mod tests {
                 chains: Arc::from([chain.to_owned()]),
                 rule: Arc::from(rule),
                 source: "127.0.0.1".into(),
+                local_ip: None,
                 start: started_unix.to_string(),
                 cancel: tokio_util::sync::CancellationToken::new(),
             },
@@ -1583,6 +1602,57 @@ mod tests {
     }
 
     #[test]
+    fn ledger_cancel_except_local_ips_preserves_new_network_connections() {
+        let log = Arc::new(crate::requests::Requests::new(false));
+        let mut ledger = Ledger::new(false);
+        let old_ip: std::net::IpAddr = "172.16.18.205".parse().unwrap();
+        let new_ip: std::net::IpAddr = "100.88.198.164".parse().unwrap();
+
+        let make_with_ip = |id: &str, local_ip: Option<std::net::IpAddr>| {
+            Arc::new(State {
+                info: ConnectionInfo {
+                    id: id.into(),
+                    metadata: Target::new("audio.test", 443).unwrap(),
+                    network: "tcp".into(),
+                    chains: Arc::from(["DIRECT".to_owned()]),
+                    rule: Arc::from("Match"),
+                    source: "127.0.0.1".into(),
+                    local_ip,
+                    start: "1".into(),
+                    cancel: tokio_util::sync::CancellationToken::new(),
+                },
+                upload: AtomicU64::new(0),
+                download: AtomicU64::new(0),
+                started_unix: 1,
+                created: Instant::now(),
+                active: AtomicU64::new(0),
+                chunks: AtomicU32::new(0),
+                touched_bytes: AtomicU64::new(0),
+                half_closed: AtomicBool::new(false),
+                ended: Notify::new(),
+                reason: Mutex::new(None),
+                exchanges: AtomicU32::new(0),
+                log: log.clone(),
+            })
+        };
+
+        let old_conn = make_with_ip("old", Some(old_ip));
+        let new_conn = make_with_ip("new", Some(new_ip));
+        let unknown_conn = make_with_ip("unknown", None);
+        ledger.insert_active(old_conn.clone()).unwrap();
+        ledger.insert_active(new_conn.clone()).unwrap();
+        ledger.insert_active(unknown_conn.clone()).unwrap();
+
+        assert_eq!(ledger.cancel_except_local_ips(&[new_ip]), 2);
+        assert!(old_conn.info.cancel.is_cancelled());
+        assert!(unknown_conn.info.cancel.is_cancelled());
+        assert!(!new_conn.info.cancel.is_cancelled());
+
+        assert_eq!(ledger.cancel_except_local_ips(&[]), 3);
+        assert!(new_conn.info.cancel.is_cancelled());
+    }
+
+    #[test]
     fn ledger_cancel_by_chain_interrupts_matching_connections_only() {
         let log = Arc::new(crate::requests::Requests::new(false));
         let mut ledger = Ledger::new(false);
@@ -1605,6 +1675,7 @@ mod tests {
                 chains: Arc::from(["ProxyGroup".to_owned(), "NodeA".to_owned()]),
                 rule: Arc::from("Match"),
                 source: "127.0.0.1".into(),
+                local_ip: None,
                 start: "2".into(),
                 cancel: tokio_util::sync::CancellationToken::new(),
             },

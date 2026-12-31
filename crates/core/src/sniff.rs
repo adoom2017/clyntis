@@ -986,9 +986,14 @@ impl crate::Core {
             self.requests.rejected("tcp", source, route, &decision);
             anyhow::bail!(crate::Rejected(decision));
         }
-        let (stream, _) = self.dial(destination, Some(&decision.node)).await?;
+        let (stream, _, local_ip) = self
+            .dial_with_local_ip(destination, Some(&decision.node))
+            .await?;
         Self::log_connection("TCP", source, route, &decision);
-        Ok((stream, crate::Routed::new(&decision, source)))
+        Ok((
+            stream,
+            crate::Routed::new(&decision, source).with_local_ip(local_ip),
+        ))
     }
 }
 fn domain(pattern: &str, host: &str) -> bool {

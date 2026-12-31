@@ -2720,3 +2720,100 @@ async fn doh_pool_negotiates_h2_and_h1_in_single_handshake_and_reuses_connection
     assert_eq!(resolver.doh_pool.len_for(&h1_url), 1);
     h1_server.abort();
 }
+
+#[tokio::test]
+async fn clear_cache_clears_inflight_and_blocks_stale_writeback() {
+    use std::sync::atomic::AtomicUsize;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = udp.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let first_received = Arc::new(tokio::sync::Notify::new());
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+            let udp = udp.clone();
+            let hits = hits.clone();
+            let first_received = first_received.clone();
+            async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let mut reply = Message::from_vec(&buf[..n]).unwrap();
+                    let hit = hits.fetch_add(1, Ordering::SeqCst);
+                    let qname = reply.queries()[0].name().clone();
+                    reply
+                        .set_message_type(MessageType::Response)
+                        .set_recursion_available(true);
+                    if hit == 0 {
+                        first_received.notify_one();
+                        let udp = udp.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            reply.add_answer(Record::from_rdata(
+                                qname,
+                                60,
+                                RData::A(A("192.0.2.1".parse().unwrap())),
+                            ));
+                            let _ = udp.send_to(&reply.to_vec().unwrap(), peer).await;
+                        });
+                    } else {
+                        reply.add_answer(Record::from_rdata(
+                            qname,
+                            60,
+                            RData::A(A("192.0.2.2".parse().unwrap())),
+                        ));
+                        let _ = udp.send_to(&reply.to_vec().unwrap(), peer).await;
+                    }
+                }
+            }
+        }));
+
+        let dns = Dns {
+            nameserver: vec![format!("udp://{addr}")],
+            ..Dns::default()
+        };
+        let resolver = Arc::new(Resolver::new(dns, Arc::new(clyntis_platform::DefaultHooks)));
+
+        let req1 = request("inflight-reset.test.", 0x1001);
+        let r1 = resolver.clone();
+        let slow_task = tokio::spawn(async move { r1.cached_exchange(&req1).await });
+
+        first_received.notified().await;
+        resolver.clear_cache();
+        assert!(resolver.inflight.lock().unwrap().is_empty());
+
+        // Second query starts while first is still in flight; it must NOT join
+        // the cleared old-epoch inflight slot and must resolve immediately.
+        let req2 = request("inflight-reset.test.", 0x1002);
+        let fresh =
+            tokio::time::timeout(Duration::from_millis(100), resolver.cached_exchange(&req2))
+                .await
+                .expect("second query must not block behind pre-clear_cache inflight leader")
+                .unwrap();
+        assert_eq!(
+            fresh.answers()[0].data(),
+            &RData::A(A("192.0.2.2".parse().unwrap()))
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Wait for the stale pre-clear_cache query to finish; it must NOT overwrite
+        // the fresh cache entry with 192.0.2.1.
+        let stale = slow_task.await.unwrap().unwrap();
+        assert_eq!(
+            stale.answers()[0].data(),
+            &RData::A(A("192.0.2.1".parse().unwrap()))
+        );
+
+        let req3 = request("inflight-reset.test.", 0x1003);
+        let cached = resolver.cached_exchange(&req3).await.unwrap();
+        assert_eq!(
+            cached.answers()[0].data(),
+            &RData::A(A("192.0.2.2".parse().unwrap()))
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    })
+    .await
+    .unwrap();
+}

@@ -729,6 +729,7 @@ struct ChannelStream {
     output: Option<PollSender<Vec<u8>>>,
     wake: Arc<TcpWake>,
 }
+impl crate::PeerReset for ChannelStream {}
 impl AsyncRead for ChannelStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -1211,7 +1212,7 @@ impl DnsHijack {
 }
 async fn tcp_session<S>(core: Arc<Core>, flow: Flow, hijack: bool, mut stream: S) -> Result<()>
 where
-    S: clyntis_protocol::IoStream + 'static,
+    S: clyntis_protocol::IoStream + crate::PeerReset + 'static,
 {
     if hijack {
         let serve = async {
@@ -1245,10 +1246,10 @@ where
             .dial_sniffed(&route, &destination, &target, &source)
             .await?;
         outbound.write_all(&prefix).await?;
-        return core.relay(Box::new(stream), route, outbound, name).await;
+        return core.relay_io(stream, route, outbound, name).await;
     }
     let (outbound, name) = core.dial_logged(&target, None, &source).await?;
-    core.relay(Box::new(stream), target, outbound, name).await
+    core.relay_io(stream, target, outbound, name).await
 }
 fn is_non_unicast_udp_target(addr: IpAddress) -> bool {
     match addr {
@@ -2493,6 +2494,7 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     }
                     if let Err(error) = result
                         && error.downcast_ref::<crate::Rejected>().is_none()
+                        && error.downcast_ref::<crate::Cancelled>().is_none()
                     {
                         tracing::debug!(source = %flow.source, target = %flow.target, %error, "TUN TCP session failed");
                         tcp_failed += 1;
@@ -2507,7 +2509,9 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                     if flow.tcp {
                         tcp_active = true;
                         if let Err(error) = result {
-                            if error.downcast_ref::<crate::Rejected>().is_none() {
+                            if error.downcast_ref::<crate::Rejected>().is_none()
+                                && error.downcast_ref::<crate::Cancelled>().is_none()
+                            {
                                 tracing::debug!(source = %flow.source, target = %flow.target, %error, "TUN TCP session failed");
                                 tcp_failed += 1;
                                 last_tcp_error = Some(format!("{}: {error:#}", flow.target));

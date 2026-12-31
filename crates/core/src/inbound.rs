@@ -847,7 +847,7 @@ enum RespBody {
 
 async fn http_connection<S>(core: Arc<Core>, stream: S, peer: SocketAddr) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: AsyncRead + AsyncWrite + crate::PeerReset + Unpin + Send,
 {
     let mut client = BufReader::with_capacity(8192, stream);
     let mut first_request = true;
