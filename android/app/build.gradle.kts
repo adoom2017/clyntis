@@ -1,4 +1,5 @@
 import java.util.Properties
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
@@ -31,6 +32,32 @@ val resolvedAbis: List<String> =
         ?.takeIf { it.isNotEmpty() }
         ?: listOf("arm64-v8a")
 
+fun resolveSigningSetting(propName: String, envName: String): String? =
+    (project.findProperty(propName) as? String)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(envName)?.takeIf { it.isNotBlank() }
+
+val releaseKeystorePath = resolveSigningSetting("clyntisKeystorePath", "ANDROID_KEYSTORE_PATH")
+val releaseKeystorePassword = resolveSigningSetting("clyntisKeystorePassword", "ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias = resolveSigningSetting("clyntisKeyAlias", "ANDROID_KEY_ALIAS")
+val releaseKeyPassword = resolveSigningSetting("clyntisKeyPassword", "ANDROID_KEY_PASSWORD")
+val releaseSigningValues = listOf(
+    releaseKeystorePath,
+    releaseKeystorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+)
+val releaseSigningCount = releaseSigningValues.count { it != null }
+if (releaseSigningCount in 1..3) {
+    throw GradleException(
+        "Incomplete Android release signing configuration: provide all four of " +
+            "clyntisKeystorePath/ANDROID_KEYSTORE_PATH, " +
+            "clyntisKeystorePassword/ANDROID_KEYSTORE_PASSWORD, " +
+            "clyntisKeyAlias/ANDROID_KEY_ALIAS, and " +
+            "clyntisKeyPassword/ANDROID_KEY_PASSWORD."
+    )
+}
+val hasReleaseSigning = releaseSigningCount == 4
+
 android {
     namespace = "org.clyntis.android"
     compileSdk = 35
@@ -55,6 +82,20 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -63,7 +104,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             isMinifyEnabled = false

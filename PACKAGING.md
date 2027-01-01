@@ -59,3 +59,23 @@ header. For a separate host-library build, use
 `cargo build -p clyntis-ffi --release --locked`; mobile target builds use the
 `scripts/check-mobile.sh` or `scripts/check-mobile.ps1` helpers with the relevant
 SDK/NDK installed.
+
+## Android APK release and signing
+
+To build an arm64 Android release APK locally (requires JDK 17 and Android SDK/NDK `27.0.12077973`):
+
+```sh
+cargo fetch --locked
+bash scripts/build-android.sh --release
+```
+
+Pushing a `vX.Y.Z` tag also runs the `android` job in
+`.github/workflows/release-desktop.yml`, attaches `Clyntis_X.Y.Z_android-arm64.apk`
+and `Clyntis_X.Y.Z_android-arm64.apk.sha256` to the GitHub release, and derives the
+monotonic Android `VERSION_CODE` via `scripts/set-version.sh`.
+
+For persistent release signing in CI, set all four repository secrets:
+`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and
+`ANDROID_KEY_PASSWORD` (or pass `clyntisKeystorePath`/`ANDROID_KEYSTORE_PATH` and
+matching credentials locally). If none of those four secrets are configured, the
+build falls back to the ephemeral debug keystore and logs a CI warning.
