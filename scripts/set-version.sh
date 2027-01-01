@@ -59,6 +59,7 @@ workspace = r'(\[workspace\.package\]\n(?:[^\[\n].*\n)*?version = ")[^"]*(")'
 text("Cargo.toml", workspace, rf"\g<1>{version}\g<2>")
 text("desktop/Cargo.toml", workspace, rf"\g<1>{version}\g<2>")
 text("ios/Version.xcconfig", r"^(MARKETING_VERSION = ).*$", rf"\g<1>{version}")
+text("android/version.properties", r"^(VERSION_NAME=).*$", rf"\g<1>{version}")
 if stale and mode == "check":
     sys.exit(f"Not at version {version}: {', '.join(stale)}. Run bash scripts/set-version.sh.")
 PY

@@ -68,4 +68,12 @@ config-decrypt.yaml
 /ios/*.xcodeproj/project.xcworkspace/xcuserdata/
 /ios/Signing.xcconfig
 
+# Android generated build output and native libraries.
+/android/.gradle/
+/android/build/
+/android/app/.cxx/
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/local.properties
+
 .agent/
