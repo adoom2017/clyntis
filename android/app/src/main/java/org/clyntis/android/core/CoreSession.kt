@@ -1,5 +1,6 @@
 package org.clyntis.android.core
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -158,14 +159,18 @@ class CoreSession(
     }
 
     companion object {
+        @OptIn(ExperimentalSerializationApi::class)
         val json = Json {
             ignoreUnknownKeys = true
             encodeDefaults = false
+            explicitNulls = false
         }
 
+        @OptIn(ExperimentalSerializationApi::class)
         private val jsonWithDefaults = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true
+            explicitNulls = false
         }
 
         fun prefetchResources(configuration: ByteArray, directory: File) {

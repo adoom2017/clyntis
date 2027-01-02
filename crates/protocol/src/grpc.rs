@@ -20,10 +20,28 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 const WRITE_CHUNK: usize = 16 * 1024;
 const KEEP_CAPACITY: usize = 16 * 1024;
-const INITIAL_STREAM_WINDOW_SIZE: u32 = 1024 * 1024;
-const INITIAL_CONNECTION_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn default_user_agent<'a>(
+    options: &'a clyntis_config::GrpcOptions,
+    fingerprint: Option<crate::tls::TlsFingerprint>,
+    now_unix_secs: Option<i64>,
+) -> std::borrow::Cow<'a, str> {
+    if !options.grpc_user_agent.is_empty() {
+        return std::borrow::Cow::Borrowed(&options.grpc_user_agent);
+    }
+    match fingerprint {
+        Some(fp) if fp != crate::tls::TlsFingerprint::Native => {
+            let ua = match now_unix_secs {
+                Some(now) => crate::tls::browser_user_agent_at(fp, now),
+                None => crate::tls::browser_user_agent(fp),
+            };
+            std::borrow::Cow::Owned(ua)
+        }
+        _ => std::borrow::Cow::Borrowed("grpc-go/1.36.0"),
+    }
+}
 
 fn effective_idle_timeout(options: &clyntis_config::GrpcOptions) -> Option<Duration> {
     match options.idle_timeout {
@@ -366,6 +384,8 @@ where
     Fut: Future<Output = Result<BoxStream>>,
 {
     let secure = tls.is_some();
+    let fingerprint = tls.as_ref().map(|(config, _, _)| config.fingerprint);
+    let clock_unix_secs = tls.as_ref().and_then(|(_, _, clock)| clock.unix_seconds());
     let effective_auth = effective_authority(authority, options);
     let pool_key = key(
         transport_identity,
@@ -399,12 +419,10 @@ where
                     .await?;
             }
             let mut builder = h2::client::Builder::new();
-            builder
-                .header_table_size(65_536)
-                .enable_push(false)
-                .initial_window_size(INITIAL_STREAM_WINDOW_SIZE)
-                .initial_connection_window_size(INITIAL_CONNECTION_WINDOW_SIZE)
-                .max_header_list_size(262_144);
+            let h2_profile = crate::tls::H2BrowserProfile::for_fingerprint(
+                fingerprint.unwrap_or(crate::tls::TlsFingerprint::Chrome),
+            );
+            h2_profile.apply(&mut builder);
             Ok::<_, anyhow::Error>(builder.handshake(stream).await?)
         })
         .await
@@ -529,16 +547,10 @@ where
         format!("/{service}/{method}")
     };
     let scheme = if secure { "https" } else { "http" };
+    let user_agent = default_user_agent(options, fingerprint, clock_unix_secs);
     let request = http::Request::post(format!("{scheme}://{effective_auth}{path}"))
         .header(http::header::CONTENT_TYPE, "application/grpc")
-        .header(
-            http::header::USER_AGENT,
-            if options.grpc_user_agent.is_empty() {
-                "grpc-go/1.36.0"
-            } else {
-                &options.grpc_user_agent
-            },
-        )
+        .header(http::header::USER_AGENT, user_agent.as_ref())
         .header("te", "trailers")
         .body(())?;
     let (response, send) = sender.send_request(request, false)?;
@@ -1591,5 +1603,73 @@ mod tests {
             "permit_without_stream=true must ping idle connections and evict dead ones"
         );
         srv2.abort();
+    }
+
+    #[test]
+    fn grpc_user_agent_follows_fingerprint_unless_explicitly_set() {
+        let empty = clyntis_config::GrpcOptions::default();
+        let jan2_2027 = 20_820 * 86_400;
+        assert_eq!(
+            default_user_agent(&empty, None, Some(jan2_2027)),
+            "grpc-go/1.36.0"
+        );
+        assert_eq!(
+            default_user_agent(
+                &empty,
+                Some(crate::tls::TlsFingerprint::Native),
+                Some(jan2_2027),
+            ),
+            "grpc-go/1.36.0"
+        );
+        assert!(
+            default_user_agent(
+                &empty,
+                Some(crate::tls::TlsFingerprint::Chrome),
+                Some(jan2_2027),
+            )
+            .contains("Chrome/159.0.0.0")
+        );
+        assert!(
+            default_user_agent(
+                &empty,
+                Some(crate::tls::TlsFingerprint::Firefox),
+                Some(jan2_2027),
+            )
+            .contains("Firefox/162.0")
+        );
+        assert!(
+            default_user_agent(
+                &empty,
+                Some(crate::tls::TlsFingerprint::Safari),
+                Some(jan2_2027),
+            )
+            .contains("Version/26.4 Safari")
+        );
+
+        let custom = clyntis_config::GrpcOptions {
+            grpc_user_agent: "custom-grpc/1.0".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            default_user_agent(
+                &custom,
+                Some(crate::tls::TlsFingerprint::Chrome),
+                Some(jan2_2027),
+            ),
+            "custom-grpc/1.0"
+        );
+
+        let explicit_go = clyntis_config::GrpcOptions {
+            grpc_user_agent: "grpc-go/1.36.0".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            default_user_agent(
+                &explicit_go,
+                Some(crate::tls::TlsFingerprint::Chrome),
+                Some(jan2_2027),
+            ),
+            "grpc-go/1.36.0"
+        );
     }
 }

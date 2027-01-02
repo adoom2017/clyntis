@@ -1,5 +1,6 @@
 package org.clyntis.android.data
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -115,9 +116,11 @@ data class AppOverrides(
         val LOG_LEVELS = listOf("debug", "info", "warning", "error", "silent")
         val TUN_STACKS = listOf("mixed", "system", "gvisor")
 
+        @OptIn(ExperimentalSerializationApi::class)
         val json = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true
+            explicitNulls = false
         }
 
         private fun file(rootDir: File): File = File(rootDir, "overrides.json")

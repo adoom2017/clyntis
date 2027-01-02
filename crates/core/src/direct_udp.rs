@@ -720,13 +720,14 @@ impl DirectUdpTable {
         } else {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
-        let socket = match core.bind_direct_udp(bind, Some(remote)) {
-            Ok(socket) => socket,
-            Err(error) => {
-                recycle_packets(packets);
-                return Err(error);
-            }
-        };
+        let socket =
+            match core.bind_direct_udp_avoiding_port(bind, Some(remote), Some(flow.source.port)) {
+                Ok(socket) => socket,
+                Err(error) => {
+                    recycle_packets(packets);
+                    return Err(error);
+                }
+            };
         if let Ok(local) = socket.local_addr() {
             tracing::info!(
                 "[OUTBOUND/UDP] {} --> {} using DIRECT for {}",

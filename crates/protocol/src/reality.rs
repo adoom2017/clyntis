@@ -24,8 +24,8 @@ use zeroize::Zeroizing;
 const SESSION_OFFSET: usize = 39;
 const SESSION_LEN: usize = 32;
 /// Client version embedded into the encrypted REALITY SessionId payload.
-/// Matches modern Xray-core (`26.12.22`) so servers with `minClientVer` accept connections.
-const REALITY_CLIENT_VERSION: [u8; 3] = [26, 12, 22];
+/// Matches Xray-core `v26.12.31` so servers with `minClientVer` accept connections.
+const REALITY_CLIENT_VERSION: [u8; 3] = [26, 12, 31];
 /// RFC 8446 §4.1.3 HelloRetryRequest random sentinel.
 const HRR_RANDOM: [u8; 32] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
@@ -396,59 +396,55 @@ pub(crate) fn install(
     Ok(RealityGuard { state })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SpiderProfileHeaders {
-    user_agent: &'static str,
+    user_agent: String,
     accept: &'static str,
     accept_language: &'static str,
     sec_fetch_user: Option<&'static str>,
 }
 
-fn spider_headers(profile: crate::tls::TlsFingerprint) -> SpiderProfileHeaders {
+fn spider_headers_at(
+    profile: crate::tls::TlsFingerprint,
+    now_unix_secs: i64,
+) -> SpiderProfileHeaders {
     use crate::tls::TlsFingerprint;
+    let user_agent = crate::tls::browser_user_agent_at(profile, now_unix_secs);
     match profile {
         TlsFingerprint::Firefox => SpiderProfileHeaders {
-            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0",
+            user_agent,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             accept_language: "en-US,en;q=0.5",
             sec_fetch_user: Some("?1"),
         },
-        TlsFingerprint::Safari => SpiderProfileHeaders {
-            user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15",
+        TlsFingerprint::Safari | TlsFingerprint::Ios => SpiderProfileHeaders {
+            user_agent,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             accept_language: "en-US,en;q=0.9",
             sec_fetch_user: None,
         },
-        TlsFingerprint::Ios => SpiderProfileHeaders {
-            user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Mobile/15E148 Safari/604.1",
-            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            accept_language: "en-US,en;q=0.9",
-            sec_fetch_user: None,
-        },
-        TlsFingerprint::Android => SpiderProfileHeaders {
-            user_agent: "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36",
-            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-            accept_language: "en-US,en;q=0.9",
-            sec_fetch_user: Some("?1"),
-        },
-        TlsFingerprint::Edge => SpiderProfileHeaders {
-            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0",
-            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-            accept_language: "en-US,en;q=0.9",
-            sec_fetch_user: Some("?1"),
-        },
-        TlsFingerprint::Chrome
+        TlsFingerprint::Android
+        | TlsFingerprint::Edge
+        | TlsFingerprint::Chrome
         | TlsFingerprint::_360
         | TlsFingerprint::Qq
         | TlsFingerprint::Random
         | TlsFingerprint::Randomized
         | TlsFingerprint::Native => SpiderProfileHeaders {
-            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+            user_agent,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
             accept_language: "en-US,en;q=0.9",
             sec_fetch_user: Some("?1"),
         },
     }
+}
+
+fn spider_headers(profile: crate::tls::TlsFingerprint) -> SpiderProfileHeaders {
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    spider_headers_at(profile, now_unix_secs)
 }
 
 fn extract_spider_paths(body: &[u8]) -> Vec<String> {
@@ -487,7 +483,7 @@ fn spider_padding_cookie() -> String {
 fn build_h1_request(
     path: &str,
     server_name: &str,
-    headers: SpiderProfileHeaders,
+    headers: &SpiderProfileHeaders,
     referer: Option<&str>,
     connection: &str,
 ) -> String {
@@ -703,14 +699,8 @@ pub async fn spider_fallback_with_profile<S>(
     let is_h2 = tls.ssl().selected_alpn_protocol() == Some(b"h2");
     let _ = tokio::time::timeout(Duration::from_secs(10), async move {
         if is_h2 {
-            // Align H2 SETTINGS with Chromium's HTTP/2 client profile (Xray-core #7674).
             let mut h2_builder = h2::client::Builder::new();
-            h2_builder
-                .header_table_size(65_536)
-                .enable_push(false)
-                .initial_window_size(6_291_456)
-                .initial_connection_window_size(15_663_105)
-                .max_header_list_size(262_144);
+            crate::tls::H2BrowserProfile::for_fingerprint(profile).apply(&mut h2_builder);
             let (mut send_req, conn) = h2_builder.handshake::<_, bytes::Bytes>(tls).await?;
             let conn_task = tokio::spawn(async move {
                 let _ = conn.await;
@@ -718,7 +708,7 @@ pub async fn spider_fallback_with_profile<S>(
             let mut builder = http::Request::builder()
                 .method("GET")
                 .uri(&first_uri)
-                .header("user-agent", headers.user_agent)
+                .header("user-agent", headers.user_agent.as_str())
                 .header("accept", headers.accept)
                 .header("accept-language", headers.accept_language)
                 .header("sec-fetch-dest", "document")
@@ -749,7 +739,7 @@ pub async fn spider_fallback_with_profile<S>(
                 let mut follow_builder = http::Request::builder()
                     .method("GET")
                     .uri(&uri)
-                    .header("user-agent", headers.user_agent)
+                    .header("user-agent", headers.user_agent.as_str())
                     .header("accept", headers.accept)
                     .header("accept-language", headers.accept_language)
                     .header("referer", &first_uri)
@@ -777,7 +767,7 @@ pub async fn spider_fallback_with_profile<S>(
             }
             conn_task.abort();
         } else {
-            let req = build_h1_request(&initial_path, &server_name, headers, None, "keep-alive");
+            let req = build_h1_request(&initial_path, &server_name, &headers, None, "keep-alive");
             tls.write_all(req.as_bytes()).await?;
             tls.flush().await?;
             let (body_bytes, can_keep_alive) = read_http1_response(&mut tls, 256 * 1024).await?;
@@ -791,8 +781,13 @@ pub async fn spider_fallback_with_profile<S>(
                     } else {
                         "keep-alive"
                     };
-                    let follow_req =
-                        build_h1_request(follow, &server_name, headers, Some(&first_uri), conn_hdr);
+                    let follow_req = build_h1_request(
+                        follow,
+                        &server_name,
+                        &headers,
+                        Some(&first_uri),
+                        conn_hdr,
+                    );
                     if tls.write_all(follow_req.as_bytes()).await.is_err()
                         || tls.flush().await.is_err()
                     {
@@ -992,35 +987,48 @@ mod tests {
     #[test]
     fn spider_headers_match_browser_profiles() {
         use crate::tls::TlsFingerprint;
+        let base_secs = 20_704 * 86_400; // 2026-09-08
         assert!(
-            spider_headers(TlsFingerprint::Chrome)
+            spider_headers_at(TlsFingerprint::Chrome, base_secs)
                 .user_agent
-                .contains("Chrome/149")
+                .contains("Chrome/153")
         );
         assert!(
-            spider_headers(TlsFingerprint::Firefox)
+            spider_headers_at(TlsFingerprint::Firefox, base_secs)
                 .user_agent
-                .contains("Firefox/151")
+                .contains("Firefox/155")
         );
         assert!(
-            spider_headers(TlsFingerprint::Safari)
+            spider_headers_at(TlsFingerprint::Safari, base_secs)
                 .user_agent
                 .contains("Version/26.4 Safari")
         );
         assert!(
-            spider_headers(TlsFingerprint::Ios)
+            spider_headers_at(TlsFingerprint::Ios, base_secs)
                 .user_agent
                 .contains("iPhone")
         );
         assert!(
-            spider_headers(TlsFingerprint::Edge)
+            spider_headers_at(TlsFingerprint::Edge, base_secs)
                 .user_agent
-                .contains("Edg/148")
+                .contains(" Edg/153")
         );
         assert!(
-            spider_headers(TlsFingerprint::Android)
+            spider_headers_at(TlsFingerprint::Android, base_secs)
                 .user_agent
                 .contains("Android")
+        );
+
+        let jan2_2027 = 20_820 * 86_400;
+        assert!(
+            spider_headers_at(TlsFingerprint::Chrome, jan2_2027)
+                .user_agent
+                .contains("Chrome/159")
+        );
+        assert!(
+            spider_headers_at(TlsFingerprint::Firefox, jan2_2027)
+                .user_agent
+                .contains("Firefox/162")
         );
     }
 
@@ -1101,13 +1109,14 @@ mod tests {
         .await;
 
         let requests = server_task.await.unwrap();
+        let expected_ua = spider_headers(crate::tls::TlsFingerprint::Firefox).user_agent;
         assert_eq!(requests.len(), 3);
         assert!(requests[0].starts_with("GET /start HTTP/1.1\r\n"));
-        assert!(requests[0].contains("Firefox/151.0"));
+        assert!(requests[0].contains(&expected_ua));
         assert!(requests[0].contains("Sec-Fetch-Site: none\r\n"));
 
         assert!(requests[1].starts_with("GET /about HTTP/1.1\r\n"));
-        assert!(requests[1].contains("Firefox/151.0"));
+        assert!(requests[1].contains(&expected_ua));
         assert!(requests[1].contains("Referer: https://localhost/start\r\n"));
         assert!(requests[1].contains("Sec-Fetch-Site: same-origin\r\n"));
 

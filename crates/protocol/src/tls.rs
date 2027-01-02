@@ -65,6 +65,134 @@ pub enum TlsFingerprint {
     Native,
 }
 
+const CHROME_TWO_WEEK_BASE_VERSION: u32 = 153;
+const CHROME_TWO_WEEK_RELEASED_DAYS: i64 = 20_704; // 2026-09-08
+const FIREFOX_TWO_WEEK_BASE_VERSION: u32 = 155;
+const FIREFOX_TWO_WEEK_RELEASED_DAYS: i64 = 20_697; // 2026-09-01
+
+/// HTTP/2 client SETTINGS profile aligned with Xray-core's `common/http2`
+/// browser imitations (`Chromium`, `Firefox`, `Safari`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct H2BrowserProfile {
+    pub header_table_size: Option<u32>,
+    pub enable_push: bool,
+    pub max_concurrent_streams: Option<u32>,
+    pub initial_window_size: u32,
+    pub initial_connection_window_size: u32,
+    pub max_header_list_size: Option<u32>,
+}
+
+impl H2BrowserProfile {
+    pub fn for_fingerprint(kind: TlsFingerprint) -> Self {
+        match kind {
+            TlsFingerprint::Firefox => Self {
+                header_table_size: Some(65_536),
+                enable_push: false,
+                max_concurrent_streams: None,
+                initial_window_size: 131_072,
+                initial_connection_window_size: 12_582_912,
+                max_header_list_size: None,
+            },
+            TlsFingerprint::Safari | TlsFingerprint::Ios => Self {
+                header_table_size: None,
+                enable_push: false,
+                max_concurrent_streams: Some(100),
+                initial_window_size: 2_097_152,
+                initial_connection_window_size: 10_485_760,
+                max_header_list_size: None,
+            },
+            TlsFingerprint::Chrome
+            | TlsFingerprint::Android
+            | TlsFingerprint::Edge
+            | TlsFingerprint::_360
+            | TlsFingerprint::Qq
+            | TlsFingerprint::Random
+            | TlsFingerprint::Randomized
+            | TlsFingerprint::Native => Self {
+                header_table_size: Some(65_536),
+                enable_push: false,
+                max_concurrent_streams: None,
+                initial_window_size: 6_291_456,
+                initial_connection_window_size: 15_663_105,
+                max_header_list_size: Some(262_144),
+            },
+        }
+    }
+
+    pub fn apply(&self, builder: &mut h2::client::Builder) {
+        builder
+            .enable_push(self.enable_push)
+            .initial_window_size(self.initial_window_size)
+            .initial_connection_window_size(self.initial_connection_window_size);
+        if let Some(size) = self.header_table_size {
+            builder.header_table_size(size);
+        }
+        if let Some(limit) = self.max_concurrent_streams {
+            builder.max_concurrent_streams(limit);
+        }
+        if let Some(limit) = self.max_header_list_size {
+            builder.max_header_list_size(limit);
+        }
+    }
+}
+
+pub(crate) fn two_week_browser_version(
+    base_version: u32,
+    released_unix_days: i64,
+    now_unix_secs: i64,
+) -> u32 {
+    let days = (now_unix_secs / 86_400) - released_unix_days - 7;
+    base_version + (days.max(0) / 16) as u32
+}
+
+/// Computes a browser `User-Agent` matching `kind` at `now_unix_secs`,
+/// advancing Chromium/Firefox major versions on their two-week release cadence.
+pub fn browser_user_agent_at(kind: TlsFingerprint, now_unix_secs: i64) -> String {
+    let ch = two_week_browser_version(
+        CHROME_TWO_WEEK_BASE_VERSION,
+        CHROME_TWO_WEEK_RELEASED_DAYS,
+        now_unix_secs,
+    );
+    let ff = two_week_browser_version(
+        FIREFOX_TWO_WEEK_BASE_VERSION,
+        FIREFOX_TWO_WEEK_RELEASED_DAYS,
+        now_unix_secs,
+    );
+    match kind {
+        TlsFingerprint::Firefox => {
+            format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{ff}.0) Gecko/20100101 Firefox/{ff}.0")
+        }
+        TlsFingerprint::Safari => {
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15".to_owned()
+        }
+        TlsFingerprint::Ios => {
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Mobile/15E148 Safari/604.1".to_owned()
+        }
+        TlsFingerprint::Android => {
+            format!("Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ch}.0.0.0 Mobile Safari/537.36")
+        }
+        TlsFingerprint::Edge => {
+            format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ch}.0.0.0 Safari/537.36 Edg/{ch}.0.0.0")
+        }
+        TlsFingerprint::Chrome
+        | TlsFingerprint::_360
+        | TlsFingerprint::Qq
+        | TlsFingerprint::Random
+        | TlsFingerprint::Randomized
+        | TlsFingerprint::Native => {
+            format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ch}.0.0.0 Safari/537.36")
+        }
+    }
+}
+
+pub fn browser_user_agent(kind: TlsFingerprint) -> String {
+    let now_unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    browser_user_agent_at(kind, now_unix_secs)
+}
+
 impl TlsFingerprint {
     pub fn parse(value: &str) -> Result<Self> {
         Ok(match value.to_ascii_lowercase().as_str() {
@@ -3691,5 +3819,49 @@ mod tests {
             assert_eq!(got_close_notify, expect_close_notify, "fingerprint={fp:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn h2_browser_profile_and_rolling_ua_follow_fingerprint() {
+        let chrome = H2BrowserProfile::for_fingerprint(TlsFingerprint::Chrome);
+        assert_eq!(chrome.header_table_size, Some(65_536));
+        assert_eq!(chrome.initial_window_size, 6_291_456);
+        assert_eq!(chrome.initial_connection_window_size, 15_663_105);
+        assert_eq!(chrome.max_concurrent_streams, None);
+
+        let firefox = H2BrowserProfile::for_fingerprint(TlsFingerprint::Firefox);
+        assert_eq!(firefox.initial_window_size, 131_072);
+        assert_eq!(firefox.initial_connection_window_size, 12_582_912);
+        assert_eq!(firefox.max_header_list_size, None);
+
+        let safari = H2BrowserProfile::for_fingerprint(TlsFingerprint::Safari);
+        assert_eq!(
+            safari,
+            H2BrowserProfile::for_fingerprint(TlsFingerprint::Ios)
+        );
+        assert_eq!(safari.max_concurrent_streams, Some(100));
+        assert_eq!(safari.initial_window_size, 2_097_152);
+        assert_eq!(safari.initial_connection_window_size, 10_485_760);
+
+        let mut builder = h2::client::Builder::new();
+        safari.apply(&mut builder);
+
+        let base_secs = 20_704 * 86_400;
+        assert!(browser_user_agent_at(TlsFingerprint::Chrome, 0).contains("Chrome/153.0.0.0"));
+        assert!(
+            browser_user_agent_at(TlsFingerprint::Chrome, base_secs).contains("Chrome/153.0.0.0")
+        );
+        assert!(browser_user_agent_at(TlsFingerprint::Edge, base_secs).contains(" Edg/153.0.0.0"));
+        assert!(
+            browser_user_agent_at(TlsFingerprint::Firefox, base_secs).contains("Firefox/155.0")
+        );
+
+        let jan2_2027 = 20_820 * 86_400;
+        assert!(
+            browser_user_agent_at(TlsFingerprint::Chrome, jan2_2027).contains("Chrome/159.0.0.0")
+        );
+        assert!(
+            browser_user_agent_at(TlsFingerprint::Firefox, jan2_2027).contains("Firefox/162.0")
+        );
     }
 }

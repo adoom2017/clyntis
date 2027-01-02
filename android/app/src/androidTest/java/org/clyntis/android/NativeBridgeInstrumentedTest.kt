@@ -3,7 +3,10 @@ package org.clyntis.android
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.clyntis.android.core.CoreSession
 import org.clyntis.android.core.NativeBridge
+import org.clyntis.android.data.AdblockSettings
+import org.clyntis.android.data.AppOverrides
 import org.clyntis.android.data.ConfigCrypto
+import org.clyntis.android.data.MitmSettings
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -43,5 +46,11 @@ class NativeBridgeInstrumentedTest {
         assertTrue(ConfigCrypto.looksEncrypted(encrypted))
         val decrypted = ConfigCrypto.decrypt(encrypted, "device-test-pass", null)
         assertArrayEquals(yaml, decrypted)
+
+        val merged = AppOverrides(
+            mitm = MitmSettings(enable = false),
+            adblock = AdblockSettings(enabled = false),
+        ).applied(yaml)
+        CoreSession.validate(merged)
     }
 }

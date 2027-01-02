@@ -1251,11 +1251,29 @@ where
     let (outbound, name) = core.dial_logged(&target, None, &source).await?;
     core.relay_io(stream, target, outbound, name).await
 }
+fn is_ipv4_mapped_ipv6(addr: IpAddress) -> bool {
+    match addr {
+        IpAddress::Ipv4(_) => false,
+        IpAddress::Ipv6(ip) => ip.to_ipv4_mapped().is_some(),
+    }
+}
+
 fn is_non_unicast_udp_target(addr: IpAddress) -> bool {
     match addr {
         IpAddress::Ipv4(ip) => ip.is_multicast() || ip.is_broadcast() || ip.is_unspecified(),
         IpAddress::Ipv6(ip) => ip.is_multicast() || ip.is_unspecified(),
     }
+}
+
+fn is_invalid_tun_flow(src: IpAddress, dst: IpAddress) -> bool {
+    let invalid_src = match src {
+        IpAddress::Ipv4(ip) => ip.is_multicast() || ip.is_broadcast(),
+        IpAddress::Ipv6(ip) => ip.is_multicast(),
+    };
+    invalid_src
+        || is_non_unicast_udp_target(dst)
+        || is_ipv4_mapped_ipv6(src)
+        || is_ipv4_mapped_ipv6(dst)
 }
 
 #[cfg(test)]
@@ -2126,11 +2144,13 @@ pub(crate) async fn run(core: Arc<Core>, io: Arc<dyn PacketIo>) -> Result<()> {
                         io.recycle_recv_buffer(raw);
                         continue;
                     }
+                    if is_invalid_tun_flow(flow.source.addr, flow.target.addr) {
+                        io.recycle_recv_buffer(raw);
+                        continue;
+                    }
                     if !flow.tcp {
                         forward_to_smoltcp = false;
-                        if is_non_unicast_udp_target(flow.target.addr) {
-                            // Local discovery (mDNS/SSDP/broadcast) is link-local noise, not proxy traffic.
-                        } else if refused
+                        if refused
                             .get(&flow)
                             .is_some_and(|since| since.elapsed() < REFUSED_FOR)
                         {

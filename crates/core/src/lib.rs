@@ -2215,6 +2215,23 @@ impl Core {
     ) -> Result<tokio::net::UdpSocket> {
         clyntis_platform::udp_bind_for(bind, dest, &*self.hooks)
     }
+    pub(crate) fn bind_direct_udp_avoiding_port(
+        &self,
+        bind: SocketAddr,
+        dest: Option<SocketAddr>,
+        avoid_port: Option<u16>,
+    ) -> Result<tokio::net::UdpSocket> {
+        let first = self.bind_direct_udp(bind, dest)?;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            rebind_udp_avoiding_port(first, bind, avoid_port, || self.bind_direct_udp(bind, dest))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            let _ = avoid_port;
+            Ok(first)
+        }
+    }
     fn udp_global_id(&self, source: &str) -> [u8; 8] {
         let mut digest = Sha256::new();
         digest.update(self.xudp_key);
@@ -2409,6 +2426,11 @@ impl Core {
         global_id: Option<[u8; 8]>,
         source: Option<&str>,
     ) -> Result<Arc<dyn Datagram>> {
+        let tun_avoid_port = source.and_then(|raw| {
+            raw.strip_prefix("tun:")
+                .and_then(|endpoint| endpoint.parse::<SocketAddr>().ok())
+                .map(|addr| addr.port())
+        });
         let source = source.map(|source| {
             source
                 .split_once(':')
@@ -2416,7 +2438,12 @@ impl Core {
                 .unwrap_or(source)
         });
         let inner = self
-            .datagram_inner(&route.destination, &route.decision.node, global_id)
+            .datagram_inner_avoiding_port(
+                &route.destination,
+                &route.decision.node,
+                global_id,
+                tun_avoid_port,
+            )
             .await?;
         if let Some(source) = source {
             Self::log_connection("UDP", source, &route.route_target, &route.decision);
@@ -2444,11 +2471,22 @@ impl Core {
             }) => result?,
         }
     }
+    #[cfg(test)]
     async fn datagram_inner(
         &self,
         target: &Target,
         name: &str,
         global_id: Option<[u8; 8]>,
+    ) -> Result<Arc<dyn Datagram>> {
+        self.datagram_inner_avoiding_port(target, name, global_id, None)
+            .await
+    }
+    async fn datagram_inner_avoiding_port(
+        &self,
+        target: &Target,
+        name: &str,
+        global_id: Option<[u8; 8]>,
+        avoid_port: Option<u16>,
     ) -> Result<Arc<dyn Datagram>> {
         if name == "REJECT" {
             bail!("UDP rejected");
@@ -2467,7 +2505,7 @@ impl Core {
                 "[::]:0"
             }
             .parse()?;
-            let socket = clyntis_platform::udp_bind_for(bind, Some(remote), &*self.hooks)?;
+            let socket = self.bind_direct_udp_avoiding_port(bind, Some(remote), avoid_port)?;
             socket.connect(remote).await?;
             if let Ok(local) = socket.local_addr() {
                 tracing::info!(
@@ -3421,4 +3459,66 @@ mod pool_lifecycle_tests {
             "expected TCP RST error on peer stream, got {read_res:?}"
         );
     }
+
+    #[tokio::test]
+    async fn rebind_udp_avoiding_port_skips_matching_tun_port_and_leaves_others() {
+        for bind_str in ["0.0.0.0:0", "[::]:0"] {
+            let bind: SocketAddr = bind_str.parse().unwrap();
+            let first = tokio::net::UdpSocket::bind(bind).await.unwrap();
+            let first_port = first.local_addr().unwrap().port();
+            let rebound = rebind_udp_avoiding_port(first, bind, Some(first_port), || {
+                let std_sock = std::net::UdpSocket::bind(bind)?;
+                std_sock.set_nonblocking(true)?;
+                Ok(tokio::net::UdpSocket::from_std(std_sock)?)
+            })
+            .unwrap();
+            assert_ne!(rebound.local_addr().unwrap().port(), first_port);
+
+            let kept = rebind_udp_avoiding_port(rebound, bind, Some(0), || {
+                bail!("should not rebind when avoid_port is 0")
+            })
+            .unwrap();
+            let kept_port = kept.local_addr().unwrap().port();
+            let _kept = rebind_udp_avoiding_port(kept, bind, Some(kept_port ^ 1), || {
+                bail!("should not rebind when ports differ")
+            })
+            .unwrap();
+        }
+
+        let loopback_bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let loopback = tokio::net::UdpSocket::bind(loopback_bind).await.unwrap();
+        let loopback_port = loopback.local_addr().unwrap().port();
+        let same = rebind_udp_avoiding_port(loopback, loopback_bind, Some(loopback_port), || {
+            bail!("should not rebind non-wildcard bind address")
+        })
+        .unwrap();
+        assert_eq!(same.local_addr().unwrap().port(), loopback_port);
+    }
+}
+
+/// Rebinds a wildcard UDP socket once when it landed on `avoid_port`, keeping
+/// `first` open during the retry so the kernel assigns a different ephemeral
+/// port and late TUN replies cannot loop back after the app socket closes.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn rebind_udp_avoiding_port<F>(
+    first: tokio::net::UdpSocket,
+    bind: SocketAddr,
+    avoid_port: Option<u16>,
+    rebind: F,
+) -> Result<tokio::net::UdpSocket>
+where
+    F: FnOnce() -> Result<tokio::net::UdpSocket>,
+{
+    let Some(avoid) = avoid_port.filter(|&port| port != 0) else {
+        return Ok(first);
+    };
+    if !bind.ip().is_unspecified() || bind.port() != 0 {
+        return Ok(first);
+    }
+    if !first.local_addr().is_ok_and(|addr| addr.port() == avoid) {
+        return Ok(first);
+    }
+    let next = rebind()?;
+    drop(first);
+    Ok(next)
 }

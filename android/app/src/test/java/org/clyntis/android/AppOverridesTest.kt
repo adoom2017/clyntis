@@ -65,5 +65,29 @@ class AppOverridesTest {
         val obj = JSONObject(encoded)
         assertEquals("debug", obj.getString("logLevel"))
         assertEquals("mixed", obj.getString("tunStack"))
+        assertFalse(obj.has("ipv6"))
+        assertFalse(obj.has("mitm"))
+    }
+
+    @Test
+    fun optionalNullFieldsAreOmittedSoRustOverridesDeserializeCleanly() {
+        val ov = AppOverrides(
+            mitm = MitmSettings(enable = false),
+            adblock = AdblockSettings(enabled = false),
+        )
+        val encoded = AppOverrides.json.encodeToString(ov)
+        val obj = JSONObject(encoded)
+        val mitmObj = obj.getJSONObject("mitm")
+        assertFalse(mitmObj.has("lenientUpstream"))
+        assertFalse(mitmObj.has("quicFallback"))
+        assertFalse(mitmObj.has("caCert"))
+        assertFalse(mitmObj.has("caKey"))
+        val adblockObj = obj.getJSONObject("adblock")
+        assertFalse(adblockObj.has("blockHttpdns"))
+        assertFalse(adblockObj.has("quicFallback"))
+        assertFalse(adblockObj.has("dnsAnswer"))
+
+        val roundtrip = AppOverrides.json.decodeFromString<AppOverrides>(encoded)
+        assertEquals(ov, roundtrip)
     }
 }

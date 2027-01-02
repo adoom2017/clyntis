@@ -200,7 +200,7 @@ impl Default for GrpcOptions {
     fn default() -> Self {
         Self {
             grpc_service_name: "GunService".into(),
-            grpc_user_agent: "grpc-go/1.36.0".into(),
+            grpc_user_agent: String::new(),
             ping_interval: 0,
             idle_timeout: None,
             permit_without_stream: false,

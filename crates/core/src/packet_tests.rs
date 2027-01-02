@@ -743,6 +743,43 @@ async fn non_unicast_udp_targets_are_ignored_without_creating_sessions() {
         "2606:4700::1111".parse().unwrap()
     ));
 
+    let v4_app: IpAddress = "10.0.0.2".parse().unwrap();
+    let v6_app: IpAddress = "fd00::2".parse().unwrap();
+    assert!(is_invalid_tun_flow(v4_app, "224.0.0.251".parse().unwrap()));
+    assert!(is_invalid_tun_flow(
+        v4_app,
+        "255.255.255.255".parse().unwrap()
+    ));
+    assert!(is_invalid_tun_flow(v4_app, "0.0.0.0".parse().unwrap()));
+    assert!(is_invalid_tun_flow(v6_app, "ff02::fb".parse().unwrap()));
+    assert!(is_invalid_tun_flow(v6_app, "::".parse().unwrap()));
+    assert!(is_invalid_tun_flow(
+        v6_app,
+        "::ffff:1.1.1.1".parse().unwrap()
+    ));
+    assert!(is_invalid_tun_flow(
+        "::ffff:10.0.0.2".parse().unwrap(),
+        "2606:4700::1111".parse().unwrap()
+    ));
+    assert!(is_invalid_tun_flow(
+        "224.0.0.1".parse().unwrap(),
+        "1.1.1.1".parse().unwrap()
+    ));
+    assert!(!is_invalid_tun_flow(v4_app, "1.1.1.1".parse().unwrap()));
+    assert!(!is_invalid_tun_flow(v4_app, "127.0.0.1".parse().unwrap()));
+    assert!(!is_invalid_tun_flow(v6_app, "::1".parse().unwrap()));
+
+    let tcp_syn = |src: ([u8; 4], u16), dst: ([u8; 4], u16)| {
+        let mut tcp = vec![0u8; 20];
+        tcp[0..2].copy_from_slice(&src.1.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dst.1.to_be_bytes());
+        tcp[12] = 5 << 4;
+        tcp[13] = 0x02;
+        let mut pkt = ipv4_header(src.0, dst.0, 6, tcp.len());
+        pkt.extend(tcp);
+        pkt
+    };
+
     tokio::time::timeout(Duration::from_secs(5), async {
         let (device, host_io) = pair();
         let mut config = CoreConfig::default();
@@ -772,6 +809,14 @@ async fn non_unicast_udp_targets_are_ignored_without_creating_sessions() {
                 ([255, 255, 255, 255], 60000),
                 b"bcast",
             ))
+            .await
+            .unwrap();
+        host_io
+            .send(&tcp_syn((app, 51000), ([224, 0, 0, 251], 80)))
+            .await
+            .unwrap();
+        host_io
+            .send(&tcp_syn((app, 51001), ([255, 255, 255, 255], 80)))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
