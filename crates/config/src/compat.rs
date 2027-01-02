@@ -178,6 +178,7 @@ impl Default for WsOptions {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct GrpcOptions {
     pub grpc_service_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub grpc_user_agent: String,
     pub ping_interval: u64,
     #[serde(

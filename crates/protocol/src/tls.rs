@@ -134,6 +134,17 @@ impl H2BrowserProfile {
             builder.max_header_list_size(limit);
         }
     }
+
+    /// Clamps HTTP/2 stream and connection receive windows (e.g. for mobile
+    /// NetworkExtension / VpnService memory budgets) without changing other
+    /// browser settings.
+    pub fn with_window_caps(mut self, max_stream_window: u32, max_connection_window: u32) -> Self {
+        self.initial_window_size = self.initial_window_size.min(max_stream_window);
+        self.initial_connection_window_size = self
+            .initial_connection_window_size
+            .min(max_connection_window);
+        self
+    }
 }
 
 pub(crate) fn two_week_browser_version(

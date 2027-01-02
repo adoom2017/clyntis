@@ -20,8 +20,24 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 const WRITE_CHUNK: usize = 16 * 1024;
 const KEEP_CAPACITY: usize = 16 * 1024;
+const COMPACT_STREAM_WINDOW_SIZE: u32 = 1024 * 1024;
+const COMPACT_CONNECTION_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn grpc_h2_profile(
+    fingerprint: Option<crate::tls::TlsFingerprint>,
+    compact: bool,
+) -> crate::tls::H2BrowserProfile {
+    let profile = crate::tls::H2BrowserProfile::for_fingerprint(
+        fingerprint.unwrap_or(crate::tls::TlsFingerprint::Chrome),
+    );
+    if compact {
+        profile.with_window_caps(COMPACT_STREAM_WINDOW_SIZE, COMPACT_CONNECTION_WINDOW_SIZE)
+    } else {
+        profile
+    }
+}
 
 fn default_user_agent<'a>(
     options: &'a clyntis_config::GrpcOptions,
@@ -419,8 +435,9 @@ where
                     .await?;
             }
             let mut builder = h2::client::Builder::new();
-            let h2_profile = crate::tls::H2BrowserProfile::for_fingerprint(
-                fingerprint.unwrap_or(crate::tls::TlsFingerprint::Chrome),
+            let h2_profile = grpc_h2_profile(
+                fingerprint,
+                cfg!(any(target_os = "ios", target_os = "android")),
             );
             h2_profile.apply(&mut builder);
             Ok::<_, anyhow::Error>(builder.handshake(stream).await?)
@@ -1670,6 +1687,42 @@ mod tests {
                 Some(jan2_2027),
             ),
             "grpc-go/1.36.0"
+        );
+    }
+
+    #[test]
+    fn grpc_h2_profile_caps_mobile_windows_while_preserving_browser_traits() {
+        let desktop_chrome = grpc_h2_profile(Some(crate::tls::TlsFingerprint::Chrome), false);
+        assert_eq!(desktop_chrome.initial_window_size, 6_291_456);
+        assert_eq!(desktop_chrome.initial_connection_window_size, 15_663_105);
+
+        let mobile_chrome = grpc_h2_profile(Some(crate::tls::TlsFingerprint::Chrome), true);
+        assert_eq!(
+            mobile_chrome.initial_window_size,
+            COMPACT_STREAM_WINDOW_SIZE
+        );
+        assert_eq!(
+            mobile_chrome.initial_connection_window_size,
+            COMPACT_CONNECTION_WINDOW_SIZE
+        );
+        assert_eq!(mobile_chrome.header_table_size, Some(65_536));
+
+        let mobile_firefox = grpc_h2_profile(Some(crate::tls::TlsFingerprint::Firefox), true);
+        assert_eq!(mobile_firefox.initial_window_size, 131_072);
+        assert_eq!(
+            mobile_firefox.initial_connection_window_size,
+            COMPACT_CONNECTION_WINDOW_SIZE
+        );
+
+        let mobile_safari = grpc_h2_profile(Some(crate::tls::TlsFingerprint::Safari), true);
+        assert_eq!(mobile_safari.max_concurrent_streams, Some(100));
+        assert_eq!(
+            mobile_safari.initial_window_size,
+            COMPACT_STREAM_WINDOW_SIZE
+        );
+        assert_eq!(
+            mobile_safari.initial_connection_window_size,
+            COMPACT_CONNECTION_WINDOW_SIZE
         );
     }
 }

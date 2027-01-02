@@ -188,6 +188,9 @@ jobs:
             'build-tools;35.0.0' \
             'ndk;27.0.12077973' \
             'cmake;3.22.1' >/dev/null
+      - name: Run Android unit tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest
       - name: Configure optional Android release signing
         shell: bash
         env:
@@ -214,9 +217,6 @@ jobs:
           else
             echo '::warning::Android release signing secrets are not set; signing the APK with the ephemeral debug keystore. Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD for persistent release upgrades.'
           fi
-      - name: Run Android unit tests
-        working-directory: android
-        run: ./gradlew testDebugUnitTest
       - name: Build Android release APK
         shell: bash
         env:

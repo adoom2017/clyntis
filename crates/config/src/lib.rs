@@ -2313,6 +2313,12 @@ proxies:
                 .get("idle-timeout")
                 .is_none()
         );
+        assert!(
+            serde_json::to_value(&cfg.proxies[2].grpc_opts)
+                .unwrap()
+                .get("grpc-user-agent")
+                .is_none()
+        );
 
         // Non-gRPC proxy setting grpc-opts idle-timeout or permit-without-stream must fail.
         for bad in [

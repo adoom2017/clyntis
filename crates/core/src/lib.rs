@@ -2426,11 +2426,7 @@ impl Core {
         global_id: Option<[u8; 8]>,
         source: Option<&str>,
     ) -> Result<Arc<dyn Datagram>> {
-        let tun_avoid_port = source.and_then(|raw| {
-            raw.strip_prefix("tun:")
-                .and_then(|endpoint| endpoint.parse::<SocketAddr>().ok())
-                .map(|addr| addr.port())
-        });
+        let tun_avoid_port = parse_tun_source_port(source);
         let source = source.map(|source| {
             source
                 .split_once(':')
@@ -3462,9 +3458,37 @@ mod pool_lifecycle_tests {
 
     #[tokio::test]
     async fn rebind_udp_avoiding_port_skips_matching_tun_port_and_leaves_others() {
+        assert_eq!(
+            parse_tun_source_port(Some("tun:10.0.0.2:54321")),
+            Some(54321)
+        );
+        assert_eq!(
+            parse_tun_source_port(Some("tun:[fd00::2]:54321")),
+            Some(54321)
+        );
+        assert_eq!(
+            parse_tun_source_port(Some("tun:fd00::2:54321")),
+            Some(54321)
+        );
+        assert_eq!(parse_tun_source_port(Some("socks:127.0.0.1:54321")), None);
+        assert_eq!(parse_tun_source_port(Some("tun:not-an-ip:54321")), None);
+        assert_eq!(parse_tun_source_port(None), None);
+
         for bind_str in ["0.0.0.0:0", "[::]:0"] {
             let bind: SocketAddr = bind_str.parse().unwrap();
-            let first = tokio::net::UdpSocket::bind(bind).await.unwrap();
+            let first = match tokio::net::UdpSocket::bind(bind).await {
+                Ok(sock) => sock,
+                Err(err)
+                    if bind.is_ipv6()
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+                        ) =>
+                {
+                    continue;
+                }
+                Err(err) => panic!("bind {bind}: {err}"),
+            };
             let first_port = first.local_addr().unwrap().port();
             let rebound = rebind_udp_avoiding_port(first, bind, Some(first_port), || {
                 let std_sock = std::net::UdpSocket::bind(bind)?;
@@ -3494,6 +3518,20 @@ mod pool_lifecycle_tests {
         .unwrap();
         assert_eq!(same.local_addr().unwrap().port(), loopback_port);
     }
+}
+
+fn parse_tun_source_port(source: Option<&str>) -> Option<u16> {
+    let endpoint = source?.strip_prefix("tun:")?;
+    endpoint
+        .parse::<SocketAddr>()
+        .ok()
+        .map(|addr| addr.port())
+        .or_else(|| {
+            // `smoltcp`'s `IpEndpoint::Display` formats IPv6 without brackets (`fd00::2:54321`).
+            let (host, port) = endpoint.rsplit_once(':')?;
+            host.parse::<std::net::IpAddr>().ok()?;
+            port.parse::<u16>().ok()
+        })
 }
 
 /// Rebinds a wildcard UDP socket once when it landed on `avoid_port`, keeping
